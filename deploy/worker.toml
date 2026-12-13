@@ -1,0 +1,3 @@
+rootfs = "/srv/kiln/rootfs"
+mirror_dir = "/www/mirrors/archlinux"
+timeout = 3600

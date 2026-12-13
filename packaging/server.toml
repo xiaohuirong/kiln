@@ -1,0 +1,7 @@
+# Local demo. The bundled recipes produce source archives.
+name = "demo"
+source = "/usr/share/kiln/examples/packages"
+state = "/var/lib/kiln/demo"
+listen = "127.0.0.1:8787"
+builder = "archive"
+workers = 1

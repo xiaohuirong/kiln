@@ -1,0 +1,31 @@
+[Unit]
+Description=Kiln Arch build server
+After=network.target
+
+[Service]
+User=kiln
+Group=kiln
+StateDirectory=kiln
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/kiln
+Environment=HOME=/var/lib/kiln
+Environment=GNUPGHOME=/var/lib/kiln/gnupg
+ExecStart=/usr/bin/kiln serve /etc/kiln/server.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LimitCORE=0
+TasksMax=512
+MemoryMax=6G
+CPUQuota=400%
+
+[Install]
+WantedBy=multi-user.target

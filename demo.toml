@@ -1,0 +1,4 @@
+source = "examples/packages"
+name = "demo"
+state = "state/demo"
+builder = "archive"
