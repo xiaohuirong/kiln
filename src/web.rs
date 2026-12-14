@@ -72,7 +72,7 @@ fn route(
         return Ok(data(json!({"error":"authorization required"}), 401));
     }
     if let ["", "api", "v1", "recipes", pkg, tail @ ..] = parts.as_slice() {
-        let (v, status) = recipes::handle(a, pkg, tail, admin, &method, r.as_reader())?;
+        let (v, status) = recipes::handle(&apps[0], a, pkg, tail, admin, &method, r.as_reader())?;
         return Ok(data(v, status));
     }
     let v = match (method.as_str(), parts.as_slice()) {
@@ -120,7 +120,7 @@ fn route(
             };
             json!({"code":code,"job":j,"log":format!("jobs/{id}/log")})
         }
-        ("GET", ["", "api", "v1", "packages"]) => a.inventory()?,
+        ("GET", ["", "api", "v1", "packages"]) => apps[0].inventory()?,
         ("GET", ["", "api", "v1", "jobs"]) => {
             json!({"repo":a.name,"arch":a.arch,"builder":a.config["builder"],"jobs":a.jobs(0)?})
         }

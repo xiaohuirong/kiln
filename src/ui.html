@@ -17,8 +17,8 @@
 <div class="row"><small id="notice" role="status"></small><button id="compare">查看差异</button></div>
 <textarea id="code" wrap="off" spellcheck="false" autocapitalize="off" aria-label="配方源码"></textarea>
 <pre id="diff" hidden></pre>
-<div id="actions" class="row"><button id="save">保存草稿</button><button id="trial">试构建</button><button id="commit">提交到 GitHub</button><button id="discard">丢弃草稿</button>
-<small>草稿由管理员共享。试构建和提交只使用当前文件的已保存草稿。</small></div>
+<div id="actions" class="row"><button id="save">保存草稿</button><label>构建目标 <select id="trialArch" style="font:inherit;padding:9px;border-radius:8px"></select></label><button id="trial">试构建</button><button id="commit">提交到 GitHub</button><button id="discard">丢弃草稿</button>
+<small>所有架构共用此配方和草稿。试构建和提交只使用当前文件的已保存草稿。</small></div>
 </div></article></section>
 <dialog id="push"><h2>提交到 main</h2><p id="target"></p>
 <p>提交后将同步仓库，可能触发正式构建。请使用仅授权此仓库的 GitHub 令牌，需 Contents 读写权限。浏览器直接向 GitHub 发送令牌。</p>
@@ -29,11 +29,18 @@
 <small id="version"></small><section><aside id="list">尚未连接</aside><article><div class="row"><h2 id="title">任务详情</h2><button id="cancel" hidden>取消任务</button><button id="retry" hidden>重新构建</button><button id="activate" hidden>切换到此版本</button><button id="pub" hidden>发布到镜像</button></div><p id="plan">连接后选择一个任务查看构建记录。</p><small id="hash"></small><pre id="log">等待构建日志…</pre><div id="files"></div></article></section><details style="margin:22px 0 72px"><summary>Lilac 构建历史</summary><article><div class="row"><button id="latest">全部记录</button><button id="filter">按输入的包名查询</button><small id="count"></small></div><div id="history"></div><button id="older" hidden>下一页</button></article></details></div></main>
 <script>
 const template=document.querySelector('main').cloneNode(true)
-function mount(main,prefix='',credential=''){
+function mount(main,prefix='',credential='',initialJob=0){
 const $=id=>main.querySelector('#'+id), show=(id,t)=>$(id).textContent=t
-let admin=false, token='', selected=0, base='',busy=false
-async function api(path,body){
- const res=await fetch(prefix+'api/v1/'+path,{headers:{Authorization:'Bearer '+token},method:body?'POST':'GET',body:JSON.stringify(body)})
+let admin=false, token='', selected=initialJob, base='',busy=false,targets=[],currentArch='',repoName=''
+const scopeFor=arch=>arch===targets[0]?'':'targets/'+encodeURIComponent(arch)+'/'
+function switchTarget(arch,id=0){
+ clearInterval(poll)
+ const next=template.cloneNode(true)
+ main.replaceWith(next)
+ mount(next,scopeFor(arch),token,id)
+}
+async function api(path,body,scope=path.startsWith('recipes/')||path==='packages'||path==='sync'?'':prefix){
+ const res=await fetch(scope+'api/v1/'+path,{headers:{Authorization:'Bearer '+token},method:body?'POST':'GET',body:JSON.stringify(body)})
  const data=await res.json();if(!res.ok)throw Error(data.error);return data
 }
 function guard(fn){return async e=>{e?.preventDefault();show('err','');try{await fn()}catch(x){show('err',x.message)}}}
@@ -42,7 +49,8 @@ async function refresh(){
  if(busy||!token)return;busy=true
  try{
  const a=await api('jobs');base=prefix+'mirror/'+a.repo+'/'+a.arch+'/'
- show('meta',a.repo+' / '+a.arch+' · '+a.builder+(admin?' · 管理员':' · 只读'))
+ repoName=a.repo
+ show('meta',(!$('repo').hidden?repoName+' · 共享配方':a.repo+' / '+a.arch+' · '+a.builder)+(admin?' · 管理员':' · 只读'))
  if(!selected&&a.jobs.length)selected=a.jobs[0].id
  show('list',a.jobs.length?'':'还没有任务')
  for(const j of a.jobs){
@@ -88,18 +96,15 @@ $('filter').onclick=guard(()=>historyPage(0,$('pkg').value))
 $('auth').onsubmit=guard(async()=>{token=$('key').value;
  const health=await api('health');admin=health.role==='admin'
  show('targetNote',health.target_note||'')
- const targets=health.architectures
+ targets=health.architectures;currentArch=health.arch
  if(targets.length>1){
   $('architectures').replaceChildren()
-  targets.forEach((arch,i)=>{
+  targets.forEach(arch=>{
    const button=document.createElement('button')
    button.textContent=arch;button.classList.toggle('chosen',arch===health.arch)
    button.onclick=()=>{
     if(working||arch===health.arch||!leave())return
-    clearInterval(poll)
-    const next=template.cloneNode(true)
-    main.replaceWith(next)
-    mount(next,i?'targets/'+encodeURIComponent(arch)+'/':'',token)
+    switchTarget(arch)
    }
    $('architectures').append(button)
   })
@@ -244,13 +249,19 @@ $('nodes').onclick=guard(async()=>{
 })
 function page(repo){
  $('nodes').classList.remove('chosen');$('nodePage').hidden=true
- $('architectures').hidden=$('targetNote').hidden=false
+ $('architectures').hidden=$('targetNote').hidden=repo
+ show('meta',repoName+(repo?' · 共享配方':' / '+currentArch)+(admin?' · 管理员':' · 只读'))
  $('buildPage').hidden=repo;$('repo').hidden=!repo
  $('tasks').classList.toggle('chosen',!repo);$('recipes').classList.toggle('chosen',repo)
 }
 $('tasks').onclick=()=>page(false)
 $('recipes').onclick=run(async()=>{
- page(true);names=(await api('packages')).map(p=>p.name);filterPackages()
+ page(true)
+ if(!$('trialArch').options.length){
+  $('trialArch').replaceChildren(...targets.map(arch=>new Option(arch,arch)))
+  $('trialArch').value=currentArch
+ }
+ names=(await api('packages')).map(p=>p.name);filterPackages()
  if(!doc)await openRecipe(names.includes($('pkg').value)?$('pkg').value:names[0])
 })
 $('reload').onclick=run(()=>leave()&&openRecipe(pkg,file))
@@ -258,8 +269,11 @@ const change=action=>api(endpoint(),{action,etag:doc.etag})
 $('save').onclick=run(async()=>render(await api(endpoint(),{etag:doc.etag,text:code.value})))
 $('discard').onclick=run(async()=>{if(confirm('丢弃当前文件的共享草稿和未保存修改？'))render(await change('discard'))})
 $('trial').onclick=run(async()=>{
- if(!confirm('使用 '+pkg+'/'+file+' 的草稿执行试构建？日志对只读用户可见，产物不可发布。'))return
- selected=(await change('build')).id;page(false);await refresh()
+ const arch=$('trialArch').value
+ if(!confirm('目标 '+arch+' · 使用 '+pkg+'/'+file+' 的草稿执行试构建？日志对只读用户可见，产物不可发布。'))return
+ const job=await api(endpoint(),{action:'build',etag:doc.etag},scopeFor(arch))
+ if(arch!==currentArch)return switchTarget(arch,job.id)
+ selected=job.id;page(false);await refresh()
 })
 function base64(text){
  let bytes=''

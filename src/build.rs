@@ -87,7 +87,11 @@ impl App {
                         "custom chroot arguments need review"
                     );
                     let default = format!("extra-{}", self.arch);
-                    let prefix = r["yaml"]["build_prefix"].as_str().unwrap_or(&default);
+                    let configured = r["yaml"]["build_prefix"].as_str().unwrap_or(&default);
+                    let prefix = self.config["prefix_map"]
+                        .get(configured)
+                        .and_then(V::as_str)
+                        .unwrap_or(configured);
                     ensure!(
                         valid(prefix)
                             && (prefix.ends_with(&format!("-{}", self.arch))

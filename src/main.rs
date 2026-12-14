@@ -336,6 +336,7 @@ fn main() -> Result<()> {
                 name: app.name.clone(),
             };
             locks.push(target.initialize(false)?);
+            recipes::migrate(&app, &target)?;
             apps.push(Arc::new(target));
         }
     }
@@ -383,11 +384,13 @@ impl App {
             }
         }
         let db = app.db()?;
+        if primary {
+            db.execute_batch("create table if not exists drafts(pkg text,file text,base text,body text,primary key(pkg,file));")?;
+        }
         db.execute_batch("pragma journal_mode=WAL;
  create table if not exists revisions(job integer primary key,rev text);
  create table if not exists checks(job integer primary key,versions text);
  create table if not exists trials(job integer primary key);
- create table if not exists drafts(pkg text,file text,base text,body text,primary key(pkg,file));
  create table if not exists jobs(id integer primary key autoincrement,name text,status text,created integer default(unixepoch()),finished integer,digest text,plan text,error text default '',artifacts text default '[]',published integer default 0);
  update jobs set status='interrupted',error='server restarted',finished=unixepoch() where status in ('running','cancelling');")?;
         let identity = json!([

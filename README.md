@@ -30,7 +30,7 @@ mirror_dir = "/srv/mirrors/archlinux"
 # signing_key = "GPG fingerprint"
 ```
 
-- source 指向现有配方目录，每个包一个子目录。用 `kiln scan server.toml` 检查配置。每个实例绑定一个目标架构和仓库，切换时请使用独立的 state。
+- source 指向现有配方目录，每个包一个子目录。用 `kiln scan server.toml` 检查配置。每个实例管理一个配方仓库，可配置多个构建架构。不同仓库使用独立的 state。
 - 可选 git_url、git_path 和 interval 用于定时同步 main 分支。首次同步建立基线，之后 build_changes=true 对变更目录排队。watch 和 check_updates 可调用 nvchecker 检查上游版本。
 - arch 模式使用管理员准备的 Arch rootfs、bubblewrap 和 makepkg。mirror_dir 指向本地官方镜像，需有 core、extra、pool 目录。仅提供构建所需的系统文件、公开密钥环和 pacman 数据库，切勿向构建环境提供私钥。默认隔离网络，加入 network 的包共享宿主网络。未设置 rootfs 时调用对应的 devtools 构建命令。
 - compat 列表开启部分 Lilac Python 钩子，需要 Python、updpkgsums 和 mirror_dir。Git 和 AUR 写回只记录日志。allow_snapshot_hooks=true 允许其他配方跳过钩子，直接构建快照。插件模式 builder="plugin" 以服务账号执行受信的绝对路径 plugin，依次传入包名、架构和输出目录。
@@ -73,7 +73,7 @@ python tests/smoke.py
 
 ## 多架构与常驻 Worker
 
-一个 `kiln serve` 进程可以同时调度本地和远程构建。主配置保留本机架构，在配置文件末尾添加目标表。每个架构当前对应一个节点，可设置多个并行槽位。各架构共用 Git 快照和访问令牌，分别保存队列、草稿、日志和镜像。自动同步后的构建仍由主架构执行。附加架构通过网页手动触发。
+一个 `kiln serve` 进程可以同时调度本地和远程构建。主配置保留本机架构，在配置文件末尾添加目标表。每个架构当前对应一个节点，可设置多个并行槽位。各架构共用 Git 快照、配方、草稿和访问令牌。任务队列、日志、产物和镜像按架构隔离。旧版附加架构草稿会在启动时合并，冲突时保留共享版本，原始记录可从目标数据库的 legacy_drafts 表恢复。自动同步后的构建仍由主架构执行。附加架构通过网页手动触发。
 
 ```toml
 [targets.aarch64]
@@ -84,7 +84,10 @@ daemon_worker = true
 workers = 1
 timeout = 95
 probe_interval = 180
+# prefix_map = { extra-x86_64 = "extra-aarch64" }
 ```
+
+同一份 PKGBUILD 可以声明 `arch=(x86_64 aarch64)`，与架构无关的包可声明 `arch=(any)`。进入配方仓库后，在试构建按钮旁选择构建目标。可用 prefix_map 将旧 Lilac 配方中的构建前缀映射到目标节点的配置。此映射不会改写 PKGBUILD 或绕过 makepkg 的架构校验。
 
 节点名是 Kiln 服务账号的 SSH 主机别名。使用独立密钥并固定主机公钥。远端安装同一源码编译的目标架构二进制到 ~/.local/lib/kiln/kiln。在 ~/.config/kiln/worker.toml 中使用实际用户的绝对路径，将配置目录权限设为 0700。
 

@@ -32,8 +32,44 @@ fn github(a: &App) -> Option<String> {
     (valid(owner) && valid(name)).then(|| repo.to_string())
 }
 
+// Import old per-target drafts once. Keep the original table for recovery,
+// including edits that collide with a draft from another architecture.
+pub fn migrate(repo: &App, target: &App) -> Result<()> {
+    let mut db = repo.db()?;
+    db.execute(
+        "attach database ? as legacy",
+        [target
+            .state
+            .join("kiln.db")
+            .to_str()
+            .context("invalid target path")?],
+    )?;
+    let tx = db.transaction()?;
+    if tx.query_row(
+        "select exists(select 1 from legacy.sqlite_master where type='table' and name='drafts')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let count = tx.execute(
+            "insert or ignore into main.drafts select pkg,file,base,body from legacy.drafts",
+            [],
+        )?;
+        let total: i64 = tx.query_row("select count(*) from legacy.drafts", [], |r| r.get(0))?;
+        if total > 0 {
+            eprintln!(
+                "{}: imported {count}/{total} drafts, originals in legacy_drafts",
+                target.arch
+            )
+        }
+        tx.execute_batch("alter table legacy.drafts rename to legacy_drafts;")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn handle(
     a: &App,
+    target: &App,
     pkg: &str,
     tail: &[&str],
     admin: bool,
@@ -146,7 +182,7 @@ pub fn handle(
         "build" => {
             let draft = current["draft"].as_str().context("save draft first")?;
             // EDIT serializes use of this staging directory, including crash recovery.
-            let stage = a.state.join("trial-stage");
+            let stage = target.state.join("trial-stage");
             if stage.exists() {
                 fs::remove_dir_all(&stage)?;
             }
@@ -154,7 +190,7 @@ pub fn handle(
             let result = (|| {
                 copy_tree(&dir, Some(&dst), &mut Sha256::new())?;
                 fs::write(dst.join(file), draft)?;
-                a.snapshot(pkg, false, Some(&dst))
+                target.snapshot(pkg, false, Some(&dst))
             })();
             let _ = fs::remove_dir_all(stage);
             return Ok((result?, 200));
