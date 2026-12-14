@@ -1,0 +1,4 @@
+executor = "devtools"
+socket = "/run/kiln-native/worker.sock"
+group_socket = true
+timeout = 1500

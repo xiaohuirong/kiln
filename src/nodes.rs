@@ -34,18 +34,24 @@ pub fn sample() -> V {
 
 impl App {
     fn ssh_node(&self) -> Option<&str> {
-        self.config["node"].as_str().filter(|n| *n != "local")
+        self.config["node"]
+            .as_str()
+            .filter(|n| *n != "local" || self.config["daemon_worker"] == true)
     }
     fn remote_sample(&self, node: &str) -> Result<V> {
         let mut cmd = Command::new("/usr/bin/timeout");
         cmd.args(["-k", "2", "12"]);
-        self.ssh_command(&mut cmd, node, "worker-status")?;
+        if node == "local" {
+            cmd.arg(std::env::current_exe()?).arg("worker-status").arg(
+                self.config["worker_config"]
+                    .as_str()
+                    .context("worker_config required")?,
+            );
+        } else {
+            self.ssh_command(&mut cmd, node, "worker-status")?;
+        }
         let out = cmd.output()?;
-        ensure!(
-            out.status.success(),
-            "SSH 或 Worker 探测失败 ({})",
-            out.status
-        );
+        ensure!(out.status.success(), "Worker 探测失败 ({})", out.status);
         let v: V = serde_json::from_slice(&out.stdout).context("invalid worker response")?;
         ensure!(
             v["arch"] == self.arch && v["protocol"] == 1 && v["online"] == true,

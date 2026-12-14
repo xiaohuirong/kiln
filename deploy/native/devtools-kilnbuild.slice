@@ -1,0 +1,9 @@
+[Unit]
+Description=Kiln lightweight ARM devtools containers and worker
+[Slice]
+CPUQuota=25%
+AllowedCPUs=2
+TasksMax=128
+IOWeight=10
+IOReadBandwidthMax=/dev/sda 6M
+IOWriteBandwidthMax=/dev/sda 4M

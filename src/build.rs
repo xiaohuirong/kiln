@@ -1,4 +1,58 @@
 use super::*;
+type Deps = std::collections::BTreeSet<(String, String)>;
+// Follow runtime edges of all dependencies, but only the target's build edges.
+fn local_deps(name: &str, graph: &V) -> Result<Deps> {
+    let mut selected = Deps::new();
+    let mut pending = vec![name.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(base) = pending.pop() {
+        if !seen.insert(base.clone()) {
+            continue;
+        }
+        for key in ["repo_depends", "repo_makedepends"] {
+            if key == "repo_makedepends" && base != name {
+                continue;
+            }
+            let Some(items) = graph[&base].get(key) else {
+                continue;
+            };
+            for d in items.as_array().context("invalid repo dependency")? {
+                let (dir, pkg) = if let Some(s) = d.as_str() {
+                    (s, s)
+                } else {
+                    let obj = d
+                        .as_object()
+                        .filter(|m| m.len() == 1)
+                        .context("expected pkgbase: pkgname")?;
+                    let (k, v) = obj.iter().next().unwrap();
+                    (k.as_str(), v.as_str().context("invalid split package")?)
+                };
+                ensure!(valid(dir) && valid(pkg), "invalid repo dependency");
+                pending.push(dir.to_owned());
+                selected.insert((dir.to_owned(), pkg.to_owned()));
+            }
+        }
+    }
+    Ok(selected)
+}
+fn stage_deps(name: &str, graph: &V, manifests: &[V], out: &Path, dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    for (base, pkg) in local_deps(name, graph)? {
+        let mut matches = manifests
+            .iter()
+            .filter(|m| m["source"] == base && m["pkgname"] == pkg);
+        let m = matches
+            .next()
+            .with_context(|| format!("missing local dependency {base}/{pkg}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous dependency {base}/{pkg}"
+        );
+        let file = m["file"].as_str().context("invalid manifest")?;
+        fs::hard_link(out.join(file), dir.join(file))?;
+    }
+    Ok(())
+}
 fn run(cmd: &mut Command, log: &fs::File) -> Result<()> {
     writeln!(&*log, "$ {cmd:?}")?;
     let s = cmd
@@ -28,10 +82,16 @@ impl App {
         let out = dir.join("out");
         fs::create_dir(&out)?;
         let mut manifests = vec![];
+        let mut graph = json!({});
         for pkg in job["plan"].as_array().context("invalid plan")? {
             let n = pkg.as_str().context("invalid name")?;
             let work = dir.join("source").join(n);
             let r = recipe(&work)?;
+            graph[n] = r["yaml"].clone();
+            let deps = dir.join("deps").join(n);
+            if self.config["builder"] == "arch" {
+                stage_deps(n, &graph, &manifests, &out, &deps)?;
+            }
             writeln!(
                 &*log,
                 "==> {n} / {} / {}",
@@ -41,7 +101,7 @@ impl App {
                 ensure!(
                     self.config["builder"] == "arch"
                         && self.config["rootfs"].is_string()
-                        && self.config["node"].is_null(),
+                        && (self.config["node"].is_null() || self.config["node"] == "local"),
                     "compat requires a local sandbox"
                 );
                 writeln!(&*log, "running isolated Lilac hooks")?;
@@ -102,10 +162,10 @@ impl App {
                         ensure!(prefix == default, "unsupported remote build prefix");
                     } else if let Some(root) = self.config["rootfs"].as_str() {
                         ensure!(prefix == default, "unsupported prefix for rootfs");
-                        self.sandbox(&mut cmd, Path::new(root), &work, &out)?;
+                        self.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
                     } else {
                         cmd.arg(format!("/usr/bin/{prefix}-build")).arg("--");
-                        for f in entries(&out)? {
+                        for f in entries(&deps)? {
                             if package(filename(&f)?) {
                                 cmd.arg("-I").arg(f);
                             }
@@ -117,11 +177,17 @@ impl App {
             }
             let prior = entries(&out)?;
             if let Some(node) = node {
-                self.remote(id, node, &work, &out, &mut cmd, log)
+                if self.allowed("compat", n) {
+                    self.hook_stage(id, &work, &deps, log, "pre_build")?;
+                }
+                self.remote(id, node, &work, &deps, &mut cmd, log)
             } else {
                 self.execute(id, &mut cmd, log)
             }
             .with_context(|| format!("build {n}"))?;
+            if node.is_some() && self.allowed("compat", n) {
+                self.hook_stage(id, &work, &deps, log, "post_build")?;
+            }
             if self.arch_build() {
                 for p in entries(&work)? {
                     let file = filename(&p)?;
@@ -144,6 +210,7 @@ impl App {
                 if prior.contains(&f) {
                     continue;
                 }
+                let mut pkgname = V::Null;
                 if self.arch_build() {
                     ensure!(package(file), "not an Arch package");
                     let info = Command::new("bsdtar")
@@ -152,6 +219,12 @@ impl App {
                         .arg(".PKGINFO")
                         .output()?;
                     let s = String::from_utf8(info.stdout)?;
+                    pkgname = json!(
+                        s.lines()
+                            .find_map(|s| s.strip_prefix("pkgname = "))
+                            .filter(|s| valid(s))
+                            .context("missing pkgname")?
+                    );
                     ensure!(
                         info.status.success()
                             && s.lines()
@@ -159,7 +232,7 @@ impl App {
                         "invalid package architecture"
                     );
                 }
-                manifests.push(json!({"file":file,"size":f.metadata()?.len(),"sha256":checksum(&f)?,"source":n}));
+                manifests.push(json!({"pkgname":pkgname,"file":file,"size":f.metadata()?.len(),"sha256":checksum(&f)?,"source":n}));
             }
             ensure!(manifests.len() > before, "{n}: no artifacts");
         }
@@ -313,5 +386,26 @@ impl App {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_install_requested_split_and_runtime_closure() {
+        let graph = json!({
+        "app":{"repo_depends":["a"],"repo_makedepends":[{"b":"b-tools"}]},
+        "a":{"repo_depends":["c"],"repo_makedepends":["unused"]},
+        "b":{"repo_depends":["c"]},"c":{},"unused":{}
+        });
+        let selected = local_deps("app", &graph).unwrap();
+        assert_eq!(
+            selected,
+            [("a", "a"), ("b", "b-tools"), ("c", "c")]
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .into()
+        );
+        assert!(local_deps("app", &json!({"app":{"repo_depends":[{"a":"../bad"}]}})).is_err());
     }
 }

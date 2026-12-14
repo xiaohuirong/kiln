@@ -1,0 +1,18 @@
+[Unit]
+Description=Kiln native devtools worker
+After=network.target
+
+[Service]
+User=kilnrunner
+Group=kiln
+RuntimeDirectory=kiln-native
+RuntimeDirectoryMode=0750
+Environment=TMPDIR=/var/lib/kiln-jobs
+ExecStart=/usr/local/bin/kiln worker /etc/kiln/native.toml
+Restart=on-failure
+RestartSec=10
+LimitCORE=0
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

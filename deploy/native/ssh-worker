@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+# Forced SSH command, accepts no user-supplied paths or options.
+set -euo pipefail
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  *" worker-status "*) action=worker-status ;;
+  *" worker-connect "*) action=worker-connect ;;
+  *) echo "Expected a Kiln daemon request" >&2; exit 1 ;;
+esac
+exec /usr/local/bin/kiln "$action" /etc/kiln/native.toml

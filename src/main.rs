@@ -15,6 +15,7 @@ mod build;
 mod executor;
 mod history;
 mod mcp;
+mod native;
 mod nodes;
 mod recipes;
 mod release;
@@ -252,6 +253,9 @@ impl App {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("native-build") {
+        return native::build();
+    }
     let cfg: V = serde_json::to_value(
         fs::read_to_string(args.get(2).map(String::as_str).unwrap_or("kiln.toml"))?
             .parse::<toml::Table>()?,
@@ -266,11 +270,13 @@ fn main() -> Result<()> {
         return remote::connect(&cfg);
     }
     if args.get(1).map(String::as_str) == Some("worker-status") {
-        let root = Path::new(cfg["rootfs"].as_str().context("missing rootfs")?);
-        ensure!(
-            root.join("usr/bin/makepkg").is_file() && Path::new("/usr/bin/bwrap").is_file(),
-            "missing worker tools"
-        );
+        if cfg["executor"] != "devtools" {
+            let root = Path::new(cfg["rootfs"].as_str().context("missing rootfs")?);
+            ensure!(
+                root.join("usr/bin/makepkg").is_file() && Path::new("/usr/bin/bwrap").is_file(),
+                "missing worker tools"
+            );
+        }
         println!("{}", remote::status(&cfg)?);
         return Ok(());
     }

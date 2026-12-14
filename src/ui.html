@@ -202,7 +202,7 @@ async function showNodes(){
    const online=s.online===true
    element('em',online?'在线':n.checked?'离线':'待探测',online?'success':n.checked?'failed':'')
    element('h2',n.node==='local'?'本地 Worker':n.node)
-   element('small',[n.arch,s.host,s.daemon_pid&&'守护进程 PID '+s.daemon_pid,s.version&&'Kiln '+s.version].filter(Boolean).join(' · '))
+   element('small',[n.arch,s.host,s.executor==="devtools"?"Clean Chroot":s.executor,s.daemon_pid&&'守护进程 PID '+s.daemon_pid,s.version&&'Kiln '+s.version].filter(Boolean).join(' · '))
    const state=n.paused?'已暂停接单':n.active.length||s.busy?'构建中':s.blocked?'等待资源':online?'空闲':'等待节点'
    element('p',state+'　'+n.active.length+' / '+n.slots+' 槽位占用　'+n.queued+' 排队')
    if(n.active.length)element('p',n.active.map(j=>'#'+j.id+' '+j.name).join(' · '))

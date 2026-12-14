@@ -17,6 +17,8 @@ cargo build --locked --release
 
 ## 构建配置
 
+使用 Arch 原生 devtools 和独立 chroot 的部署步骤见 [Clean Chroot Worker](deploy/native/README.md)。本地与 SSH Worker 都可使用此模式。仓库内依赖通过 lilac.yaml 的 repo_depends、repo_makedepends 声明，使用 -I 注入当前工作副本。
+
 ```toml
 name = "example"
 source = "/srv/kiln/packages"
@@ -55,7 +57,7 @@ python tests/smoke.py
 
 测试需要 Python、Git、Node.js、nvchecker、GnuPG、tar、bsdtar 和 repo-add。tests/production.py 需要预先准备的 rootfs 和本地镜像。tests/live.py 会访问真实外部系统，SSH 模式通过 KILN_SSH_NODE 指定主机。
 
-仅为信任的配方和维护者部署。HTTP 服务没有内置 TLS，远程访问应使用受保护的 HTTPS 入口。日志没有自动脱敏，令牌和签名私钥不要放入仓库。执行器和发布器共享服务账号，当前版本不适用于不受信任的多租户构建。
+仅为信任的配方和维护者部署。HTTP 服务没有内置 TLS，远程访问应使用受保护的 HTTPS 入口。日志没有自动脱敏，令牌和签名私钥不要放入仓库。内置执行器和发布器共享服务账号，单独部署的原生 Worker 使用独立账号。当前版本不适用于不受信任的多租户构建。
 
 ## 配方仓库
 

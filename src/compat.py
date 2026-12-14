@@ -61,6 +61,9 @@ def hook(stage):
     if stage in module: module[stage]()
     elif stage+'_script' in yaml: exec(yaml[stage+'_script'],scope)
     elif stage in yaml: scope[yaml[stage]]()
+if os.environ.get("KILN_STAGE"):
+    hook(os.environ["KILN_STAGE"])
+    sys.exit(0)
 hook('pre_build')
 subprocess.run(['makepkg','--syncdeps','--noconfirm','--holdver','--nosign'],check=True)
 hook('post_build')

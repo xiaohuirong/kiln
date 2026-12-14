@@ -19,7 +19,36 @@ impl App {
     pub fn workers(&self) -> u64 {
         self.config["workers"].as_u64().unwrap_or(1).clamp(1, 16)
     }
+    pub fn hook_stage(
+        &self,
+        id: i64,
+        work: &Path,
+        deps: &Path,
+        log: &fs::File,
+        stage: &str,
+    ) -> Result<()> {
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.current_dir(work).args(["-k", "10", "180"]);
+        self.namespace(
+            &mut cmd,
+            Path::new(self.config["rootfs"].as_str().context("hook rootfs")?),
+            work,
+            deps,
+            Some(stage),
+        )?;
+        self.execute(id, &mut cmd, log)
+    }
     pub fn sandbox(&self, cmd: &mut Command, root: &Path, work: &Path, out: &Path) -> Result<()> {
+        self.namespace(cmd, root, work, out, None)
+    }
+    fn namespace(
+        &self,
+        cmd: &mut Command,
+        root: &Path,
+        work: &Path,
+        out: &Path,
+        stage: Option<&str>,
+    ) -> Result<()> {
         ensure!(
             root.is_absolute() && root.join("usr/bin/makepkg").is_file(),
             "invalid rootfs"
@@ -44,6 +73,9 @@ impl App {
         let mirror = self.config["mirror_dir"].as_str();
         if self.allowed("compat", n) {
             ensure!(mirror.is_some(), "compat requires mirror_dir");
+            if let Some(stage) = stage {
+                cmd.args(["--setenv", "KILN_STAGE", stage]);
+            }
             let r = recipe(work)?;
             if let Some(aur) = self.config["aur_cache"].as_str() {
                 cmd.args(["--ro-bind", aur, "/aur"]);

@@ -156,6 +156,7 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
     let mut v = nodes::sample();
     let limit = check_load(&cfg, &v);
     if action == "status" {
+        v["executor"] = json!(cfg["executor"].as_str().unwrap_or("sandbox"));
         v["daemon_pid"] = json!(std::process::id());
         v["busy"] = json!(slot.try_lock().is_err());
         if let Err(e) = limit {
@@ -196,7 +197,14 @@ pub fn worker(cfg: V) -> Result<()> {
         fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if cfg["group_socket"] == true {
+            0o660
+        } else {
+            0o600
+        }),
+    )?;
     let slot = Arc::new(Mutex::new(()));
     eprintln!("kiln worker listening on {}", path.display());
     for stream in listener.incoming() {
@@ -248,8 +256,8 @@ fn execute_worker(
         reader: String::new(),
         name: "worker".into(),
     };
-    let root = app.config["rootfs"].as_str().context("missing rootfs")?;
-    let mut cmd = if app.config["light"] == true {
+    let native = app.config["executor"] == "devtools";
+    let mut cmd = if !native && app.config["light"] == true {
         let mut c = Command::new("/usr/bin/prlimit");
         c.args(["--cpu=15", "--", "/usr/bin/timeout"]);
         c
@@ -261,7 +269,13 @@ fn execute_worker(
         "15",
         &app.config["timeout"].as_u64().unwrap_or(3600).to_string(),
     ]);
-    app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
+    if native {
+        cmd.current_dir(&work)
+            .args(["/usr/bin/sudo", "-n", "/usr/local/bin/kiln", "native-build"]);
+    } else {
+        let root = app.config["rootfs"].as_str().context("missing rootfs")?;
+        app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
+    }
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     eprintln!("kiln-worker v1 {} host={}", app.arch, hostname.trim());
     cmd.stdin(Stdio::null());
@@ -336,11 +350,17 @@ impl App {
         frame(&mut file, V::Null)?;
         drop(file);
         if node == "local" {
-            cmd.arg(std::env::current_exe()?).arg("worker").arg(
-                self.config["worker_config"]
-                    .as_str()
-                    .context("worker_config required")?,
-            );
+            cmd.arg(std::env::current_exe()?)
+                .arg(if self.config["daemon_worker"] == true {
+                    "worker-connect"
+                } else {
+                    "worker"
+                })
+                .arg(
+                    self.config["worker_config"]
+                        .as_str()
+                        .context("worker_config required")?,
+                );
         } else {
             self.ssh_command(
                 cmd,
