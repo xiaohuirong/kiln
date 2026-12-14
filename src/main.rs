@@ -15,6 +15,7 @@ mod build;
 mod executor;
 mod history;
 mod mcp;
+mod recipes;
 mod release;
 mod remote;
 mod source;
@@ -115,7 +116,13 @@ impl App {
         }
         Ok(json!(list))
     }
-    fn plan(&self, n: &str, stack: &mut Vec<String>, out: &mut Vec<String>) -> Result<()> {
+    fn plan(
+        &self,
+        root: &dyn Fn(&str) -> PathBuf,
+        n: &str,
+        stack: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
         ensure!(valid(n), "invalid package name");
         if out.iter().any(|x| x == n) {
             return Ok(());
@@ -124,7 +131,7 @@ impl App {
             stack.len() < 100 && !stack.iter().any(|x| x == n),
             "dependency cycle or depth exceeded: {stack:?} {n}"
         );
-        let p = self.sources().join(n);
+        let p = root(n);
         ensure!(
             !p.is_symlink() && p.join("PKGBUILD").is_file(),
             "unknown package {n}"
@@ -143,7 +150,7 @@ impl App {
                                 .map(String::as_str)
                         })
                         .context("unsupported dependency format")?;
-                    self.plan(base, stack, out)?;
+                    self.plan(root, base, stack, out)?;
                 }
             }
         }
@@ -155,27 +162,40 @@ impl App {
         let _guard = source::SOURCE
             .read()
             .map_err(|_| anyhow::anyhow!("source unavailable"))?;
+        self.snapshot(n, changed_only, None)
+    }
+    fn snapshot(&self, n: &str, changed_only: bool, overlay: Option<&Path>) -> Result<V> {
+        let sources = self.sources();
+        let root = |x: &str| {
+            if x == n
+                && let Some(p) = overlay
+            {
+                p.to_owned()
+            } else {
+                sources.join(x)
+            }
+        };
         let mut order = vec![];
-        self.plan(n, &mut vec![], &mut order)?;
+        self.plan(&root, n, &mut vec![], &mut order)?;
         let mut c = self.db()?;
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let active: i64 = t.query_row(
-            "select coalesce(max(id),0) from jobs where name=? and status in ('queued','running')",
+            "select coalesce(max(id),0) from jobs where id not in (select job from trials) and name=? and status in ('queued','running')",
             [n],
             |r| r.get(0),
         )?;
-        if active > 0 {
+        if overlay.is_none() && active > 0 {
             return Ok(json!({"id":active,"existing":true}));
         }
         let mut h = Sha256::new();
         for x in &order {
             h.update(x);
-            copy_tree(&self.sources().join(x), None, &mut h)?
+            copy_tree(&root(x), None, &mut h)?
         }
         let digest = format!("{:x}", h.finalize());
         if changed_only
             && t.query_row(
-                "select coalesce((select digest=?2 from jobs where name=?1 and status='success' order by id desc limit 1),0)",
+                "select coalesce((select digest=?2 from jobs where id not in (select job from trials) and name=?1 and status='success' order by id desc limit 1),0)",
                 params![n, digest],
                 |r| r.get::<_, bool>(0),
             )?
@@ -187,6 +207,9 @@ impl App {
             params![n, digest, serde_json::to_string(&order)?],
         )?;
         let id = t.last_insert_rowid();
+        if overlay.is_some() {
+            t.execute("insert into trials values(?)", [id])?;
+        }
         if let Some(rev) = self.revision() {
             t.execute("insert into revisions values(?,?)", params![id, rev])?;
         }
@@ -205,11 +228,7 @@ impl App {
         let mut check = Sha256::new();
         for x in &order {
             check.update(x);
-            copy_tree(
-                &self.sources().join(x),
-                Some(&dir.join("source").join(x)),
-                &mut check,
-            )?;
+            copy_tree(&root(x), Some(&dir.join("source").join(x)), &mut check)?;
         }
         ensure!(
             format!("{:x}", check.finalize()) == digest,
@@ -220,8 +239,8 @@ impl App {
     }
     fn jobs(&self, id: i64) -> Result<V> {
         let c = self.db()?;
-        let mut q=c.prepare("select id,name,status,created,finished,digest,plan,error,artifacts,published,(select rev from revisions where job=jobs.id) from jobs where ?1=0 or id=?1 order by id desc limit 100")?;
-        let rows=q.query_map([id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?,"finished":r.get::<_,Option<i64>>(4)?,"sha256":r.get::<_,String>(5)?,"plan":serde_json::from_str::<V>(&r.get::<_,String>(6)?).unwrap_or_default(),"error":r.get::<_,String>(7)?,"artifacts":serde_json::from_str::<V>(&r.get::<_,String>(8)?).unwrap_or_default(),"published":r.get::<_,bool>(9)?,"revision":r.get::<_,Option<String>>(10)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut q=c.prepare("select id,name,status,created,finished,digest,plan,error,artifacts,published,(select rev from revisions where job=jobs.id),exists(select 1 from trials where job=jobs.id) from jobs where ?1=0 or id=?1 order by id desc limit 100")?;
+        let rows=q.query_map([id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?,"finished":r.get::<_,Option<i64>>(4)?,"sha256":r.get::<_,String>(5)?,"plan":serde_json::from_str::<V>(&r.get::<_,String>(6)?).unwrap_or_default(),"error":r.get::<_,String>(7)?,"artifacts":serde_json::from_str::<V>(&r.get::<_,String>(8)?).unwrap_or_default(),"published":r.get::<_,bool>(9)?,"trial":r.get::<_,bool>(11)?,"revision":r.get::<_,Option<String>>(10)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if id == 0 {
             Ok(json!(rows))
         } else {
@@ -314,6 +333,8 @@ fn main() -> Result<()> {
     db.execute_batch("pragma journal_mode=WAL;
  create table if not exists revisions(job integer primary key,rev text);
  create table if not exists checks(job integer primary key,versions text);
+ create table if not exists trials(job integer primary key);
+ create table if not exists drafts(pkg text,file text,base text,body text,primary key(pkg,file));
  create table if not exists jobs(id integer primary key autoincrement,name text,status text,created integer default(unixepoch()),finished integer,digest text,plan text,error text default '',artifacts text default '[]',published integer default 0);
  update jobs set status='interrupted',error='server restarted',finished=unixepoch() where status in ('running','cancelling');")?;
     let identity = json!([

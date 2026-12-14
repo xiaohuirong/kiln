@@ -163,6 +163,7 @@ impl App {
     }
     pub fn publish(&self, id: i64) -> Result<V> {
         let job = self.jobs(id)?;
+        ensure!(job["trial"] != true, "trial builds cannot be published");
         ensure!(job["status"] == "success", "build not successful");
         let base = self.state.join("mirror");
         fs::create_dir_all(&base)?;

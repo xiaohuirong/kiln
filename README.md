@@ -56,3 +56,17 @@ python tests/smoke.py
 测试需要 Python、Git、Node.js、nvchecker、GnuPG、tar、bsdtar 和 repo-add。tests/production.py 需要预先准备的 rootfs 和本地镜像。tests/live.py 会访问真实外部系统，SSH 模式通过 KILN_SSH_NODE 指定主机。
 
 仅为信任的配方和维护者部署。HTTP 服务没有内置 TLS，远程访问应使用受保护的 HTTPS 入口。日志没有自动脱敏，令牌和签名私钥不要放入仓库。执行器和发布器共享服务账号，当前版本不适用于不受信任的多租户构建。
+
+## 配方仓库
+
+登录后进入「配方仓库」，搜索包名并选择文件。支持包目录第一层、文件名符合 Kiln 命名规则的 UTF-8 普通文本，单文件上限 128 KiB。反向代理的请求体上限建议设为 1 MiB，以容纳 JSON 转义。
+
+管理员可以保存共享草稿、预览差异和试构建。草稿在 SQLite 中持久化，保存不会修改 Git 快照或触发构建。试构建仅将当前文件的草稿加入任务快照，其他文件与依赖取自当前仓库。试构建不能发布，日志对只读账号可见。配方会执行代码，只允许受信任的管理员操作。
+
+对于配置了 HTTPS GitHub 源并已同步的实例，可通过安全上下文中的「提交到 GitHub」写入 main。浏览器使用临时输入的仓库 Contents 读写令牌直接请求 GitHub，提交时检查远端文件版本。成功后请求 Kiln 同步，由 build_changes 决定是否启动正式构建。同步失败时请先核对远端记录。若出现冲突，先复制草稿，再丢弃并基于最新版本重新编辑。
+
+- GET `api/v1/recipes/{pkg}` 列出文件。
+- GET `api/v1/recipes/{pkg}/{file}` 返回仓库内容。管理员另可读取草稿、冲突标志和 etag。
+- POST 到同一文件路径，传入 `{"etag":"…","text":"…"}` 保存草稿，或传入 etag 和 action（build 或 discard）试构建或丢弃。过期写入返回 HTTP 409。
+
+运行 `cargo build` 后执行 `python tests/recipes.py` 和 `python tests/editor_browser.py`。浏览器测试需要 Firefox，使用临时配置和模拟的 GitHub 请求。

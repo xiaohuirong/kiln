@@ -57,6 +57,10 @@ fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<Res
     if !(admin || method == "GET" && authorized(&a.reader)) {
         return Ok(data(json!({"error":"authorization required"}), 401));
     }
+    if let ["", "api", "v1", "recipes", pkg, tail @ ..] = parts.as_slice() {
+        let (v, status) = recipes::handle(a, pkg, tail, admin, &method, r.as_reader())?;
+        return Ok(data(v, status));
+    }
     let v = match (method.as_str(), parts.as_slice()) {
         ("POST", ["", "api", "v1", "sync"]) => a.sync()?,
         ("POST", ["", "api", "v1", "check", n]) => a.check_versions(n)?,
@@ -77,6 +81,7 @@ fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<Res
         ("POST", ["", "api", "v1", "jobs", id, "cancel"]) => a.cancel(num(id)?)?,
         ("POST", ["", "api", "v1", "jobs", id, "retry"]) => {
             let j = a.jobs(num(id)?)?;
+            ensure!(j["trial"] != true, "retry from editor");
             a.enqueue(j["name"].as_str().context("missing name")?, false)?
         }
         ("GET", ["", "api", "v1", "jobs", id, "diagnosis"]) => {
@@ -106,7 +111,7 @@ fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<Res
         ("GET", ["", "api", "v1", "jobs", id]) => a.jobs(num(id)?)?,
         ("GET", ["", "api", "v1", "plans", name]) => {
             let mut order = vec![];
-            a.plan(name, &mut vec![], &mut order)?;
+            a.plan(&|n| a.sources().join(n), name, &mut vec![], &mut order)?;
             json!({"order":order,"arch":a.arch,"builder":a.config["builder"]})
         }
         ("GET", ["", "api", "v1", "jobs", id, "log"]) => {
