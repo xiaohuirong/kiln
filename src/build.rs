@@ -260,7 +260,7 @@ impl App {
     fn next(&self) -> Result<bool> {
         let c = self.db()?;
         use rusqlite::OptionalExtension;
-        let Some(id)=c.query_row("update jobs set status='running' where id=(select min(id) from jobs where status='queued') returning id",[],|r|r.get::<_,i64>(0)).optional()? else {return Ok(false)};
+        let Some(id)=c.query_row("update jobs set status='running' where id=(select min(id) from jobs where status='queued' and (select paused=0 and ready=1 from node)) returning id",[],|r|r.get::<_,i64>(0)).optional()? else {return Ok(false)};
         let result = fs::File::create(self.job(id).join("log"))
             .map_err(anyhow::Error::from)
             .and_then(|f| self.build(id, &f));

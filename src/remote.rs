@@ -89,7 +89,135 @@ impl Drop for Temp {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Mutex;
+fn socket(cfg: &V) -> Result<UnixStream> {
+    Ok(UnixStream::connect(
+        cfg["socket"].as_str().context("missing socket")?,
+    )?)
+}
+pub fn status(cfg: &V) -> Result<V> {
+    if cfg.get("socket").is_none() {
+        return Ok(nodes::sample());
+    }
+    let mut s = socket(cfg)?;
+    frame(&mut s, json!("status"))?;
+    read(&mut s)
+}
+pub fn connect(cfg: &V) -> Result<()> {
+    let mut s = socket(cfg)?;
+    frame(&mut s, json!("build"))?;
+    let mut input = s.try_clone()?;
+    let upload = thread::spawn(move || -> Result<()> {
+        std::io::copy(&mut std::io::stdin().lock(), &mut input)?;
+        input.shutdown(std::net::Shutdown::Write)?;
+        Ok(())
+    });
+    loop {
+        let msg = read(&mut s)?;
+        if let Some(line) = msg["log"].as_str() {
+            eprint!("{line}");
+            continue;
+        }
+        ensure!(
+            msg["ready"] == true,
+            "{}",
+            msg["error"].as_str().unwrap_or("worker unavailable")
+        );
+        break;
+    }
+    upload
+        .join()
+        .map_err(|_| anyhow::anyhow!("upload failed"))??;
+    std::io::copy(&mut s, &mut std::io::stdout().lock())?;
+    Ok(())
+}
+fn check_load(cfg: &V, stats: &V) -> Result<()> {
+    if cfg["light"] == true {
+        ensure!(
+            stats["temp"].as_f64().is_some_and(|v| v < 68.),
+            "temperature high or unknown"
+        );
+        ensure!(
+            stats["load"].as_f64().is_some_and(|v| v < 1.5),
+            "load high or unknown"
+        );
+        ensure!(
+            stats["available"].as_u64().is_some_and(|v| v > 768),
+            "low memory"
+        );
+    }
+    Ok(())
+}
+fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    s.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let action = read(s)?;
+    let mut v = nodes::sample();
+    let limit = check_load(&cfg, &v);
+    if action == "status" {
+        v["daemon_pid"] = json!(std::process::id());
+        v["busy"] = json!(slot.try_lock().is_err());
+        if let Err(e) = limit {
+            v["blocked"] = json!(e.to_string())
+        }
+        return frame(s, v);
+    }
+    ensure!(action == "build", "unknown request");
+    let _guard = slot
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("worker busy"))?;
+    limit?;
+    eprintln!("accepted build pid={}", std::process::id());
+    execute_worker(cfg, s.try_clone()?, s, true)
+}
 pub fn worker(cfg: V) -> Result<()> {
+    let Some(path) = cfg.get("socket") else {
+        return execute_worker(
+            cfg,
+            std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            false,
+        );
+    };
+    let path = Path::new(path.as_str().context("invalid socket")?);
+    ensure!(path.is_absolute(), "expected absolute socket path");
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("sock.lock"))?;
+    lock.try_lock().context("worker already running")?;
+    if path.exists() {
+        use std::os::unix::fs::FileTypeExt;
+        ensure!(
+            path.symlink_metadata()?.file_type().is_socket(),
+            "not a socket"
+        );
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let slot = Arc::new(Mutex::new(()));
+    eprintln!("kiln worker listening on {}", path.display());
+    for stream in listener.incoming() {
+        let mut s = stream?;
+        let slot = slot.clone();
+        let cfg = cfg.clone();
+        thread::Builder::new().spawn(move || {
+            if let Err(e) = handle(cfg, &mut s, &slot) {
+                eprintln!("worker: {e:#}");
+                let _ = frame(&mut s, json!({"error":format!("{e:#}")}));
+            }
+        })?;
+    }
+    Ok(())
+}
+fn execute_worker(
+    cfg: V,
+    mut input: impl Read,
+    output: &mut impl Write,
+    daemon: bool,
+) -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "kiln-worker-{}-{}",
         std::process::id(),
@@ -103,7 +231,7 @@ pub fn worker(cfg: V) -> Result<()> {
     let deps = path.join("deps");
     fs::create_dir(&work)?;
     fs::create_dir(&deps)?;
-    let mut input = std::io::stdin().lock();
+
     let header = read(&mut input)?;
     ensure!(
         header["protocol"] == 1 && header["arch"] == std::env::consts::ARCH,
@@ -112,6 +240,7 @@ pub fn worker(cfg: V) -> Result<()> {
     receive(&mut input, &path, false)?;
     let app = App {
         root: work.clone(),
+        source_state: path.clone(),
         state: path,
         arch: std::env::consts::ARCH.into(),
         config: cfg,
@@ -120,7 +249,13 @@ pub fn worker(cfg: V) -> Result<()> {
         name: "worker".into(),
     };
     let root = app.config["rootfs"].as_str().context("missing rootfs")?;
-    let mut cmd = Command::new("/usr/bin/timeout");
+    let mut cmd = if app.config["light"] == true {
+        let mut c = Command::new("/usr/bin/prlimit");
+        c.args(["--cpu=15", "--", "/usr/bin/timeout"]);
+        c
+    } else {
+        Command::new("/usr/bin/timeout")
+    };
     cmd.args([
         "-k",
         "15",
@@ -129,16 +264,57 @@ pub fn worker(cfg: V) -> Result<()> {
     app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     eprintln!("kiln-worker v1 {} host={}", app.arch, hostname.trim());
-    let s = cmd
-        .stdout(Stdio::from(std::io::stderr()))
-        .stdin(Stdio::null())
-        .status()?;
-    ensure!(s.success(), "worker failed {s}");
-    let mut output = std::io::stdout().lock();
-    send(&mut output, &work, "", true)?;
-    frame(&mut output, V::Null)
+    cmd.stdin(Stdio::null());
+    if daemon {
+        let (mut reader, writer) = UnixStream::pair()?;
+        use std::os::fd::OwnedFd;
+        let mut child = cmd
+            .stdout(OwnedFd::from(writer.try_clone()?))
+            .stderr(OwnedFd::from(writer))
+            .spawn()?;
+        drop(cmd);
+        let mut buf = [0; 2048];
+        let mut connected = true;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if connected
+                && frame(output, json!({"log":String::from_utf8_lossy(&buf[..n])})).is_err()
+            {
+                connected = false
+            }
+        }
+        let status = child.wait()?;
+        ensure!(status.success(), "worker failed {status}");
+        frame(output, json!({"ready":true}))?;
+    } else {
+        let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
+        ensure!(status.success(), "worker failed {status}");
+    }
+    send(output, &work, "", true)?;
+    frame(output, V::Null)
 }
 impl App {
+    pub fn ssh_command(&self, cmd: &mut Command, node: &str, action: &str) -> Result<()> {
+        ensure!(valid(node), "invalid SSH node");
+        let worker = if self.config["user_worker"] == true {
+            r#"exec "$HOME/.local/lib/kiln/kiln" worker "$HOME/.config/kiln/worker.toml""#
+        } else {
+            "if [ -x /usr/local/bin/kiln ]; then exec /usr/local/bin/kiln worker /etc/kiln/worker.toml; else exec /usr/bin/kiln worker /etc/kiln/worker.toml; fi"
+        };
+        cmd.args([
+            "/usr/bin/ssh",
+            "-T",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oConnectTimeout=15",
+            node,
+            &worker.replace(" worker ", &format!(" {action} ")),
+        ]);
+        Ok(())
+    }
     pub fn remote(
         &self,
         id: i64,
@@ -166,21 +342,15 @@ impl App {
                     .context("worker_config required")?,
             );
         } else {
-            ensure!(valid(node), "invalid SSH node");
-            let worker = if self.config["user_worker"] == true {
-                r#"exec "$HOME/.local/lib/kiln/kiln" worker "$HOME/.config/kiln/worker.toml""#
-            } else {
-                "if [ -x /usr/local/bin/kiln ]; then exec /usr/local/bin/kiln worker /etc/kiln/worker.toml; else exec /usr/bin/kiln worker /etc/kiln/worker.toml; fi"
-            };
-            cmd.args([
-                "/usr/bin/ssh",
-                "-T",
-                "-oBatchMode=yes",
-                "-oStrictHostKeyChecking=yes",
-                "-oConnectTimeout=15",
+            self.ssh_command(
+                cmd,
                 node,
-                worker,
-            ]);
+                if self.config["daemon_worker"] == true {
+                    "worker-connect"
+                } else {
+                    "worker"
+                },
+            )?;
         }
         writeln!(&*log, "worker: {node} / {}", self.arch)?;
         let mut child = cmd

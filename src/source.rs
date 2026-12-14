@@ -20,10 +20,11 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
 }
 impl App {
     pub fn sources(&self) -> PathBuf {
-        fs::read_link(self.state.join("current-source")).unwrap_or_else(|_| self.root.clone())
+        fs::read_link(self.source_state.join("current-source"))
+            .unwrap_or_else(|_| self.root.clone())
     }
     pub fn revision(&self) -> Option<String> {
-        fs::read_link(self.state.join("current-source"))
+        fs::read_link(self.source_state.join("current-source"))
             .ok()
             .and_then(|p| p.parent()?.file_name()?.to_str().map(String::from))
     }

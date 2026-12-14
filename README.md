@@ -70,3 +70,33 @@ python tests/smoke.py
 - POST 到同一文件路径，传入 `{"etag":"…","text":"…"}` 保存草稿，或传入 etag 和 action（build 或 discard）试构建或丢弃。过期写入返回 HTTP 409。
 
 运行 `cargo build` 后执行 `python tests/recipes.py` 和 `python tests/editor_browser.py`。浏览器测试需要 Firefox，使用临时配置和模拟的 GitHub 请求。
+
+## 多架构与常驻 Worker
+
+一个 `kiln serve` 进程可以同时调度本地和远程构建。主配置保留本机架构，在配置文件末尾添加目标表。每个架构当前对应一个节点，可设置多个并行槽位。各架构共用 Git 快照和访问令牌，分别保存队列、草稿、日志和镜像。自动同步后的构建仍由主架构执行。附加架构通过网页手动触发。
+
+```toml
+[targets.aarch64]
+builder = "arch"
+node = "arm-builder"
+user_worker = true
+daemon_worker = true
+workers = 1
+timeout = 95
+probe_interval = 180
+```
+
+节点名是 Kiln 服务账号的 SSH 主机别名。使用独立密钥并固定主机公钥。远端安装同一源码编译的目标架构二进制到 ~/.local/lib/kiln/kiln。在 ~/.config/kiln/worker.toml 中使用实际用户的绝对路径，将配置目录权限设为 0700。
+
+```toml
+rootfs = "/"
+timeout = 55
+socket = "/home/alarm/.config/kiln/worker.sock"
+light = true
+```
+
+配置 socket 后，`kiln worker` 会常驻并监听本地 Unix 套接字，每个守护进程同时处理一个任务。省略 socket 时保留原有标准输入输出模式。SSH 使用 `kiln worker-connect` 转发任务，`kiln worker-status` 读取守护进程的采样数据。无需开放额外 TCP 端口。可参考 deploy/arm-light.sh 为专用公钥配置 restrict 和强制命令。
+
+四核树莓派示例见 deploy/kiln-worker-light.service。复制到 ~/.config/systemd/user 后执行 `systemctl --user enable --now kiln-worker-light.service`，需要退出登录后仍运行时启用 loginctl enable-linger。该示例绑定 CPU 2，CPU 配额为单核 25%，每进程地址空间上限 192 MiB。light 模式要求温度低于 68 °C、一分钟负载低于 1.5、可用内存大于 768 MiB。仅适用于轻量离线任务，依赖必须已就绪。
+
+在「构建节点」中查看本地和远程状态，管理员可探测、暂停和恢复。暂停设置持久化，正在执行的任务继续，未开始的任务保持排队。远程自动探测由 probe_interval 启用，单位为秒。探测失败时暂停派发，探测恢复后继续。节点 API 为 GET `api/v1/nodes` 和 POST `api/v1/nodes/{arch}/{probe|pause|resume}`。附加架构的任务和镜像路径以 `targets/{arch}/` 为前缀。

@@ -14,9 +14,23 @@ fn num(s: &str) -> Result<i64> {
     ensure!(id > 0, "invalid job id");
     Ok(id)
 }
-fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<ResponseBox> {
+fn route(
+    apps: &[Arc<App>],
+    r: &mut Request,
+    publish: &std::sync::Mutex<()>,
+) -> Result<ResponseBox> {
     let path = r.url().to_owned();
     let parts: Vec<_> = path.split('/').collect();
+    let (a, parts) = if let ["", "targets", arch, tail @ ..] = parts.as_slice() {
+        let Some(target) = apps.iter().skip(1).find(|a| a.arch == *arch) else {
+            return Ok(data(json!({"error":"unknown target"}), 404));
+        };
+        let mut route = vec![""];
+        route.extend_from_slice(tail);
+        (target, route)
+    } else {
+        (&apps[0], parts)
+    };
     let method = r.method().as_str().to_owned();
     if method == "GET" && path == "/" {
         return Ok(Response::from_string(include_str!("ui.html"))
@@ -62,7 +76,17 @@ fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<Res
         return Ok(data(v, status));
     }
     let v = match (method.as_str(), parts.as_slice()) {
-        ("POST", ["", "api", "v1", "sync"]) => a.sync()?,
+        ("GET", ["", "api", "v1", "nodes"]) => V::Array(
+            apps.iter()
+                .map(|a| a.node_info())
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ("POST", ["", "api", "v1", "nodes", arch, action]) => apps
+            .iter()
+            .find(|a| a.arch == *arch)
+            .context("unknown node")?
+            .manage(action)?,
+        ("POST", ["", "api", "v1", "sync"]) => apps[0].sync()?,
         ("POST", ["", "api", "v1", "check", n]) => a.check_versions(n)?,
         ("GET", ["", "api", "v1", "history", offset]) => a.history(offset.parse()?, None)?,
         ("GET", ["", "api", "v1", "history", offset, n]) => a.history(offset.parse()?, Some(n))?,
@@ -76,7 +100,7 @@ fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<Res
         ("GET", ["", "api", "v1", "health"]) => {
             a.db()?
                 .query_row("select count(*) from jobs", [], |r| r.get::<_, i64>(0))?;
-            json!({"status":"ok","role":if admin{"admin"}else{"reader"},"workers":a.workers(),"node":a.config["node"],"revision":a.revision(),"version":env!("CARGO_PKG_VERSION")})
+            json!({"target_note":a.config["target_note"],"architectures":apps.iter().map(|a|&a.arch).collect::<Vec<_>>(),"arch":a.arch,"status":"ok","role":if admin{"admin"}else{"reader"},"workers":a.workers(),"node":a.config["node"],"revision":a.revision(),"version":env!("CARGO_PKG_VERSION")})
         }
         ("POST", ["", "api", "v1", "jobs", id, "cancel"]) => a.cancel(num(id)?)?,
         ("POST", ["", "api", "v1", "jobs", id, "retry"]) => {
@@ -134,17 +158,21 @@ fn route(a: &App, r: &mut Request, publish: &std::sync::Mutex<()>) -> Result<Res
     };
     Ok(data(v, 200))
 }
-pub fn serve(a: Arc<App>) -> Result<()> {
+pub fn serve(apps: Vec<Arc<App>>) -> Result<()> {
+    let a = &apps[0];
     let addr = a.config["listen"].as_str().unwrap_or("127.0.0.1:8787");
     let server = Arc::new(Server::http(addr).map_err(|e| anyhow::anyhow!("{e}"))?);
     eprintln!("http://{addr}  token: {}", a.state.join("token").display());
-    a.start();
+    for target in &apps {
+        target.start_monitor()?;
+        target.start();
+    }
     let publish = Arc::new(std::sync::Mutex::new(()));
     thread::scope(|scope| {
         for _ in 0..6 {
             scope.spawn(|| {
                 for mut r in server.incoming_requests() {
-                    let res = route(&a, &mut r, &publish)
+                    let res = route(&apps, &mut r, &publish)
                         .unwrap_or_else(|e| data(json!({"error":format!("{e:#}")}), 400));
                     let _ = r.respond(
                         res.with_header(header("Cache-Control", "no-store"))

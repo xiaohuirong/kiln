@@ -15,6 +15,7 @@ mod build;
 mod executor;
 mod history;
 mod mcp;
+mod nodes;
 mod recipes;
 mod release;
 mod remote;
@@ -24,6 +25,7 @@ mod web;
 struct App {
     root: PathBuf,
     state: PathBuf,
+    source_state: PathBuf,
     config: V,
     token: String,
     reader: String,
@@ -260,6 +262,18 @@ fn main() -> Result<()> {
     if args.get(1).map(String::as_str) == Some("worker") {
         return remote::worker(cfg);
     }
+    if args.get(1).map(String::as_str) == Some("worker-connect") {
+        return remote::connect(&cfg);
+    }
+    if args.get(1).map(String::as_str) == Some("worker-status") {
+        let root = Path::new(cfg["rootfs"].as_str().context("missing rootfs")?);
+        ensure!(
+            root.join("usr/bin/makepkg").is_file() && Path::new("/usr/bin/bwrap").is_file(),
+            "missing worker tools"
+        );
+        println!("{}", remote::status(&cfg)?);
+        return Ok(());
+    }
     let root = fs::canonicalize(
         cfg["source"]
             .as_str()
@@ -279,6 +293,7 @@ fn main() -> Result<()> {
     let state = PathBuf::from(cfg["state"].as_str().unwrap_or("state"));
     let mut app = App {
         root,
+        source_state: state.clone(),
         state,
         config: cfg,
         token: String::new(),
@@ -294,68 +309,107 @@ fn main() -> Result<()> {
         args.get(1).map(String::as_str) == Some("serve"),
         "kiln serve|scan CONFIG"
     );
-    ensure!(
-        matches!(
-            app.config["builder"].as_str(),
-            Some("arch" | "plugin" | "archive")
-        ),
-        "builder must be arch, plugin or archive"
-    );
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&app.state)?;
-    app.state = app.state.canonicalize()?;
-    ensure!(!app.state.starts_with(&app.root), "state inside sources");
-    let lock = fs::File::create(app.state.join("lock"))?;
-    lock.try_lock().context("state in use")?;
-    for (file, secret) in [("token", &mut app.token), ("reader-token", &mut app.reader)] {
-        let key = app.state.join(file);
-        if !key.exists() {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut bytes = [0; 32];
-            fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-            writeln!(
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&key)?,
-                "{:x}",
-                Sha256::digest(bytes)
-            )?;
+    let mut apps = vec![];
+    let mut locks = vec![];
+    locks.push(app.initialize(true)?);
+    app.source_state = app.state.clone();
+    if let Some(targets) = app.config.get("targets") {
+        for (arch, cfg) in targets.as_object().context("expected targets table")? {
+            ensure!(
+                valid(arch) && arch != &app.arch && cfg.is_object(),
+                "invalid target {arch}"
+            );
+            ensure!(
+                ["interval", "watch", "git_url", "build_changes"]
+                    .iter()
+                    .all(|k| cfg.get(k).is_none()),
+                "only the primary target schedules sync"
+            );
+            let mut target = App {
+                root: app.root.clone(),
+                source_state: app.state.clone(),
+                state: app.state.join("targets").join(arch),
+                config: cfg.clone(),
+                token: app.token.clone(),
+                reader: app.reader.clone(),
+                arch: arch.clone(),
+                name: app.name.clone(),
+            };
+            locks.push(target.initialize(false)?);
+            apps.push(Arc::new(target));
         }
-        *secret = fs::read_to_string(&key)?.trim().to_owned();
-        ensure!(secret.len() >= 32, "invalid token");
     }
-    let db = app.db()?;
-    db.execute_batch("pragma journal_mode=WAL;
+    apps.insert(0, Arc::new(app));
+    web::serve(apps)
+}
+impl App {
+    fn initialize(&mut self, primary: bool) -> Result<fs::File> {
+        let app = self;
+        ensure!(
+            matches!(
+                app.config["builder"].as_str(),
+                Some("arch" | "plugin" | "archive")
+            ),
+            "builder must be arch, plugin or archive"
+        );
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&app.state)?;
+        app.state = app.state.canonicalize()?;
+        ensure!(!app.state.starts_with(&app.root), "state inside sources");
+        let lock = fs::File::create(app.state.join("lock"))?;
+        lock.try_lock().context("state in use")?;
+        if primary {
+            for (file, secret) in [("token", &mut app.token), ("reader-token", &mut app.reader)] {
+                let key = app.state.join(file);
+                if !key.exists() {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut bytes = [0; 32];
+                    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                    writeln!(
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&key)?,
+                        "{:x}",
+                        Sha256::digest(bytes)
+                    )?;
+                }
+                *secret = fs::read_to_string(&key)?.trim().to_owned();
+                ensure!(secret.len() >= 32, "invalid token");
+            }
+        }
+        let db = app.db()?;
+        db.execute_batch("pragma journal_mode=WAL;
  create table if not exists revisions(job integer primary key,rev text);
  create table if not exists checks(job integer primary key,versions text);
  create table if not exists trials(job integer primary key);
  create table if not exists drafts(pkg text,file text,base text,body text,primary key(pkg,file));
  create table if not exists jobs(id integer primary key autoincrement,name text,status text,created integer default(unixepoch()),finished integer,digest text,plan text,error text default '',artifacts text default '[]',published integer default 0);
  update jobs set status='interrupted',error='server restarted',finished=unixepoch() where status in ('running','cancelling');")?;
-    let identity = json!([
-        app.root,
-        app.name,
-        app.arch,
-        app.config["builder"],
-        app.config["plugin"],
-        app.config["format"]
-    ])
-    .to_string();
-    db.execute_batch("create table if not exists identity(value text unique);")?;
-    db.execute(
-        "insert into identity select ? where not exists(select 1 from identity)",
-        [&identity],
-    )?;
-    ensure!(
-        db.query_row("select value from identity", [], |r| r.get::<_, String>(0))? == identity,
-        "repository or executor changed, use separate state"
-    );
-    app.import_history()?;
-    app.reconcile()?;
-    web::serve(Arc::new(app))
+        let identity = json!([
+            app.root,
+            app.name,
+            app.arch,
+            app.config["builder"],
+            app.config["plugin"],
+            app.config["format"]
+        ])
+        .to_string();
+        db.execute_batch("create table if not exists identity(value text unique);")?;
+        db.execute(
+            "insert into identity select ? where not exists(select 1 from identity)",
+            [&identity],
+        )?;
+        ensure!(
+            db.query_row("select value from identity", [], |r| r.get::<_, String>(0))? == identity,
+            "repository or executor changed, use separate state"
+        );
+        app.import_history()?;
+        app.reconcile()?;
+        Ok(lock)
+    }
 }

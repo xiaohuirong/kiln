@@ -1,0 +1,22 @@
+[Unit]
+Description=Kiln lightweight build worker
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+ExecStart=%h/.local/lib/kiln/kiln worker %h/.config/kiln/worker.toml
+Restart=on-failure
+RestartSec=10
+UMask=0077
+Environment=MALLOC_ARENA_MAX=1
+CPUQuota=25%
+CPUAffinity=2
+TasksMax=40
+Nice=15
+LimitAS=192M
+LimitFSIZE=32M
+LimitCORE=0
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

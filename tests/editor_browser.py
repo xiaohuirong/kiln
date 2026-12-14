@@ -9,7 +9,7 @@ with tempfile.TemporaryDirectory() as state:
         sock.bind(("127.0.0.1",0))
         host="127.0.0.1:%d"%sock.getsockname()[1]
     url="http://"+host+"/"
-    (root/'config').write_text(f'listen="{host}"\nsource="packages"\nbuilder="archive"')
+    (root/'config').write_text(f'listen="{host}"\nsource="packages"\nbuilder="archive"\n[targets.aarch64]\nbuilder="archive"')
     server=subprocess.Popen([Path('target/debug/kiln').resolve(),'serve','config'],cwd=root)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +79,18 @@ with tempfile.TemporaryDirectory() as state:
                 page("window.confirm=()=>true;document.getElementById('trial').click()")
                 wait("document.getElementById('title').textContent.includes('试构建')")
                 assert js("return document.getElementById('pub').hidden")
+                page("document.querySelector('#architectures button:last-child').click()")
+                wait("document.getElementById('meta').textContent.includes('aarch64')")
+                assert not js("return document.getElementById('title').textContent.includes('试构建')")
+                wait("!document.getElementById('pages').hidden")
+                page("document.querySelector('#architectures button:first-child').click()")
+                wait("document.getElementById('title').textContent.includes('试构建')")
+                page("document.getElementById('nodes').click()")
+                wait("document.querySelectorAll('#nodeCards article').length===2")
+                page("document.querySelector('#nodeCards article:last-child button:last-child').click()")
+                wait("document.getElementById('nodeCards').textContent.includes('恢复接单')")
+                page("document.querySelector('#nodeCards article:last-child button:last-child').click()")
+                wait("!document.getElementById('nodeCards').textContent.includes('恢复接单')")
                 print("Firefox recipe editor OK")
             finally:
                 p.terminate()

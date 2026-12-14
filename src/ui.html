@@ -3,10 +3,12 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#19232e;font:15px/1.6 system-ui,sans-serif}main{max-width:1220px;margin:auto;padding:0 4%}header,form,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:22px 0;border-bottom:1px solid #dfe3e8}b{font-size:23px;letter-spacing:-1px}b:before{content:"◩";color:#ed6231;margin-right:9px}small,time,#meta{color:#657387}h1{font-size:28px;margin:30px 0 14px}button,input{font:inherit;padding:9px 16px;border-radius:8px;border:1px solid #dae0e6;background:white;color:inherit;max-width:100%}button{cursor:pointer}button:hover{border-color:#e36332}form button,#pub{background:#223345;color:white}input{flex:1;min-width:165px}#auth{margin-left:auto}section{display:grid;grid-template-columns:32% 1fr;gap:20px;margin-top:24px}article,aside{background:white;border:1px solid #e0e4ea;border-radius:13px;padding:20px;min-width:0}aside{padding:10px;max-height:75vh;overflow:auto}aside button{display:block;text-align:left;width:100%;border:none;overflow-wrap:anywhere;margin-bottom:5px}aside button:hover,.chosen{background:#eef2f6}em{font-style:normal;font-size:12px;float:right;padding:2px 8px;background:#eceff7;border-radius:6px}.success{background:#dff5eb;color:#127254}.failed,.interrupted,#err{color:#b43b28}.running{background:#fff0d0}pre{background:#12202e;color:#cde0ec;padding:17px;border-radius:10px;max-height:400px;min-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.7 monospace}h2{margin:0;font-size:20px;overflow-wrap:anywhere}p,small{overflow-wrap:anywhere}a{color:#196c88}#pub{margin-left:auto}#err{white-space:pre-wrap}@media(max-width:740px){section{grid-template-columns:1fr}aside{max-height:220px}#auth{margin-left:0}}
 [hidden]{display:none!important}#pages,#tabs{margin:18px 0}#pages .chosen,#save,#send{background:#223345;color:white}#tabs .chosen{border-color:#ed6231}#reload,#compare{margin-left:auto}#repo{margin-bottom:40px;grid-template-columns:minmax(190px,24%) 1fr}#search,dialog input{width:100%;margin-bottom:12px}#code,#diff{display:block;background:#12202e;color:#e0edf7;padding:16px;width:100%;font:14px/1.65 monospace;tab-size:4;border-radius:9px;height:50vh;max-height:none;margin:14px 0;resize:vertical}button:disabled{opacity:.48;cursor:default}dialog{border:0;border-radius:14px;padding:24px;width:min(92%,460px)}dialog::backdrop{background:#12202e80}#tabs button{overflow-wrap:anywhere}@media(max-width:740px){#repo{grid-template-columns:1fr}}
+#nodeCards,.stats{display:grid;gap:16px}#nodeCards{grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr));margin-bottom:40px}.stats{grid-template-columns:repeat(3,1fr);background:#f5f7fa;padding:14px;border-radius:9px;font-size:18px}.stats small{font-size:13px}#nodeCards .row{margin-top:16px}
 </style>
 <main><header><b>Kiln</b><span id="meta">本地构建控制台</span><form id="auth"><input type="password" id="key" placeholder="输入 state 目录中的 token" required><button>连接</button></form></header>
 <div id="err" role="alert"></div>
-<nav id="pages" class="row" hidden><button class="chosen" id="tasks">构建任务</button><button id="recipes">配方仓库</button></nav>
+<nav id="pages" class="row" hidden><button class="chosen" id="tasks">构建任务</button><button id="recipes">配方仓库</button><button id="nodes">构建节点</button><span class="row" id="architectures" style="margin-left:auto"></span></nav><small id="targetNote"></small>
+<div id="nodePage" hidden><h1>构建节点</h1><p>暂停接单会保留队列，运行中的任务继续执行。远程采样有缓存，15 秒内重复探测会复用结果。</p><div id="nodeCards"></div></div>
 <section id="repo" hidden>
 <aside><input id="search" type="search" placeholder="筛选软件包" aria-label="筛选软件包"><div id="packages"></div></aside>
 <article><div class="row"><h2 id="recipeName">选择软件包</h2><small id="rev"></small><button id="reload">重新加载</button></div>
@@ -26,10 +28,12 @@
 <h1>构建任务</h1><form id="submit"><input id="pkg" list="names" placeholder="搜索并选择软件包" required><datalist id="names"></datalist><button id="launch">＋ 发起构建</button><button id="check" type="button">检查上游</button></form>
 <small id="version"></small><section><aside id="list">尚未连接</aside><article><div class="row"><h2 id="title">任务详情</h2><button id="cancel" hidden>取消任务</button><button id="retry" hidden>重新构建</button><button id="activate" hidden>切换到此版本</button><button id="pub" hidden>发布到镜像</button></div><p id="plan">连接后选择一个任务查看构建记录。</p><small id="hash"></small><pre id="log">等待构建日志…</pre><div id="files"></div></article></section><details style="margin:22px 0 72px"><summary>Lilac 构建历史</summary><article><div class="row"><button id="latest">全部记录</button><button id="filter">按输入的包名查询</button><small id="count"></small></div><div id="history"></div><button id="older" hidden>下一页</button></article></details></div></main>
 <script>
-const $=id=>document.getElementById(id), show=(id,t)=>$(id).textContent=t
+const template=document.querySelector('main').cloneNode(true)
+function mount(main,prefix='',credential=''){
+const $=id=>main.querySelector('#'+id), show=(id,t)=>$(id).textContent=t
 let admin=false, token='', selected=0, base='',busy=false
 async function api(path,body){
- const res=await fetch('api/v1/'+path,{headers:{Authorization:'Bearer '+token},method:body?'POST':'GET',body:JSON.stringify(body)})
+ const res=await fetch(prefix+'api/v1/'+path,{headers:{Authorization:'Bearer '+token},method:body?'POST':'GET',body:JSON.stringify(body)})
  const data=await res.json();if(!res.ok)throw Error(data.error);return data
 }
 function guard(fn){return async e=>{e?.preventDefault();show('err','');try{await fn()}catch(x){show('err',x.message)}}}
@@ -37,7 +41,7 @@ const status={success:'成功',failed:'失败',running:'构建中',queued:'排�
 async function refresh(){
  if(busy||!token)return;busy=true
  try{
- const a=await api('jobs');base='mirror/'+a.repo+'/'+a.arch+'/'
+ const a=await api('jobs');base=prefix+'mirror/'+a.repo+'/'+a.arch+'/'
  show('meta',a.repo+' / '+a.arch+' · '+a.builder+(admin?' · 管理员':' · 只读'))
  if(!selected&&a.jobs.length)selected=a.jobs[0].id
  show('list',a.jobs.length?'':'还没有任务')
@@ -83,6 +87,23 @@ $('latest').onclick=guard(()=>historyPage())
 $('filter').onclick=guard(()=>historyPage(0,$('pkg').value))
 $('auth').onsubmit=guard(async()=>{token=$('key').value;
  const health=await api('health');admin=health.role==='admin'
+ show('targetNote',health.target_note||'')
+ const targets=health.architectures
+ if(targets.length>1){
+  $('architectures').replaceChildren()
+  targets.forEach((arch,i)=>{
+   const button=document.createElement('button')
+   button.textContent=arch;button.classList.toggle('chosen',arch===health.arch)
+   button.onclick=()=>{
+    if(working||arch===health.arch||!leave())return
+    clearInterval(poll)
+    const next=template.cloneNode(true)
+    main.replaceWith(next)
+    mount(next,i?'targets/'+encodeURIComponent(arch)+'/':'',token)
+   }
+   $('architectures').append(button)
+  })
+ }
  $('launch').hidden=$('check').hidden=!admin
  show('version',health.workers+' 个执行槽 · '+(health.revision||'本地配方').slice(0,12))
  await refresh();await historyPage();const list=await api('packages');$('names').replaceChildren(...list.map(p=>new Option(p.name,p.name)));$('key').value='';$('auth').hidden=true;$('auth').style.display='none';$('pages').hidden=false})
@@ -91,13 +112,13 @@ $('submit').onsubmit=guard(async()=>{if(!admin)return
  const name=$('pkg').value,plan=await api('plans/'+encodeURIComponent(name))
  if(!confirm('确认构建 '+plan.arch+' · '+plan.order.join(' → ')+'？'))return
  selected=(await api('jobs',{package:name})).id;await refresh()})
-setInterval(()=>{if(token)refresh().catch(e=>show('err',e.message))},2500)
+const poll=setInterval(()=>{if(token)($('nodePage').hidden?refresh():showNodes()).catch(e=>show('err',e.message))},2500)
 const code=$('code')
 let pkg='',file='',doc=null,original='',names=[],working=false
 const dirty=()=>doc && code.value!==original
 const leave=()=>!dirty()||confirm('放弃未保存的编辑？')
 const endpoint=()=> 'recipes/'+pkg+'/'+file
-window.addEventListener('beforeunload',e=>{if(dirty()){e.preventDefault();e.returnValue=''}})
+window.onbeforeunload=e=>{if(dirty()){e.preventDefault();e.returnValue=''}}
 function run(fn){
  return guard(async()=>{
   if(working)return
@@ -161,7 +182,69 @@ $('compare').onclick=()=>{
   $('diff').append(span)
  }
 }
+let managing=false
+async function showNodes(){
+ if(managing)return
+ managing=true
+ try{
+  const nodes=await api('nodes')
+  const cards=nodes.map(n=>{
+   const card=document.createElement('article'),s=n.sample
+   function element(tag,text,cls=''){
+    const el=document.createElement(tag)
+    el.textContent=text;el.className=cls;card.append(el);return el
+   }
+   const online=s.online===true
+   element('em',online?'在线':n.checked?'离线':'待探测',online?'success':n.checked?'failed':'')
+   element('h2',n.node==='local'?'本地 Worker':n.node)
+   element('small',[n.arch,s.host,s.daemon_pid&&'守护进程 PID '+s.daemon_pid,s.version&&'Kiln '+s.version].filter(Boolean).join(' · '))
+   const state=n.paused?'已暂停接单':n.active.length||s.busy?'构建中':s.blocked?'等待资源':online?'空闲':'等待节点'
+   element('p',state+'　'+n.active.length+' / '+n.slots+' 槽位占用　'+n.queued+' 排队')
+   if(n.active.length)element('p',n.active.map(j=>'#'+j.id+' '+j.name).join(' · '))
+   const stats=element('div','','stats')
+   for(const [label,value] of [
+     ['1 分钟负载',s.load?.toFixed(2)??'—'],
+     ['可用内存',s.available==null?'—':(s.available/1024).toFixed(1)+' GiB'],
+     ['温度',s.temp==null?'—':s.temp.toFixed(1)+' °C']]){
+     const cell=document.createElement('div'),title=document.createElement('small')
+     title.textContent=label;cell.append(title,document.createElement('br'),value);stats.append(cell)
+   }
+   if(s.blocked)element('p',s.blocked,'failed')
+   if(s.error)element('p',s.error,'failed')
+   if(n.note)element('p',n.note)
+   element('small',n.checked?'上次采样 '+new Date(n.checked*1000).toLocaleString():'暂无采样')
+   if(admin){
+    const controls=element('div','','row')
+    function action(key,label){
+     const button=document.createElement('button')
+     button.textContent=label
+     button.onclick=guard(async()=>{
+      if(managing)return
+      if(key!=='probe'&&!confirm(n.arch+' · '+label+'？'+(key==='pause'?' 正在执行的任务会继续，新任务将排队。':'')))return
+      managing=true;button.disabled=true;button.textContent='处理中…'
+      try{await api('nodes/'+encodeURIComponent(n.arch)+'/'+key,{})}
+      finally{managing=false;button.disabled=false;button.textContent=label}
+      await showNodes()
+     })
+     controls.append(button)
+    }
+    action('probe','重新探测')
+    action(n.paused?'resume':'pause',n.paused?'恢复接单':'暂停接单')
+   }
+   return card
+  })
+  $('nodeCards').replaceChildren(...cards)
+ }finally{managing=false}
+}
+$('nodes').onclick=guard(async()=>{
+ page(false);$('tasks').classList.remove('chosen');$('nodes').classList.add('chosen')
+ $('nodePage').hidden=false
+ $('architectures').hidden=$('targetNote').hidden=$('buildPage').hidden=true
+ await showNodes()
+})
 function page(repo){
+ $('nodes').classList.remove('chosen');$('nodePage').hidden=true
+ $('architectures').hidden=$('targetNote').hidden=false
  $('buildPage').hidden=repo;$('repo').hidden=!repo
  $('tasks').classList.toggle('chosen',!repo);$('recipes').classList.toggle('chosen',repo)
 }
@@ -210,4 +293,7 @@ $('send').onclick=run(async()=>{
  if(result.errors.length)throw Error(result.errors.join('\n'))
  if(!doc.draft)show('notice','已提交并同步')
 })
+if(credential){$('key').value=credential;$('auth').requestSubmit()}
+}
+mount(document.querySelector('main'))
 </script></html>
