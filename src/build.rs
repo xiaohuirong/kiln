@@ -116,7 +116,8 @@ impl App {
             cmd.current_dir(&work).args([
                 "-k",
                 "30",
-                &self.config["timeout"].as_u64().unwrap_or(3600).to_string(),
+                &lilac::timeout(&r["yaml"], self.config["timeout"].as_u64().unwrap_or(3600))?
+                    .to_string(),
             ]);
             let node = self.config["node"]
                 .as_str()
@@ -142,29 +143,25 @@ impl App {
                         "use native worker or guest for {}",
                         self.arch
                     );
-                    ensure!(
-                        r["yaml"].get("makechrootpkg_args").is_none(),
-                        "custom chroot arguments need review"
-                    );
                     let default = format!("extra-{}", self.arch);
-                    let configured = r["yaml"]["build_prefix"].as_str().unwrap_or(&default);
-                    let prefix = self.config["prefix_map"]
-                        .get(configured)
-                        .and_then(V::as_str)
-                        .unwrap_or(configured);
-                    ensure!(
-                        valid(prefix)
-                            && (prefix.ends_with(&format!("-{}", self.arch))
-                                || (prefix == "multilib" && self.arch == "x86_64")),
-                        "unsupported build prefix {prefix}"
-                    );
+                    let prefix = lilac::profile(&self.config, &r["yaml"], &self.arch)?;
+                    if lilac::options(&r["yaml"])? && node.is_none() {
+                        lilac::apply_proxy(&work)?;
+                    }
                     if node.is_some() {
-                        ensure!(prefix == default, "unsupported remote build prefix");
+                        ensure!(
+                            prefix == default || self.allowed("profiles", &prefix),
+                            "disabled worker profile {prefix}"
+                        );
                     } else if let Some(root) = self.config["rootfs"].as_str() {
                         ensure!(prefix == default, "unsupported prefix for rootfs");
                         self.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
                     } else {
-                        cmd.arg(format!("/usr/bin/{prefix}-build")).arg("--");
+                        cmd.arg(format!("/usr/bin/{prefix}-build")).args([
+                            "-r",
+                            "/var/lib/kiln-chroots",
+                            "--",
+                        ]);
                         for f in entries(&deps)? {
                             if package(filename(&f)?) {
                                 cmd.arg("-I").arg(f);
@@ -211,6 +208,7 @@ impl App {
                     continue;
                 }
                 let mut pkgname = V::Null;
+                let mut pkgver = V::Null;
                 if self.arch_build() {
                     ensure!(package(file), "not an Arch package");
                     let info = Command::new("bsdtar")
@@ -219,6 +217,7 @@ impl App {
                         .arg(".PKGINFO")
                         .output()?;
                     let s = String::from_utf8(info.stdout)?;
+                    pkgver = json!(s.lines().find_map(|s| s.strip_prefix("pkgver = ")));
                     pkgname = json!(
                         s.lines()
                             .find_map(|s| s.strip_prefix("pkgname = "))
@@ -232,7 +231,7 @@ impl App {
                         "invalid package architecture"
                     );
                 }
-                manifests.push(json!({"pkgname":pkgname,"file":file,"size":f.metadata()?.len(),"sha256":checksum(&f)?,"source":n}));
+                manifests.push(json!({"pkgver":pkgver,"pkgname":pkgname,"file":file,"size":f.metadata()?.len(),"sha256":checksum(&f)?,"source":n}));
             }
             ensure!(manifests.len() > before, "{n}: no artifacts");
         }
@@ -349,6 +348,12 @@ impl App {
             "update jobs set status=case when status='cancelling' then 'cancelled' else ? end,error=?,artifacts=?,finished=unixepoch() where id=?",
             params![status, error, files.to_string(), id],
         )?;
+        if status == "success"
+            && self.config["rebuild_dependents"] == true
+            && let Err(e) = self.follow_build(id)
+        {
+            eprintln!("update_on_build: {e:#}");
+        }
         Ok(true)
     }
     pub fn start(self: &Arc<Self>) {

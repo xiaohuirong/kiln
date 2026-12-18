@@ -190,7 +190,7 @@ pub fn handle(
             let result = (|| {
                 copy_tree(&dir, Some(&dst), &mut Sha256::new())?;
                 fs::write(dst.join(file), draft)?;
-                target.snapshot(pkg, false, Some(&dst))
+                target.snapshot(pkg, false, Some(&dst), None)
             })();
             let _ = fs::remove_dir_all(stage);
             return Ok((result?, 200));

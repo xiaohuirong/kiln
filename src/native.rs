@@ -49,7 +49,14 @@ pub fn build() -> Result<()> {
     let root = Path::new("/var/lib/kiln-chroots");
     let mut cmd = match std::env::consts::ARCH {
         "x86_64" => {
-            let mut c = command("/usr/bin/extra-x86_64-build");
+            let profile = fs::read_to_string(job.join("profile"))?;
+            let mut c = command(match profile.as_str() {
+                "extra-x86_64" => "/usr/bin/extra-x86_64-build",
+                "archlinuxcn-x86_64" => "/usr/bin/archlinuxcn-x86_64-build",
+                "archoream-x86_64" => "/usr/bin/archoream-x86_64-build",
+                "multilib" => "/usr/bin/multilib-build",
+                _ => bail!("unsupported devtools profile"),
+            });
             c.arg("-r").arg(root).arg("--");
             c
         }

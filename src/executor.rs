@@ -34,7 +34,7 @@ impl App {
             Path::new(self.config["rootfs"].as_str().context("hook rootfs")?),
             work,
             deps,
-            Some(stage),
+            Some((stage, self.scheduled_version(id)?)),
         )?;
         self.execute(id, &mut cmd, log)
     }
@@ -47,7 +47,7 @@ impl App {
         root: &Path,
         work: &Path,
         out: &Path,
-        stage: Option<&str>,
+        hook: Option<(&str, Option<String>)>,
     ) -> Result<()> {
         ensure!(
             root.is_absolute() && root.join("usr/bin/makepkg").is_file(),
@@ -73,18 +73,23 @@ impl App {
         let mirror = self.config["mirror_dir"].as_str();
         if self.allowed("compat", n) {
             ensure!(mirror.is_some(), "compat requires mirror_dir");
-            if let Some(stage) = stage {
+            if let Some((stage, _)) = &hook {
                 cmd.args(["--setenv", "KILN_STAGE", stage]);
             }
             let r = recipe(work)?;
             if let Some(aur) = self.config["aur_cache"].as_str() {
                 cmd.args(["--ro-bind", aur, "/aur"]);
             }
-            if r["yaml"]["pre_build_script"]
-                .as_str()
-                .is_some_and(|s| s.contains("_G.newver"))
+            if let Some((_, Some(version))) = &hook {
+                cmd.args(["--setenv", "KILN_VERSION", version]);
+            } else if hook.as_ref().is_none_or(|(stage, _)| *stage == "pre_build")
+                && ((work.join("lilac.py").is_file()
+                    && fs::read_to_string(work.join("lilac.py"))?.contains("_G.newver"))
+                    || r["yaml"]["pre_build_script"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("_G.newver")))
             {
-                let v = self.check_versions(n)?;
+                let v = self.check_recipe(n, &r, work)?;
                 cmd.args([
                     "--setenv",
                     "KILN_VERSION",

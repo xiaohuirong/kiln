@@ -14,6 +14,7 @@ use std::{
 mod build;
 mod executor;
 mod history;
+mod lilac;
 mod mcp;
 mod native;
 mod nodes;
@@ -165,9 +166,15 @@ impl App {
         let _guard = source::SOURCE
             .read()
             .map_err(|_| anyhow::anyhow!("source unavailable"))?;
-        self.snapshot(n, changed_only, None)
+        self.snapshot(n, changed_only, None, None)
     }
-    fn snapshot(&self, n: &str, changed_only: bool, overlay: Option<&Path>) -> Result<V> {
+    fn snapshot(
+        &self,
+        n: &str,
+        changed_only: bool,
+        overlay: Option<&Path>,
+        versions: Option<&V>,
+    ) -> Result<V> {
         let sources = self.sources();
         let root = |x: &str| {
             if x == n
@@ -212,6 +219,12 @@ impl App {
         let id = t.last_insert_rowid();
         if overlay.is_some() {
             t.execute("insert into trials values(?)", [id])?;
+        }
+        if let Some(versions) = versions {
+            t.execute(
+                "insert into checks(job,versions) values(?,?)",
+                params![id, versions.to_string()],
+            )?;
         }
         if let Some(rev) = self.revision() {
             t.execute("insert into revisions values(?,?)", params![id, rev])?;
@@ -307,13 +320,17 @@ fn main() -> Result<()> {
         arch,
         name,
     };
+    if args.get(1).map(String::as_str) == Some("audit") {
+        println!("{}", json!(app.audit()?));
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("scan") {
         println!("{}", app.inventory()?);
         return Ok(());
     }
     ensure!(
         args.get(1).map(String::as_str) == Some("serve"),
-        "kiln serve|scan CONFIG"
+        "kiln serve|scan|audit CONFIG"
     );
     let mut apps = vec![];
     let mut locks = vec![];

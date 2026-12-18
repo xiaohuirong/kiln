@@ -129,7 +129,7 @@ impl App {
         if self.config["build_changes"] == true {
             for n in &changed {
                 if src.join(n).join("PKGBUILD").is_file()
-                    && let Err(e) = self.enqueue(n, true)
+                    && let Err(e) = self.auto_enqueue(n, true)
                 {
                     errors.push(format!("{n}: {e}"));
                 }

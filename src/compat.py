@@ -17,10 +17,44 @@ def edit_file(path):
         yield from p.read_text().splitlines()
     p.write_text(buf.getvalue())
 
-def aur_pre_build(aur_name=None):
+def verify_packager(pkg,allowed):
+    from html.parser import HTMLParser
+    class Cells(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows={}
+            self.key=None
+            self.tag=None
+        def handle_starttag(self,tag,attrs):
+            if tag in ("th","td"):
+                self.tag=tag
+                self.value=[]
+        def handle_data(self,text):
+            if self.tag:self.value.append(text)
+        def handle_endtag(self,tag):
+            if tag!=self.tag:return
+            text="".join(self.value).strip()
+            if tag=="th": self.key=text
+            elif self.key:
+                self.rows[self.key]=text
+                self.key=None
+            self.tag=None
+    cache=Path('/aur',pkg+'.html')
+    page=cache.read_text() if cache.is_file() else run_cmd(["curl","-fsS","--proto","=https","--max-time","30","--max-filesize","2097152","https://aur.archlinux.org/pkgbase/"+pkg])
+    doc=Cells()
+    doc.feed(page)
+    who=doc.rows.get("Last Packager:")
+    if who=="lilac":
+        who=doc.rows.get("Maintainer:","").split(" ",1)[0]
+    if not who or who not in ([allowed] if isinstance(allowed,str) else allowed):
+        raise ValueError("AUR packager mismatch or unavailable")
+
+def aur_pre_build(aur_name=None, *, do_vcs_update=None,maintainers=()):
+    old,oldrel=get_pkgver_and_pkgrel()
     pkg=aur_name or next((i.get('aur') for i in yaml.get('update_on',[]) if i.get('source')=='aur'),None) or name
     if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9+_.@-]*',pkg):
         raise ValueError('invalid AUR package')
+    if maintainers: verify_packager(pkg,maintainers)
     archive=Path('/aur',pkg+'.tar.gz')
     if not archive.exists():
         archive=Path('/tmp/aur.tar.gz')
@@ -36,30 +70,71 @@ def aur_pre_build(aur_name=None):
             found |= parts[1]=='PKGBUILD'
         if not found: raise ValueError('AUR archive missing PKGBUILD')
 
+    new,newrel=get_pkgver_and_pkgrel()
+    if old==new and int(run_cmd(["vercmp",f"1-{oldrel}",f"1-{newrel}"]))>=0:
+        update_pkgrel()
+    if do_vcs_update or (do_vcs_update is None and pkg.endswith(("-git","-svn","-hg","-bzr"))):
+        vcs_update()
+        new,newrel=get_pkgver_and_pkgrel()
+        if old==new and int(run_cmd(["vercmp",f"1-{next_release(oldrel)}",f"1-{newrel}"]))>0:
+            update_pkgrel(next_release(oldrel))
+
 def add_depends(deps):
     with open("PKGBUILD","a") as f: print("\ndepends+=("+shlex.join(deps)+")",file=f)
 def add_makedepends(deps):
     with open("PKGBUILD","a") as f: print("\nmakedepends+=("+shlex.join(deps)+")",file=f)
 def try_remove_pkgrel_and_epoch(ver):
     return re.sub(r'-[0-9.]+$','',ver.split(':')[-1])
+def get_pkgver_and_pkgrel():
+    # PKGBUILD may derive pkgver from other variables. This runs in the hook sandbox.
+    data=run_cmd(["/usr/bin/bash","-c",'source PKGBUILD >/dev/null && printf "%s\\n%s\\n" "$pkgver" "$pkgrel"'])
+    version,release=data.splitlines()[-2:]
+    return version, int(release) if release.isdigit() else release
+
+def next_release(rel):
+    return int(str(rel).split('.')[0])+1
+
+def update_pkgrel(rel=None):
+    if rel is None:
+        rel=next_release(get_pkgver_and_pkgrel()[1])
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?',str(rel)):
+        raise ValueError("invalid pkgrel")
+    for line in edit_file("PKGBUILD"):
+        print(f"pkgrel={rel}" if line.startswith("pkgrel=") else line)
+
 def update_pkgver_and_pkgrel(version,updpkgsums=True):
     if not version or not re.fullmatch(r'[a-zA-Z0-9.+_~]+',version): raise ValueError("invalid version")
+    old,rel=get_pkgver_and_pkgrel()
+    release=next_release(rel) if old==version else 1
     for line in edit_file('PKGBUILD'):
-        print('pkgver='+version if line.startswith('pkgver=') else 'pkgrel=1' if line.startswith('pkgrel=') else line)
+        if line.startswith('pkgver=') and version!=old: line='pkgver='+version
+        if line.startswith('pkgrel='): line=f'pkgrel={release}'
+        print(line)
     if updpkgsums: run_cmd(["updpkgsums"])
+
+def vcs_update():
+    import shutil
+    shutil.rmtree('src',ignore_errors=True)
+    try:
+        run_cmd(["makepkg","-od","--noprepare","-A"])
+    finally:
+        shutil.rmtree('src',ignore_errors=True)
 
 def deferred(*args,**kwargs):
     print("Kiln: Git/AUR write deferred, local changes only",flush=True)
 aur_post_build=git_pkgbuild_commit=git_commit=git_add_files=update_aur_repo=deferred
 lib=types.ModuleType('lilaclib')
 lib.__dict__.update(globals())
-lib.__all__=['_G','aur_pre_build','edit_file','run_cmd','add_depends','add_makedepends','try_remove_pkgrel_and_epoch','update_pkgver_and_pkgrel','aur_post_build','git_pkgbuild_commit','git_commit','git_add_files','update_aur_repo']
+lib.__all__=['_G','re','get_pkgver_and_pkgrel','update_pkgrel','vcs_update','aur_pre_build','edit_file','run_cmd','add_depends','add_makedepends','try_remove_pkgrel_and_epoch','update_pkgver_and_pkgrel','aur_post_build','git_pkgbuild_commit','git_commit','git_add_files','update_aur_repo']
 sys.modules['lilaclib']=lib
 scope={k:getattr(lib,k) for k in lib.__all__}
-module=runpy.run_path('lilac.py',init_globals=scope) if Path('lilac.py').exists() else {}
+module=runpy.run_path('lilac.py',init_globals=scope) if Path('lilac.py').exists() else scope
 def hook(stage):
     if stage in module: module[stage]()
-    elif stage+'_script' in yaml: exec(yaml[stage+'_script'],scope)
+    elif stage+'_script' in yaml:
+        import textwrap
+        exec('def _hook():\n'+textwrap.indent(yaml[stage+'_script'],'    '),module)
+        module['_hook']()
     elif stage in yaml: scope[yaml[stage]]()
 if os.environ.get("KILN_STAGE"):
     hook(os.environ["KILN_STAGE"])

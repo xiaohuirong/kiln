@@ -257,6 +257,19 @@ fn execute_worker(
         name: "worker".into(),
     };
     let native = app.config["executor"] == "devtools";
+    let default = format!("extra-{}", app.arch);
+    let profile = header["profile"].as_str().unwrap_or(&default);
+    ensure!(
+        profile == default || native && app.allowed("profiles", profile),
+        "worker profile not enabled"
+    );
+    if native {
+        fs::write(app.state.join("profile"), profile)?;
+    }
+    if lilac::options(&recipe(&work)?["yaml"])? {
+        eprintln!("Kiln: GOPROXY for build copy");
+        lilac::apply_proxy(&work)?;
+    }
     let mut cmd = if !native && app.config["light"] == true {
         let mut c = Command::new("/usr/bin/prlimit");
         c.args(["--cpu=15", "--", "/usr/bin/timeout"]);
@@ -267,7 +280,12 @@ fn execute_worker(
     cmd.args([
         "-k",
         "15",
-        &app.config["timeout"].as_u64().unwrap_or(3600).to_string(),
+        &app.config["timeout"]
+            .as_u64()
+            .unwrap_or(3600)
+            .min(header["timeout"].as_u64().unwrap_or(u64::MAX))
+            .max(1)
+            .to_string(),
     ]);
     if native {
         cmd.current_dir(&work)
@@ -344,7 +362,16 @@ impl App {
         let input = spool.join("input");
         let output = spool.join("output");
         let mut file = fs::File::create(&input)?;
-        frame(&mut file, json!({"protocol":1,"arch":self.arch}))?;
+        let info = recipe(work)?;
+        let profile = lilac::profile(&self.config, &info["yaml"], &self.arch)?;
+        let timeout = lilac::timeout(
+            &info["yaml"],
+            self.config["timeout"].as_u64().unwrap_or(3600),
+        )?;
+        frame(
+            &mut file,
+            json!({"protocol":1,"arch":self.arch,"profile":profile,"timeout":timeout}),
+        )?;
         send(&mut file, work, "work/", false)?;
         send(&mut file, out, "deps/", true)?;
         frame(&mut file, V::Null)?;

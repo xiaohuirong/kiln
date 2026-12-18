@@ -97,7 +97,11 @@ with tempfile.TemporaryDirectory() as state:
                 wait("document.getElementById('nodeCards').textContent.includes('恢复接单')")
                 page("document.querySelector('#nodeCards article:last-child button:last-child').click()")
                 wait("!document.getElementById('nodeCards').textContent.includes('恢复接单')")
-                print("Firefox recipe editor OK")
+                page("document.getElementById('audit').click()")
+                wait("document.getElementById('auditName').textContent==='demo'")
+                page("document.getElementById('auditOpen').click()")
+                wait("!document.getElementById('repo').hidden && document.getElementById('code').value.includes('测试')")
+                print("Firefox editor and compatibility panel OK")
             finally:
                 p.terminate()
                 p.wait(timeout=15)

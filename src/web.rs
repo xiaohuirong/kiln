@@ -76,6 +76,7 @@ fn route(
         return Ok(data(v, status));
     }
     let v = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["", "api", "v1", "lilac"]) => apps[0].report()?,
         ("GET", ["", "api", "v1", "nodes"]) => V::Array(
             apps.iter()
                 .map(|a| a.node_info())

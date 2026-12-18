@@ -105,3 +105,11 @@ light = true
 四核树莓派示例见 deploy/kiln-worker-light.service。复制到 ~/.config/systemd/user 后执行 `systemctl --user enable --now kiln-worker-light.service`，需要退出登录后仍运行时启用 loginctl enable-linger。该示例绑定 CPU 2，CPU 配额为单核 25%，每进程地址空间上限 192 MiB。light 模式要求温度低于 68 °C、一分钟负载低于 1.5、可用内存大于 768 MiB。仅适用于轻量离线任务，依赖必须已就绪。
 
 在「构建节点」中查看本地和远程状态，管理员可探测、暂停和恢复。暂停设置持久化，正在执行的任务继续，未开始的任务保持排队。远程自动探测由 probe_interval 启用，单位为秒。探测失败时暂停派发，探测恢复后继续。节点 API 为 GET `api/v1/nodes` 和 POST `api/v1/nodes/{arch}/{probe|pause|resume}`。附加架构的任务和镜像路径以 `targets/{arch}/` 为前缀。
+
+### Lilac 迁移检查
+
+在控制台打开「Lilac 兼容性」，可查看当前配方的更新源、依赖计划和配置异常。设置 `lilac_report` 可以附加只读的全量参考清单。详见[配方类型、统计和异常清单](reports/lilac.md)。使用 `kiln audit CONFIG` 可在本地检查单个包目录集合。
+
+`rebuild_dependents = true` 启用 `update_on_build` 的仓库内后续构建。已支持该仓库使用的 `pkgbase` 规则。配置 `watch` 时，`managed: false` 会跳过自动任务。定时检查取得的版本与任务一起保存。新版本钩子采用第一条更新规则的版本，构建规则按各架构的 Worker 配置执行。
+
+本地和 Worker 两端均需显式配置 `profiles` 才可使用 `multilib`、`archlinuxcn-x86_64`、`archoream-x86_64`。这些前缀要求目标机安装对应的 devtools 命令和可信仓库密钥。当前服务仅启用默认 extra。形如 `GOPROXY=https://goproxy.cn` 的现有配方参数只作用于当前构建副本。
