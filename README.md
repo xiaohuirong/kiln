@@ -1,6 +1,10 @@
 # Kiln
 
-用 Rust 编写的 Arch Linux 构建服务。一个程序提供 Git 同步、任务队列、隔离构建、Web 控制台、HTTP API、只读 MCP 和 pacman 仓库发布。前端和 SQLite 编译进二进制文件。
+用 Rust 编写的 Arch Linux 构建服务。`kiln` 提供配方同步、构建管理、Web 控制台、只读 MCP 和 pacman 仓库发布。`kilnd` 提供独立构建服务，`kilnc` 是它的命令行客户端。
+
+- [独立构建服务 kilnd、客户端 kilnc 与 HTTP API](docs/builder.md)
+- [模块设计与数据模型](docs/architecture.md)
+- [配置、定时构建、手动构建和发布流程](docs/workflows.md)
 
 ## 本地试用
 
@@ -32,10 +36,10 @@ mirror_dir = "/srv/mirrors/archlinux"
 # signing_key = "GPG fingerprint"
 ```
 
-- source 指向现有配方目录，每个包一个子目录。用 `kiln scan server.toml` 检查配置。每个实例管理一个配方仓库，可配置多个构建架构。不同仓库使用独立的 state。
-- 可选 git_url、git_path 和 interval 用于定时同步 main 分支。首次同步建立基线，之后 build_changes=true 对变更目录排队。watch 和 check_updates 可调用 nvchecker 检查上游版本。
+- source 指向现有配方目录，每个包一个子目录。用 `kiln scan server.toml` 检查配置。单仓库可以沿用原有配置。一个服务也可以用 `[repositories.<仓库>]` 管理多个仓库，每个仓库使用独立的 state 和访问令牌。各仓库可配置多个构建架构。
+- 可选 `git_url`、`git_path` 和 `interval`（秒）用于定时同步 main 分支。首次同步建立基线，之后 `build_changes = true` 会处理变更目录。定时任务检查 `watch` 指定的包，省略 `watch` 时检查仓库里的受管包。用 `check_updates = false` 关闭定时 nvchecker 检查，用 `update_threads` 配置并行更新数。
 - arch 模式使用管理员准备的 Arch rootfs、bubblewrap 和 makepkg。mirror_dir 指向本地官方镜像，需有 core、extra、pool 目录。仅提供构建所需的系统文件、公开密钥环和 pacman 数据库，切勿向构建环境提供私钥。默认隔离网络，加入 network 的包共享宿主网络。未设置 rootfs 时调用对应的 devtools 构建命令。
-- compat 列表开启部分 Lilac Python 钩子，需要 Python、updpkgsums 和 mirror_dir。Git 和 AUR 写回只记录日志。allow_snapshot_hooks=true 允许其他配方跳过钩子，直接构建快照。插件模式 builder="plugin" 以服务账号执行受信的绝对路径 plugin，依次传入包名、架构和输出目录。
+- 在主配置的 `compat` 列表开启 Lilac Python 更新钩子，需要本地 `rootfs`、`mirror_dir`、Python 和 updpkgsums。管理器在隔离工作区更新 PKGBUILD、本地文件和 VCS 版本。配置 `git_url` 时，服务账号用已有 Git 凭证将配方变更提交并推送到 main，再排队构建。可用 `git_author`、`git_email` 指定提交者。配方上游冲突记录在更新日志中。钩子自身的 AUR 写回仅记录日志。插件模式 `builder = "plugin"` 以服务账号执行受信的绝对路径 `plugin`，依次传入包名、架构和输出目录。
 - 管理员可发布构建产物。Arch 发布需 GnuPG、repo-add、bsdtar 和 signing_key。验证成功后切换镜像快照，可在控制台重新激活历史版本。公开路径为 /mirror/仓库名/架构/。日志、源码和快照需要自行规划磁盘清理。
 
 ## 接口与远程执行
@@ -75,7 +79,7 @@ python tests/smoke.py
 
 ## 多架构与常驻 Worker
 
-一个 `kiln serve` 进程可以同时调度本地和远程构建。主配置保留本机架构，在配置文件末尾添加目标表。每个架构当前对应一个节点，可设置多个并行槽位。各架构共用 Git 快照、配方、草稿和访问令牌。任务队列、日志、产物和镜像按架构隔离。旧版附加架构草稿会在启动时合并，冲突时保留共享版本，原始记录可从目标数据库的 legacy_drafts 表恢复。自动同步后的构建仍由主架构执行。附加架构通过网页手动触发。
+一个 `kiln serve` 进程可以同时调度本地和远程构建。主配置保留本机架构，在配置文件末尾添加目标表。每个架构可以配置单个节点或 Worker 池。各架构共用 Git 快照、配方、草稿和访问令牌。任务队列、日志、产物和镜像按架构隔离。旧版附加架构草稿会在启动时合并，冲突时保留共享版本，原始记录可从目标数据库的 legacy_drafts 表恢复。同步和定时检查共享更新结果，参与构建的架构各自做依赖解析和任务调度。
 
 ```toml
 [targets.aarch64]
@@ -110,6 +114,40 @@ light = true
 
 在控制台打开「Lilac 兼容性」，可查看当前配方的更新源、依赖计划和配置异常。设置 `lilac_report` 可以附加只读的全量参考清单。详见[配方类型、统计和异常清单](reports/lilac.md)。使用 `kiln audit CONFIG` 可在本地检查单个包目录集合。
 
-`rebuild_dependents = true` 启用 `update_on_build` 的仓库内后续构建。已支持该仓库使用的 `pkgbase` 规则。配置 `watch` 时，`managed: false` 会跳过自动任务。定时检查取得的版本与任务一起保存。新版本钩子采用第一条更新规则的版本，构建规则按各架构的 Worker 配置执行。
+`rebuild_dependents = true` 启用 `update_on_build` 的仓库内后续构建。已支持该仓库使用的 `pkgbase` 规则。`managed: false` 会跳过自动更新。上游观测值写入配方版本记录。新版本钩子采用第一条更新规则的版本，构建规则按各架构的 Worker 配置执行。
 
 本地和 Worker 两端均需显式配置 `profiles` 才可使用 `multilib`、`archlinuxcn-x86_64`、`archoream-x86_64`。这些前缀要求目标机安装对应的 devtools 命令和可信仓库密钥。当前服务仅启用默认 extra。形如 `GOPROXY=https://goproxy.cn` 的现有配方参数只作用于当前构建副本。
+
+
+## 批次、发布与产物指纹
+
+网页可以选多个包和架构。手动构建会重新检查所选配方，并强制构建选中的包和架构。也可以通过 `POST /api/v1/batches` 提交多个包和架构，例如 `{"packages":["lib","app"],"architectures":["x86_64","aarch64"],"force":true}`。任务依赖失败时，受影响的下游任务会显示依赖错误。
+
+`force` 在构建管理器入队时生效。`force: true` 为选中的包和架构创建新任务，跳过历史成功复用、同输入任务合并、失败重试、产物丢失和首次构建策略。未选中的依赖按常规复用，缺失的依赖仍需构建成功。传入 `force: false` 按常规策略决策。单包接口 `POST /api/v1/jobs` 也接受此布尔字段。
+
+定时和 Git 变更触发的构建默认自动发布。可在主架构或目标架构设置 `publish = "manual"`。手动构建的产物在控制台确认后发布。相同输入的编译失败默认保留失败记录，可设 `retry_failed = true` 允许后续巡检重试。缺产物和首次构建默认允许排队，分别由 `rebuild_missing` 和 `build_new` 控制。Arch 发布仍需要配置签名密钥。
+
+每个架构可为调度器配置多个已验证的节点。常驻 Worker 的每个节点提供一个槽位。以下是主架构配置示例，附加架构可以使用 `targets.aarch64.worker_pool` 和 `targets.aarch64.scheduler`。
+
+```toml
+[scheduler]
+default_seconds = 60
+exploration_factor = 0.65
+sample_interval = 30
+load_weight = 0.15
+transport_retries = 1
+
+[worker_pool.local]
+workers = 2
+
+[worker_pool.build01]
+node = "build01"
+user_worker = true
+daemon_worker = true
+min_memory_mb = 2048
+max_load = 6.0
+```
+
+调度和发布日志写入架构状态目录的 `logs/scheduler.jsonl` 和 `logs/publish.jsonl`，配方更新日志写入主状态目录的 `logs/updates/<批次号>/`。
+
+`GET /api/v1/jobs/{id}/inputs` 可读取已派发批次任务的输入清单和 SHA-256。输入包括完整配方目录、PKGBUILD、已解析版本、观察到的上游版本、架构和锁定的仓库内依赖包摘要。可设置 `build_environment` 标记 Worker 的工具链或镜像世代。外部下载和滚动镜像仍需要由配方或部署固定版本。每个未签名分包另有独立文件摘要，`GET /api/v1/jobs/{id}/artifacts` 会检查文件是否存在且摘要匹配。同一输入的重建差异会记入任务日志。同名的 Arch 包内容不同会阻止覆盖发布。

@@ -114,9 +114,16 @@ def update_pkgver_and_pkgrel(version,updpkgsums=True):
 
 def vcs_update():
     import shutil
+    import tempfile
+    global did_vcs_update
+    did_vcs_update=True
     shutil.rmtree('src',ignore_errors=True)
     try:
-        run_cmd(["makepkg","-od","--noprepare","-A"])
+        if os.environ.get("KILN_STAGE")=="prepare_update":
+            with tempfile.TemporaryDirectory() as sources:
+                subprocess.run(["makepkg","-od","--noprepare","-A"],env=dict(os.environ,SRCDEST=sources),check=True)
+        else:
+            run_cmd(["makepkg","-od","--noprepare","-A"])
     finally:
         shutil.rmtree('src',ignore_errors=True)
 
@@ -128,7 +135,9 @@ lib.__dict__.update(globals())
 lib.__all__=['_G','re','get_pkgver_and_pkgrel','update_pkgrel','vcs_update','aur_pre_build','edit_file','run_cmd','add_depends','add_makedepends','try_remove_pkgrel_and_epoch','update_pkgver_and_pkgrel','aur_post_build','git_pkgbuild_commit','git_commit','git_add_files','update_aur_repo']
 sys.modules['lilaclib']=lib
 scope={k:getattr(lib,k) for k in lib.__all__}
-module=runpy.run_path('lilac.py',init_globals=scope) if Path('lilac.py').exists() else scope
+stage=os.environ.get("KILN_STAGE")
+use_lilac=stage!="prepare_update" or os.environ.get("KILN_RUN_LILAC")=="1"
+module=runpy.run_path('lilac.py',init_globals=scope) if use_lilac and Path('lilac.py').exists() else scope
 def hook(stage):
     if stage in module: module[stage]()
     elif stage+'_script' in yaml:
@@ -136,9 +145,22 @@ def hook(stage):
         exec('def _hook():\n'+textwrap.indent(yaml[stage+'_script'],'    '),module)
         module['_hook']()
     elif stage in yaml: scope[yaml[stage]]()
-if os.environ.get("KILN_STAGE"):
-    hook(os.environ["KILN_STAGE"])
-    sys.exit(0)
-hook('pre_build')
-subprocess.run(['makepkg','--syncdeps','--noconfirm','--holdver','--nosign'],check=True)
-hook('post_build')
+did_vcs_update=False
+if stage=="prepare_update":
+    if use_lilac:
+        hook("pre_build")
+    if not did_vcs_update and re.search(r"^\s*(?:function\s+)?pkgver\s*\(\s*\)",Path("PKGBUILD").read_text(),re.M):
+        vcs_update()
+    value=run_cmd(["/usr/bin/bash","-c",'source PKGBUILD >/dev/null && printf "%s%s-%s" "${epoch:+$epoch:}" "$pkgver" "$pkgrel"'])
+    if not value or not re.fullmatch(r'(?:[0-9]+:)?[a-zA-Z0-9.+_~]+-[0-9]+(?:\.[0-9]+)?',value):
+        raise ValueError("invalid prepared package version")
+    Path(".kiln-prepared-version").write_text(value.removeprefix("0:"))
+elif stage=="build_prepared":
+    subprocess.run(["makepkg","--syncdeps","--noconfirm","--holdver","--nosign"],check=True)
+    hook("post_build")
+elif stage:
+    hook(stage)
+else:
+    hook("pre_build")
+    subprocess.run(["makepkg","--syncdeps","--noconfirm","--holdver","--nosign"],check=True)
+    hook("post_build")

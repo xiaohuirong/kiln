@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 use std::io::BufRead;
 
 const TOOLS: [(&str, &str, &str); 6] = [
@@ -40,7 +40,7 @@ fn list() -> V {
  }).collect();
     json!({"tools":tools})
 }
-fn call(addr: std::net::SocketAddr, key: &str, params: &V) -> Result<V> {
+fn call(addr: std::net::SocketAddr, key: &str, prefix: &str, params: &V) -> Result<V> {
     let args = &params["arguments"];
     let id = || {
         args["id"]
@@ -67,7 +67,7 @@ fn call(addr: std::net::SocketAddr, key: &str, params: &V) -> Result<V> {
     sock.set_read_timeout(Some(Duration::from_secs(20)))?;
     write!(
         sock,
-        "GET /api/v1/{path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"
+        "GET {prefix}/api/v1/{path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"
     )?;
     let mut res = String::new();
     sock.take(4 * 1024 * 1024).read_to_string(&mut res)?;
@@ -79,7 +79,7 @@ fn call(addr: std::net::SocketAddr, key: &str, params: &V) -> Result<V> {
         json!({"content":[{"type":"text","text":text}],"isError":!head.lines().next().unwrap_or_default().contains(" 200 ")}),
     )
 }
-pub fn serve(cfg: &V) -> Result<()> {
+pub fn serve(cfg: &V, prefix: &str) -> Result<()> {
     let addr: std::net::SocketAddr = cfg["listen"].as_str().unwrap_or("127.0.0.1:8787").parse()?;
     ensure!(
         addr.ip().is_loopback(),
@@ -108,7 +108,7 @@ pub fn serve(cfg: &V) -> Result<()> {
             ),
             Some("ping") => Ok(json!({})),
             Some("tools/list") => Ok(list()),
-            Some("tools/call") => call(addr, key, &req["params"]),
+            Some("tools/call") => call(addr, key, prefix, &req["params"]),
             _ => Err(anyhow::anyhow!("method not found")),
         };
         let mut response = json!({"id":req["id"],"jsonrpc":"2.0"});

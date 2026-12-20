@@ -1,8 +1,8 @@
-use super::*;
+use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 
-fn recipe_version(path: &Path) -> Option<String> {
+pub fn recipe_version(path: &Path) -> Option<String> {
     let mut text = String::new();
     fs::File::open(path)
         .ok()?

@@ -21,6 +21,7 @@
 @media(max-width:740px){#logDialog #log{height:65vh}}
 </style>
 <main><header><b>Kiln</b><span id="meta">本地构建控制台</span><form id="auth"><input type="password" id="key" placeholder="输入 state 目录中的 token" required><button>连接</button></form></header>
+<!-- repository navigation -->
 <div id="err" role="alert"></div>
 <nav id="pages" class="row" hidden><button class="chosen" id="tasks">构建记录</button><button id="recipes">配方仓库</button><button id="nodes">构建节点</button><button id="audit">Lilac 兼容性</button><span class="row" id="architectures" style="margin-left:auto"></span></nav><small id="targetNote"></small>
 <div id="auditPage" hidden>
@@ -51,7 +52,7 @@
 <input id="message" aria-label="提交说明"><input type="password" autocomplete="off" id="pat" placeholder="GitHub 令牌">
 <div class="row"><button id="closePush">取消</button><button id="send">确认提交</button></div></dialog>
 <div id="buildPage">
-<h1>软件包构建记录</h1><form id="submit" hidden><input id="pkg" list="names" placeholder="输入要构建的软件包" required><datalist id="names"></datalist><button id="launch">＋ 发起构建</button><button id="check" type="button">检查上游</button></form>
+<h1>软件包构建记录</h1><form id="submit" hidden><input id="pkg" list="names" placeholder="输入包名，多个包用逗号分隔" required><datalist id="names"></datalist><select id="buildTargets" aria-label="构建架构" multiple hidden></select><button id="launch">＋ 发起构建</button><button id="check" type="button">检查上游</button></form>
 <small id="version"></small>
 <section id="buildBrowser">
 <aside id="buildSidebar"><input id="packageSearch" type="search" placeholder="搜索软件包" aria-label="搜索构建记录中的软件包" disabled><div id="list">尚未连接</div></aside>
@@ -143,6 +144,7 @@ function ansiChunks(output){
 }
 function mount(main,prefix='',credential='',initialJob=0,initialPackage=''){
 const $=id=>main.querySelector('#'+id), show=(id,t)=>$(id).textContent=t
+const mirrorRoot=/\/repositories\/[^/]+\/$/.test(location.pathname)?'../../':''
 let admin=false, token='', selected=initialJob, base='',busy=false,refreshPending=false,targets=[],currentArch='',repoName=''
 let buildPackage=initialPackage, buildBefore=0, scrollToJob=0, catalogRows=[], recipeNames=[]
 let catalogKey='',buildRowsKey='',archiveLoaded=false,archiveNext=0
@@ -158,7 +160,7 @@ async function api(path,body,scope=path.startsWith('recipes/')||path==='packages
  const data=await res.json();if(!res.ok)throw Error(data.error);return data
 }
 function guard(fn){return async e=>{e?.preventDefault();show('err','');try{await fn()}catch(x){show('err',x.message)}}}
-const status={success:'成功',failed:'失败',running:'构建中',queued:'排队中',interrupted:'已中断',cancelling:'取消中',cancelled:'已取消'}
+const status={success:'成功',failed:'失败',running:'构建中',queued:'排队中',interrupted:'已中断',cancelling:'取消中',cancelled:'已取消',skipped:'依赖未满足'}
 const activeJob=status=>['running','queued','cancelling'].includes(status)
 const log=$('log'), logDialog=$('logDialog'), logPanel=$('logPanel'), follow=$('logFollow'), logSearch=$('logSearch')
 let logView, logMatches=[], matchIndex=0
@@ -407,7 +409,7 @@ async function refresh(){
  if(busy){refreshPending=true;return}
  busy=true
  try{
- const a=await api('builds');base='mirror/'+a.repo+'/'+a.arch+'/'
+ const a=await api('builds');base=mirrorRoot+'mirror/'+a.repo+'/'+a.arch+'/'
  repoName=a.repo
  show('meta',(!$('repo').hidden?repoName+' · 共享配方':a.repo+' / '+a.arch+' · '+a.builder)+(admin?' · 管理员':' · 只读'))
  const packages=new Map(a.packages.map(p=>[p.name,p])), archive=new Map(Object.entries(a.archive))
@@ -467,17 +469,40 @@ $('auth').onsubmit=guard(async()=>{token=$('key').value;
   })
  }
  $('submit').hidden=!admin
+ $('buildTargets').hidden=targets.length<2
+ $('buildTargets').replaceChildren(...targets.map(arch=>new Option(arch,arch,false,arch===currentArch)))
+ $('buildTargets').size=Math.min(4,targets.length)
  show('version',health.workers+' 个执行槽 · '+(health.revision||'本地配方').slice(0,12))
  recipeNames=(await api('packages')).map(p=>p.name)
  $('names').replaceChildren(...recipeNames.map(name=>new Option(name,name)))
  await refresh()
  $('packageSearch').disabled=false;$('key').value='';$('auth').hidden=true;$('pages').hidden=false
 })
-$('check').onclick=guard(async()=>{show('version','检查中…');const v=await api('check/'+encodeURIComponent($('pkg').value),{});show('version','上游版本  '+(v.versions.join(' / ')||'无规则'))})
-$('submit').onsubmit=guard(async()=>{if(!admin)return
- const name=$('pkg').value,plan=await api('plans/'+encodeURIComponent(name))
- if(!confirm('确认构建 '+plan.arch+' · '+plan.order.join(' → ')+'？'))return
- choosePackage(name,(await api('jobs',{package:name})).id);buildBefore=0;await refresh()})
+const chosenPackages=()=>[...new Set($('pkg').value.trim().split(/[\s,，]+/).filter(Boolean))]
+$('check').onclick=guard(async()=>{
+ const packages=chosenPackages()
+ if(packages.length!==1)throw Error('请选择一个包检查上游版本')
+ show('version','检查中…')
+ const v=await api('check/'+encodeURIComponent(packages[0]),{})
+ show('version','上游版本  '+(v.versions.join(' / ')||'无规则'))
+})
+$('submit').onsubmit=guard(async()=>{
+ if(!admin)return
+ const packages=chosenPackages(),architectures=[...$('buildTargets').selectedOptions].map(option=>option.value)
+ if(!packages.length||!architectures.length)throw Error('请选择软件包和架构')
+ if(!confirm('确认强制构建 '+packages.join('、')+'（'+architectures.join('、')+'）？'))return
+ const result=await api('batches',{packages,architectures,force:true},'')
+ const builds=architectures.flatMap(arch=>packages.map(name=>({arch,name,...result.jobs[arch]?.[name]})))
+ const first=builds.find(job=>job.arch===currentArch&&job.id)||builds.find(job=>job.id)
+ const failures=[...Object.entries(result.errors).map(([name,error])=>name+' · '+error),
+  ...builds.filter(job=>job.skipped).map(job=>job.arch+'/'+job.name+' · '+job.skipped),
+  ...architectures.flatMap(arch=>result.jobs[arch]?.error?[result.jobs[arch].error]:[])]
+ if(!first)throw Error(failures.join('\n')||'未创建构建任务')
+ if(first.arch!==currentArch)return switchTarget(first.arch,first.id,first.name)
+ show('version','批次 #'+result.id+' · '+builds.filter(job=>job.id).length+' 个请求目标')
+ if(failures.length)show('err',failures.join('\n'))
+ choosePackage(first.name,first.id);buildBefore=0;await refresh()
+})
 const poll=setInterval(()=>{if(!$('pages').hidden)($('nodePage').hidden?refresh():showNodes()).catch(e=>show('err',e.message))},2500)
 const code=$('code')
 let pkg='',file='',doc=null,original='',names=[],working=false
@@ -577,6 +602,12 @@ async function showNodes(){
    }
    if(s.blocked)element('p',s.blocked,'failed')
    if(s.error)element('p',s.error,'failed')
+   if(n.pool){
+    for(const worker of n.workers){
+     const active=n.active.filter(job=>job.worker===worker.worker).length
+     element('p',worker.worker+' · '+(worker.sample.online?'在线':'离线')+' · '+active+'/'+worker.slots+' 槽位')
+    }
+   }
    if(n.note)element('p',n.note)
    element('small',n.checked?'上次采样 '+new Date(n.checked*1000).toLocaleString():'暂无采样')
    if(admin){

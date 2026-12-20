@@ -1,0 +1,17 @@
+listen = "127.0.0.1:8790"
+storage = "/var/lib/kiln-builder"
+key_file = "/etc/kiln-builder/key"
+# public_url = "https://build.example.org/builder"
+# database = "/var/lib/kiln-builder/builder.db"
+# max_upload_bytes = 2147483648
+
+[workers.native]
+arch = "x86_64"
+socket = "/run/kiln-native/worker.sock"
+
+[workers.qemu-static]
+arch = "aarch64"
+socket = "/run/kiln-qemu-user/worker.sock"
+
+# [recipe_sources]
+# demorepo = "https://github.com/xiaohuirong/demorepo.git"

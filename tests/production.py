@@ -12,7 +12,7 @@ builder="arch"
 source="repo"
 rootfs="/srv/kiln/rootfs"
 mirror_dir="/www/mirrors/archlinux"
-compat=["hook"]
+compat=["hook","hook-fail"]
 aur_cache="{d}/aur"
 workers=2
 timeout=90
@@ -35,16 +35,42 @@ build() {{
 }}
 package() {{ install -Dm755 hello "$pkgdir/usr/bin/kiln-{name}"; }}
 """)
-    (d/"repo/dep/lilac.yaml").write_text("repo_depends: [small]")
+    (d/"repo/dep/lilac.yaml").write_text("repo_depends: [{small: kiln-small}]")
     with (d/"repo/dep/PKGBUILD").open("a") as f:
         f.write("\ndepends=(kiln-small)\nmakedepends=(git)\ncheck(){ git --version && /usr/bin/kiln-small; }\n")
     import tarfile
-    (d/"repo/hook").mkdir()
-    (d/"repo/hook/PKGBUILD").write_text("exit 1")
-    (d/"repo/hook/lilac.yaml").write_text("post_build: aur_post_build\nupdate_on: [{source: aur, aur: hook}]")
-    (d/"repo/hook/lilac.py").write_text("from lilaclib import aur_pre_build, edit_file\ndef pre_build():\n aur_pre_build()\n for line in edit_file('PKGBUILD'):\n  print(line.replace('pkgver=1','pkgver=23'))\n")
     (d/"aur").mkdir()
-    with tarfile.open(d/"aur/hook.tar.gz","w:gz") as f:f.add(d/"repo/small/PKGBUILD",arcname="hook/PKGBUILD")
+    with tarfile.open(d/"aur/hook.tar.gz","w:gz") as f:
+        f.add(d/"repo/small/PKGBUILD",arcname="hook/PKGBUILD")
+    for name in ("hook", "hook-fail"):
+        package = d/"repo"/name
+        package.mkdir()
+        (package/"PKGBUILD").write_text(f"pkgname={name}\npkgver=0\npkgrel=1\narch=(any)\n")
+        (package/"lilac.yaml").write_text("post_build: aur_post_build\nupdate_on: [{source: manual, manual: 23}]")
+        script = ("from lilaclib import _G, aur_pre_build, edit_file\n"
+                  "def pre_build():\n aur_pre_build('hook')\n"
+                  " for line in edit_file('PKGBUILD'):\n  print(line.replace('pkgver=1',f'pkgver={_G.newver}'))\n"
+                  " with open('prepared.txt','w') as f: f.write('prepared upstream')\n")
+        if name == "hook-fail":
+            script += " with open('PKGBUILD','a') as f: f.write('\\nbuild() { return 1; }\\n')\n"
+        (package/"lilac.py").write_text(script)
+    if "--hook" in sys.argv:
+        (d/"repo/dep/lilac.yaml").write_text("repo_depends: [{hook: kiln-small}]")
+        remote = d/"upstream.git"
+        checkout = d/"recipe-checkout"
+        checkout.mkdir()
+        (d/"repo").rename(checkout/"packages")
+        def git(directory,*args):
+            return subprocess.check_output(["git","-c","user.name=Kiln","-c","user.email=test@kiln.invalid",*args],
+                                           cwd=directory,text=True).strip()
+        git(d,"init","--bare","-q",str(remote))
+        git(checkout,"init","-q","-b","main")
+        git(checkout,"add",".")
+        git(checkout,"commit","-qm","initial recipes")
+        git(checkout,"push",str(remote),"main")
+        with (d/"prod.toml").open("a") as f:
+            f.write(f'git_url="{remote}"\ngit_path="packages"\n')
+        (d/"repo").symlink_to(checkout/"packages",target_is_directory=True)
     if "--remote" in sys.argv:
         (d/"worker.toml").write_text('rootfs="/srv/kiln/rootfs"\nmirror_dir="/www/mirrors/archlinux"\n')
         with (d/"prod.toml").open("a") as f:f.write(f'node="local"\nworker_config="{d}/worker.toml"\n')
@@ -66,9 +92,18 @@ package() {{ install -Dm755 hello "$pkgdir/usr/bin/kiln-{name}"; }}
                 time.sleep(.2)
             raise AssertionError((j,api(f"jobs/{i}/log")["tail"][-1800:]))
         if "--hook" in sys.argv:
-            api("jobs",{"package":"hook"})
-            assert "kiln-small-23-1" in wait(1,"success")["artifacts"][0]["file"]
-            print("isolated AUR and Python pre-build OK")
+            built=api("jobs",{"package":"dep","force":True})
+            assert wait(built["id"],"success")["artifacts"][0]["pkgname"]=="kiln-dep"
+            inputs=api(f"jobs/{built['id']}/inputs")
+            dependency=inputs["input"]["dependencies"][0]
+            assert dependency["base"]=="hook" and dependency["version"]=="23-1",inputs
+            assert "pkgver=23" in git(remote,"show","main:packages/hook/PKGBUILD")
+            failed=api("jobs",{"package":"hook-fail","force":True})
+            failed=wait(failed["id"],"failed")
+            assert "pkgver=23" in git(remote,"show","main:packages/hook-fail/PKGBUILD")
+            assert git(remote,"show","main:packages/hook-fail/prepared.txt")=="prepared upstream"
+            assert git(remote,"rev-parse","main") == failed["revision"]
+            print("isolated Lilac preparation and Git writeback before a failed build OK")
             sys.exit()
         if "--remote" in sys.argv:
             assert api("health")["node"]=="local"
@@ -93,9 +128,17 @@ package() {{ install -Dm755 hello "$pkgdir/usr/bin/kiln-{name}"; }}
         assert api("jobs/4/retry",{})["id"]==5
         wait(5,"failed")
         assert api("health")["workers"]==2
-        api("jobs",{"package":"dep"})
-        assert len(wait(6,"success")["artifacts"])==2
-        print("signed mirror and local dependency OK")
+        job=api("jobs",{"package":"dep","force":True})
+        built=wait(job["id"],"success")
+        assert len(built["artifacts"])==1 and built["artifacts"][0]["pkgname"]=="kiln-dep"
+        inputs=api(f"jobs/{job['id']}/inputs")
+        assert inputs["input"]["dependencies"][0]["package"]=="kiln-small"
+        again=api("jobs",{"package":"dep","force":True})
+        rebuilt=wait(again["id"],"success")
+        assert rebuilt["input_sha256"] == built["input_sha256"]
+        identical=rebuilt["artifacts"][0]["sha256"] == built["artifacts"][0]["sha256"]
+        assert ("identical" if identical else "different") in api(f"jobs/{again['id']}/log")["tail"]
+        print(f"managed dependency and repeated Arch build OK (identical bytes: {identical})")
         print("cancel, diagnosis, retry and health OK")
     finally:
         proc.terminate(); proc.wait()

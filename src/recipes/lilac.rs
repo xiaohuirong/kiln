@@ -1,5 +1,13 @@
-use super::*;
+use crate::*;
 use std::collections::BTreeSet;
+
+pub fn uses_new_version(info: &V, path: &Path) -> Result<bool> {
+    let hook = path.join("lilac.py");
+    Ok(info["yaml"]["pre_build_script"]
+        .as_str()
+        .is_some_and(|script| script.contains("_G.newver"))
+        || (hook.is_file() && fs::read_to_string(hook)?.contains("_G.newver")))
+}
 
 pub fn throttle(v: &V) -> Result<i64> {
     if v.is_null() {

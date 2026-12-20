@@ -1,6 +1,6 @@
 // Narrow privileged entry point for the dedicated worker service. All paths,
 // profiles and makechrootpkg options here are host policy, never recipe data.
-use super::*;
+use crate::*;
 use std::os::unix::fs::PermissionsExt;
 
 const CHROOTS: &str = "/var/lib/kiln-chroots";

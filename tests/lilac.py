@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess, tempfile, os, json, time, socket, urllib.request
 binary=Path("target/debug/kiln").resolve()
-helper=Path("src/compat.py").resolve()
+helper=Path("src/recipes/compat.py").resolve()
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp)
     def recipe(name,yaml):

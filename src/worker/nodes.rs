@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 
 fn read(path: &str) -> String {
     fs::read_to_string(path)
@@ -33,12 +33,30 @@ pub fn sample() -> V {
 }
 
 impl App {
-    fn ssh_node(&self) -> Option<&str> {
+    pub fn worker_capacity(&self) -> u64 {
+        let count = |config: &V| {
+            let value = |key: &str| config.get(key).unwrap_or(&self.config[key]);
+            if *value("daemon_worker") == true {
+                1
+            } else {
+                value("workers").as_u64().unwrap_or(1).clamp(1, 16)
+            }
+        };
+        self.config["worker_pool"].as_object().map_or_else(
+            || count(&self.config),
+            |pool| pool.values().map(count).sum(),
+        )
+    }
+
+    pub fn ssh_node(&self) -> Option<&str> {
+        if self.config["builder_service"].is_object() {
+            return None;
+        }
         self.config["node"]
             .as_str()
             .filter(|n| *n != "local" || self.config["daemon_worker"] == true)
     }
-    fn remote_sample(&self, node: &str) -> Result<V> {
+    pub fn remote_sample(&self, node: &str) -> Result<V> {
         let mut cmd = Command::new("/usr/bin/timeout");
         cmd.args(["-k", "2", "12"]);
         if node == "local" {
@@ -132,12 +150,37 @@ impl App {
             checked = now;
             sample()
         };
+        let mut workers = Vec::new();
+        let mut states =
+            c.prepare("select worker,sample,checked,slots from worker_samples order by worker")?;
+        let mut rows = states.query([])?;
+        while let Some(r) = rows.next()? {
+            workers.push(json!({"worker":r.get::<_,String>(0)?,"sample":serde_json::from_str::<V>(&r.get::<_,String>(1)?)?,
+                "checked":r.get::<_,i64>(2)?,"slots":r.get::<_,u64>(3)?}));
+        }
+        let in_pool = self.config.get("worker_pool").is_some();
+        let slots = if in_pool && !workers.is_empty() {
+            workers.iter().filter_map(|w| w["slots"].as_u64()).sum()
+        } else {
+            self.worker_capacity()
+        };
+        let mut sample = sample;
+        if self.config["builder_service"].is_object() {
+            sample = workers
+                .first()
+                .map(|w| w["sample"].clone())
+                .unwrap_or(json!({}));
+            checked = workers
+                .first()
+                .and_then(|w| w["checked"].as_i64())
+                .unwrap_or(0);
+        }
         let mut q = c.prepare(
-            "select id,name from jobs where status in ('running','cancelling') order by id",
+            "select j.id,j.name,r.worker from jobs j left join build_runs r on j.id=r.job where j.status in ('running','cancelling') order by j.id",
         )?;
         let active = q
             .query_map([], |r| {
-                Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?}))
+                Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"worker":r.get::<_,Option<String>>(2)?}))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let queued: i64 =
@@ -145,7 +188,7 @@ impl App {
                 r.get(0)
             })?;
         Ok(
-            json!({"arch":self.arch,"node":self.ssh_node().unwrap_or("local"),"slots":self.workers(),"paused":paused,
+            json!({"arch":self.arch,"node":self.ssh_node().unwrap_or(if self.config["builder_service"].is_object() { "builder-service" } else { "local" }),"slots":slots,"paused":paused,"pool":in_pool,"workers":workers,
             "checked":checked,"sample":sample,"active":active,"queued":queued,"note":self.config["target_note"]}),
         )
     }

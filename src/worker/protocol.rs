@@ -1,13 +1,13 @@
-use super::*;
+use crate::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 const LIMIT: u64 = 16 * 1024 * 1024 * 1024;
-fn frame(w: &mut impl Write, v: V) -> Result<()> {
+pub(crate) fn frame(w: &mut impl Write, v: V) -> Result<()> {
     let data = serde_json::to_vec(&v)?;
     w.write_all(&(u32::try_from(data.len())?).to_be_bytes())?;
     w.write_all(&data)?;
     Ok(())
 }
-fn read(r: &mut impl Read) -> Result<V> {
+pub(crate) fn read(r: &mut impl Read) -> Result<V> {
     let mut size = [0; 4];
     r.read_exact(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
@@ -16,7 +16,7 @@ fn read(r: &mut impl Read) -> Result<V> {
     r.read_exact(&mut data)?;
     Ok(serde_json::from_slice(&data)?)
 }
-fn send(w: &mut impl Write, dir: &Path, prefix: &str, packages: bool) -> Result<()> {
+pub(crate) fn send(w: &mut impl Write, dir: &Path, prefix: &str, packages: bool) -> Result<()> {
     for p in entries(dir)? {
         let file = filename(&p)?;
         if packages && !build::package(file) {
@@ -41,7 +41,7 @@ fn send(w: &mut impl Write, dir: &Path, prefix: &str, packages: bool) -> Result<
     }
     Ok(())
 }
-fn receive(r: &mut impl Read, dir: &Path, packages: bool) -> Result<()> {
+pub(crate) fn receive(r: &mut impl Read, dir: &Path, packages: bool) -> Result<()> {
     let mut left = LIMIT;
     for _ in 0..100000 {
         let h = read(r)?;
@@ -180,6 +180,7 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
         Ok(())
     });
     if action == "status" {
+        v["cancel"] = json!(true);
         v["daemon_pid"] = json!(std::process::id());
         v["busy"] = json!(slot.try_lock().is_err());
         if let Err(e) = limit {
@@ -193,7 +194,8 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("worker busy"))?;
     limit?;
     eprintln!("accepted build pid={}", std::process::id());
-    execute_worker(cfg, s.try_clone()?, s, true)
+    let control = s.try_clone()?;
+    execute_worker(cfg, s.try_clone()?, s, Some(control))
 }
 pub fn worker(cfg: V) -> Result<()> {
     if cfg["executor"] == "qemu-user" {
@@ -204,7 +206,7 @@ pub fn worker(cfg: V) -> Result<()> {
             cfg,
             std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
-            false,
+            None,
         );
     };
     let path = Path::new(path.as_str().context("invalid socket")?);
@@ -250,7 +252,7 @@ fn execute_worker(
     cfg: V,
     mut input: impl Read,
     output: &mut impl Write,
-    daemon: bool,
+    control: Option<UnixStream>,
 ) -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "kiln-worker-{}-{}",
@@ -282,6 +284,8 @@ fn execute_worker(
         token: String::new(),
         reader: String::new(),
         name: "worker".into(),
+        publish_lock: Default::default(),
+        source_locks: Default::default(),
     };
     let native = uses_devtools(&app.config);
     let default = format!("extra-{}", app.arch);
@@ -320,8 +324,15 @@ fn execute_worker(
         } else {
             "native-build"
         };
+        let helper = app.config["native_helper"]
+            .as_str()
+            .unwrap_or("/usr/local/bin/kiln");
+        ensure!(
+            Path::new(helper).is_absolute(),
+            "native_helper must be absolute"
+        );
         cmd.current_dir(&work)
-            .args(["/usr/bin/sudo", "-n", "/usr/local/bin/kiln", action]);
+            .args(["/usr/bin/sudo", "-n", helper, action]);
     } else {
         let root = app.config["rootfs"].as_str().context("missing rootfs")?;
         app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
@@ -329,7 +340,11 @@ fn execute_worker(
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     eprintln!("kiln-worker v1 {} host={}", app.arch, hostname.trim());
     cmd.stdin(Stdio::null());
-    if daemon {
+    if let Some(mut control) = control {
+        let cancellable = header["cancel"] == true;
+        if cancellable {
+            control.set_read_timeout(Some(Duration::from_millis(250)))?;
+        }
         let (mut reader, writer) = UnixStream::pair()?;
         use std::os::fd::OwnedFd;
         let mut child = cmd
@@ -337,6 +352,32 @@ fn execute_worker(
             .stderr(OwnedFd::from(writer))
             .spawn()?;
         drop(cmd);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancellation = cancellable.then(|| {
+            let done = done.clone();
+            let pid = child.id().to_string();
+            thread::spawn(move || {
+                let mut byte = [0; 1];
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    match control.read(&mut byte) {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        _ => {
+                            if !done.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ =
+                                    Command::new("/usr/bin/kill").args(["-TERM", &pid]).status();
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+        });
         let mut buf = [0; 2048];
         let mut connected = true;
         loop {
@@ -350,7 +391,12 @@ fn execute_worker(
                 connected = false
             }
         }
-        let status = child.wait()?;
+        let status = child.wait();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(cancellation) = cancellation {
+            let _ = cancellation.join();
+        }
+        let status = status?;
         ensure!(status.success(), "worker failed {status}");
         frame(output, json!({"ready":true}))?;
     } else {
@@ -360,6 +406,15 @@ fn execute_worker(
     send(output, &work, "", true)?;
     frame(output, V::Null)
 }
+#[derive(Debug)]
+pub struct TransportError;
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH transport exited with status 255")
+    }
+}
+impl std::error::Error for TransportError {}
+
 impl App {
     pub fn ssh_command(&self, cmd: &mut Command, node: &str, action: &str) -> Result<()> {
         ensure!(valid(node), "invalid SSH node");
@@ -437,7 +492,16 @@ impl App {
             .stdout(fs::File::create(&output)?)
             .stderr(log.try_clone()?)
             .spawn()?;
-        self.monitor(id, &mut child)?;
+        if let Err(error) = self.monitor(id, &mut child) {
+            if node != "local"
+                && error
+                    .downcast_ref::<executor::ProcessExit>()
+                    .is_some_and(|s| s.0.code() == Some(255))
+            {
+                return Err(error.context(TransportError));
+            }
+            return Err(error);
+        }
         receive(&mut fs::File::open(output)?, work, true)
     }
 }

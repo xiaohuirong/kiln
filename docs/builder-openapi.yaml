@@ -1,0 +1,327 @@
+openapi: 3.1.0
+info:
+  title: Kiln Builder API
+  version: '1.0'
+  description: Authenticated job API for independent Arch package workers.
+servers:
+  - url: /api/v1
+security:
+  - BuilderKey: []
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          description: API is accepting requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [api_version, status]
+                properties:
+                  api_version: {const: 1}
+                  status: {const: ok}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /workers:
+    get:
+      operationId: listWorkers
+      responses:
+        '200':
+          description: Configured workers and last samples
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workers]
+                properties:
+                  workers:
+                    type: array
+                    items: {$ref: '#/components/schemas/Worker'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /blobs:
+    post:
+      operationId: uploadBlob
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '201':
+          description: Stored or already present
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sha256, size]
+                properties:
+                  sha256: {$ref: '#/components/schemas/Sha256'}
+                  size: {type: integer, minimum: 1}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/Error'}
+  /jobs:
+    post:
+      operationId: submitJob
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Reusing a key with the same JSON input returns the original task ID.
+          schema: {type: string, minLength: 1, maxLength: 128}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JobInput'}
+      responses:
+        '202':
+          description: Accepted or a replay of an existing request
+          headers:
+            Location:
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, url]
+                properties:
+                  id: {$ref: '#/components/schemas/JobId'}
+                  status: {$ref: '#/components/schemas/JobStatus'}
+                  url: {type: string, format: uri-reference}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listJobs
+      parameters:
+        - name: before
+          in: query
+          description: Exclusive job ID cursor. Omit to start from the newest job.
+          schema: {type: integer, minimum: 0, default: 0}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        '200':
+          description: Jobs in descending ID order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs, next_before]
+                properties:
+                  jobs:
+                    type: array
+                    items: {$ref: '#/components/schemas/Job'}
+                  next_before: {type: [integer, 'null']}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /jobs/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    get:
+      operationId: getJob
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/cancel:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    post:
+      operationId: cancelJob
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/log:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    get:
+      operationId: readLog
+      parameters:
+        - name: offset
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 262144, default: 65536}
+      responses:
+        '200':
+          description: Log chunk with offsets measured in bytes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, offset, next_offset, text]
+                properties:
+                  id: {$ref: '#/components/schemas/JobId'}
+                  status: {$ref: '#/components/schemas/JobStatus'}
+                  offset: {type: integer, minimum: 0}
+                  next_offset: {type: integer, minimum: 0}
+                  text: {type: string}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/artifacts:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    get:
+      operationId: listArtifacts
+      responses:
+        '200':
+          description: Artifact manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [artifacts]
+                properties:
+                  artifacts:
+                    type: array
+                    items: {$ref: '#/components/schemas/Artifact'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/artifacts/{name}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/PackageFile'}
+    get:
+      operationId: downloadArtifact
+      responses:
+        '200':
+          description: Built Arch package
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+    head:
+      operationId: getArtifactHeaders
+      responses:
+        '200': {description: Artifact headers without a response body}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    BuilderKey:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque builder key
+  parameters:
+    JobId:
+      in: path
+      name: id
+      required: true
+      schema: {$ref: '#/components/schemas/JobId'}
+  responses:
+    Unauthorized:
+      description: Missing or invalid builder key
+      headers:
+        WWW-Authenticate:
+          schema: {const: Bearer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Error:
+      description: Builder error
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Job:
+      description: Job details
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+  schemas:
+    Sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+    JobId: {type: integer, minimum: 1}
+    PackageFile:
+      type: string
+      maxLength: 255
+      pattern: '^[A-Za-z0-9_+@][A-Za-z0-9._+@-]*\.pkg\.tar\.(xz|zst)$'
+    JobStatus: {enum: [queued, running, cancelling, success, failed, cancelled, interrupted]}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {enum: [invalid_request, unauthorized, not_found, too_large, not_cancellable, idempotency_conflict, internal_error]}
+            message: {type: string}
+    Worker:
+      type: object
+      required: [id, arch, profiles, status]
+      properties:
+        id: {type: string}
+        arch: {type: string}
+        profiles: {type: array, items: {type: string}}
+        status:
+          type: object
+          properties:
+            online: {type: boolean}
+            busy: {type: boolean}
+            cancel: {type: boolean}
+            error: {type: string}
+    JobInput:
+      type: object
+      required: [arch, pkgbuild]
+      properties:
+        arch: {type: string, examples: [x86_64, aarch64]}
+        pkgbuild: {$ref: '#/components/schemas/Sha256'}
+        profile: {type: string, examples: [extra-aarch64]}
+        timeout_seconds: {type: integer, minimum: 1, maximum: 86400, default: 3600}
+        dependencies:
+          type: array
+          maxItems: 128
+          items: {$ref: '#/components/schemas/Dependency'}
+        recipe:
+          type: object
+          required: [source, revision, directory]
+          properties:
+            source: {type: string, description: Server-configured Git source name}
+            revision: {type: string, pattern: '^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$'}
+            directory: {type: string, examples: [packages/foo]}
+    Dependency:
+      type: object
+      required: [name]
+      anyOf:
+        - required: [sha256]
+        - required: [url]
+      properties:
+        name: {$ref: '#/components/schemas/PackageFile'}
+        sha256: {$ref: '#/components/schemas/Sha256'}
+        url: {type: string, format: uri, pattern: '^https?://'}
+    Artifact:
+      type: object
+      required: [name, pkgname, pkgver, arch, sha256, size, url]
+      properties:
+        name: {$ref: '#/components/schemas/PackageFile'}
+        pkgname: {type: string}
+        pkgver: {type: string}
+        arch: {type: string}
+        sha256: {$ref: '#/components/schemas/Sha256'}
+        size: {type: integer, minimum: 1}
+        url: {type: string, format: uri-reference}
+    Job:
+      type: object
+      required: [id, arch, profile, status, created, started, finished, worker, error, artifacts]
+      properties:
+        id: {$ref: '#/components/schemas/JobId'}
+        arch: {type: string}
+        profile: {type: string}
+        status: {$ref: '#/components/schemas/JobStatus'}
+        created: {type: integer, description: Unix seconds}
+        started: {type: [integer, 'null']}
+        finished: {type: [integer, 'null']}
+        worker: {type: [string, 'null']}
+        error: {type: [string, 'null']}
+        artifacts: {type: array, items: {$ref: '#/components/schemas/Artifact'}}

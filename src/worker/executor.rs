@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 
 fn skeleton(src: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
@@ -10,6 +10,17 @@ fn skeleton(src: &Path, to: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Debug)]
+pub struct ProcessExit(pub std::process::ExitStatus);
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProcessExit {}
+
 impl App {
     pub fn allowed(&self, k: &str, n: &str) -> bool {
         self.config[k]
@@ -18,6 +29,51 @@ impl App {
     }
     pub fn workers(&self) -> u64 {
         self.config["workers"].as_u64().unwrap_or(1).clamp(1, 16)
+    }
+    pub fn prepare_update(
+        &self,
+        work: &Path,
+        version: Option<&str>,
+        log: &fs::File,
+    ) -> Result<String> {
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.current_dir(work).args(["-k", "10", "180"]);
+        self.namespace(
+            &mut cmd,
+            Path::new(
+                self.config["rootfs"]
+                    .as_str()
+                    .context("update rootfs required")?,
+            ),
+            work,
+            work,
+            Some(("prepare_update", version.map(str::to_owned))),
+        )?;
+        let version = work.join(".kiln-prepared-version");
+        ensure!(!version.exists(), "reserved recipe filename");
+        let status = cmd
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .status()?;
+        ensure!(status.success(), "recipe preparation failed: {status}");
+        ensure!(
+            version.symlink_metadata()?.is_file(),
+            "invalid prepared version"
+        );
+        let value = fs::read_to_string(&version)?;
+        fs::remove_file(version)?;
+        Ok(value.trim().to_owned())
+    }
+
+    pub fn prepared_build(
+        &self,
+        cmd: &mut Command,
+        root: &Path,
+        work: &Path,
+        deps: &Path,
+    ) -> Result<()> {
+        self.namespace(cmd, root, work, deps, Some(("build_prepared", None)))
     }
     pub fn hook_stage(
         &self,
@@ -71,23 +127,25 @@ impl App {
             ]);
         }
         let mirror = self.config["mirror_dir"].as_str();
-        if self.allowed("compat", n) {
+        let preparing = hook
+            .as_ref()
+            .is_some_and(|(stage, _)| *stage == "prepare_update");
+        if self.allowed("compat", n) || preparing {
             ensure!(mirror.is_some(), "compat requires mirror_dir");
             if let Some((stage, _)) = &hook {
                 cmd.args(["--setenv", "KILN_STAGE", stage]);
             }
             let r = recipe(work)?;
+            if self.allowed("compat", n) {
+                cmd.args(["--setenv", "KILN_RUN_LILAC", "1"]);
+            }
             if let Some(aur) = self.config["aur_cache"].as_str() {
                 cmd.args(["--ro-bind", aur, "/aur"]);
             }
             if let Some((_, Some(version))) = &hook {
                 cmd.args(["--setenv", "KILN_VERSION", version]);
             } else if hook.as_ref().is_none_or(|(stage, _)| *stage == "pre_build")
-                && ((work.join("lilac.py").is_file()
-                    && fs::read_to_string(work.join("lilac.py"))?.contains("_G.newver"))
-                    || r["yaml"]["pre_build_script"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("_G.newver")))
+                && lilac::uses_new_version(&r, work)?
             {
                 let v = self.check_recipe(n, &r, work)?;
                 cmd.args([
@@ -102,14 +160,18 @@ impl App {
                 &r.to_string(),
                 "--setenv",
                 "KILN_HOOKS",
-                include_str!("compat.py"),
-                "--ro-bind",
-                "/usr/bin/updpkgsums",
-                "/tools/updpkgsums",
-                "--setenv",
-                "PATH",
-                "/tools:/usr/bin",
+                include_str!("../recipes/compat.py"),
             ]);
+            if self.allowed("compat", n) {
+                cmd.args([
+                    "--ro-bind",
+                    "/usr/bin/updpkgsums",
+                    "/tools/updpkgsums",
+                    "--setenv",
+                    "PATH",
+                    "/tools:/usr/bin",
+                ]);
+            }
         }
         if let Some(m) = mirror {
             ensure!(Path::new(m).is_absolute(), "mirror_dir must be absolute");
@@ -215,8 +277,11 @@ impl App {
     pub fn monitor(&self, id: i64, child: &mut std::process::Child) -> Result<()> {
         loop {
             if let Some(s) = child.try_wait()? {
-                ensure!(s.success(), "command failed: {s}");
-                return Ok(());
+                return if s.success() {
+                    Ok(())
+                } else {
+                    Err(ProcessExit(s).into())
+                };
             }
             if self.job(id).join("cancel").exists() {
                 // GNU timeout propagates TERM to its process group and enforces its kill deadline.

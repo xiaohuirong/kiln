@@ -2,7 +2,11 @@
 /state
 /kiln.toml
 /dist
-/docs/
+/docs/*
+!/docs/architecture.md
+!/docs/workflows.md
+!/docs/builder.md
+!/docs/builder-openapi.yaml
 /arch.toml
 /deploy/*
 !/deploy/worker.toml

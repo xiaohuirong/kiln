@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 use rusqlite::OptionalExtension;
 use std::sync::Mutex;
 static EDIT: Mutex<()> = Mutex::new(());
@@ -89,7 +89,9 @@ pub fn handle(
     let _edit = EDIT
         .lock()
         .map_err(|_| anyhow::anyhow!("editor unavailable"))?;
-    let _source = source::SOURCE
+    let _source = a
+        .source_locks
+        .snapshot
         .read()
         .map_err(|_| anyhow::anyhow!("source unavailable"))?;
     let dir = a.sources().join(pkg);

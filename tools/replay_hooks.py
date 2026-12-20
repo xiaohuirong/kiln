@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 src=Path(sys.argv[1]).resolve()
-helper=Path(__file__).resolve().parents[1]/"src/compat.py"
+helper=Path(__file__).resolve().parents[1]/"src/recipes/compat.py"
 results={}
 with tempfile.TemporaryDirectory() as temp:
     base=Path(temp)
