@@ -1,0 +1,25 @@
+#!/usr/bin/bash
+set -eu
+
+# The static binfmt interpreter does not honor setuid on guest binaries.
+# Resolve dependencies while still root, then let devtools switch build users.
+pacman=("$@")
+srcinfo=$(sudo -iu builduser bash -c 'cd /startdir && makepkg --printsrcinfo')
+mapfile -t dependencies < <(awk -F ' = ' '
+    $1 == "pkgname" {exit}
+    $1 ~ /^[[:space:]]*(depends|makedepends|checkdepends)(_aarch64)?$/ {print $2}
+' <<< "$srcinfo")
+
+if ((${#dependencies[@]})); then
+    status=0
+    missing=$("${pacman[@]}" -T -- "${dependencies[@]}") || status=$?
+    case $status in
+        0) ;;
+        127)
+            mapfile -t packages <<< "$missing"
+            echo '==> Installing missing ARM build dependencies with host pacman'
+            "${pacman[@]}" -S --asdeps --needed --noconfirm -- "${packages[@]}"
+            ;;
+        *) exit "$status" ;;
+    esac
+fi

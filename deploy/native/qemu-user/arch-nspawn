@@ -1,0 +1,23 @@
+#!/usr/bin/bash
+set -eu
+nspawn=(/usr/bin/arch-nspawn -s -c /var/cache/kiln/aarch64)
+pacman_mounts=(--bind-ro=/usr/lib:/run/kiln-host-lib
+               --bind-ro=/usr/bin/pacman:/run/kiln-host-pacman)
+host_pacman=(/run/kiln-host-lib/ld-linux-x86-64.so.2 --library-path /run/kiln-host-lib /run/kiln-host-pacman)
+args=("$@")
+for ((i=0; i<$#; i++)); do
+    case ${args[i]} in
+        pacman|/usr/bin/pacman)
+            echo '==> Updating ARM chroot packages with host pacman'
+            exec "${nspawn[@]}" "${args[@]:0:i}" "${pacman_mounts[@]}" \
+                "${host_pacman[@]}" "${args[@]:i+1}"
+            ;;
+        /chrootbuild)
+            "${nspawn[@]}" "${args[@]:0:i}" "${pacman_mounts[@]}" \
+                --bind-ro=/usr/lib/kiln/qemu-user/prepare-build:/run/kiln-prepare-build \
+                /usr/bin/bash /run/kiln-prepare-build "${host_pacman[@]}"
+            break
+            ;;
+    esac
+done
+exec "${nspawn[@]}" "${args[@]}"

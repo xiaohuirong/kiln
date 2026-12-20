@@ -71,6 +71,15 @@ builder="archive"
         assert api(arm+"jobs/1")["status"]=="success"
         assert not api("api/v1/jobs")["jobs"]
         assert api(arm+"jobs/1")["name"]=="sample"
+        mirror=api(arm+"jobs/1/publish",{})["path"].lstrip("/")
+        assert mirror=="mirror/kiln/aarch64/"
+        package=mirror+"sample.tar.gz"
+        with urllib.request.urlopen(f"http://{addr}/"+package) as direct:
+            with urllib.request.urlopen(f"http://{addr}/targets/aarch64/"+package) as previous:
+                assert direct.read()==previous.read()
+        request=urllib.request.Request(f"http://{addr}/"+package,method="HEAD")
+        with urllib.request.urlopen(request) as head:
+            assert int(head.headers["Content-Length"])>0 and not head.read()
         assert api(main)==api(arm+recipe)==draft
         for prefix in ["api/v1/",arm]:
             trial=api(prefix+recipe,{"action":"build","etag":draft["etag"]})

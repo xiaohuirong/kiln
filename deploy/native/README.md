@@ -47,6 +47,30 @@ mkarchroot -C /etc/kiln/arm-pacman.conf -M /etc/kiln/arm-makepkg.conf \
 
 每次先用 arch-nspawn 在基础 chroot 内执行完整更新，再执行 makechrootpkg -c 生成干净副本。为 devtools 单独分配的 slice 也涵盖 nspawn 创建的 scope。首次初始化比单次小包构建需要更多磁盘、时间和进程额度，建议单独限速。
 
+## 在 x86_64 宿主机构建 aarch64
+
+安装 `qemu-user-static` 和 `qemu-user-static-binfmt`。确认 `/proc/sys/fs/binfmt_misc/qemu-aarch64` 显示已启用，解释器为 `/usr/bin/qemu-aarch64-static` 且带 `F` 标志。宿主运行 devtools、systemd-nspawn 和 pacman。ARM chroot 内的安装钩子、makepkg 和编译器由 QEMU 用户态执行。
+
+将 `arm-pacman.conf` 安装到 `/etc/kiln/`，它使用 `mirrors.hoream.top` 的 Arch Linux ARM 镜像。用已信任 Arch Linux ARM 签名公钥的独立引导 keyring，通过 pacstrap 安装 `base base-devel archlinuxarm-keyring`。引导配置需设 `Architecture = aarch64`，将 `GPGDir` 指向引导 keyring，并保持签名验证。使用 `pacstrap -GMc -C <引导配置> <chroot目录> base base-devel archlinuxarm-keyring`。生成的 chroot 放在 `/var/lib/kiln-chroots/extra-aarch64/root`。
+
+将 ARM pacman 配置复制到 chroot 的 `etc/pacman.conf`，将 chroot 内的 `etc/makepkg.conf` 复制到宿主的 `/etc/kiln/arm-makepkg.conf`，确认 `CARCH="aarch64"`。在 chroot 中用 `systemd-nspawn -D <chroot目录>` 执行 `pacman-key --init` 和 `pacman-key --populate archlinuxarm`。将本机 `/usr/share/devtools/lib/archroot.sh` 中的 `CHROOT_VERSION` 写入 chroot 的 `.arch-chroot`，并建立 `/var/cache/kiln/aarch64`。
+
+将 `qemu-user/arch-nspawn` 和 `qemu-user/prepare-build` 安装到 `/usr/lib/kiln/qemu-user/`（root 属主，0755）。devtools 跳过宿主的 setarch 调用，并给 ARM 使用独立的 pacman 缓存。装包阶段在 ARM chroot 中运行只读挂载的原生 pacman 和它的动态库。pacman 使用 chroot 自己的 ARM 软件源、包数据库和签名密钥。构建前以普通用户读取配方的依赖元数据，装完缺失依赖后重新进入 chroot 进行实际构建。校验并安装 `qemu-user.sudoers` 到 `/etc/sudoers.d/kiln-qemu-user`（0440），安装 `qemu-user.toml` 到 `/etc/kiln/`，启用 `kiln-qemu-user.service`。控制端可使用以下目标配置。
+
+```toml
+[targets.aarch64]
+builder = "arch"
+node = "local"
+daemon_worker = true
+worker_config = "/etc/kiln/qemu-user.toml"
+probe_interval = 60
+workers = 1
+timeout = 1560
+prefix_map = { extra-x86_64 = "extra-aarch64" }
+```
+
+用控制端账号运行 `python tests/chroot.py /usr/local/bin/kiln qemu-user`，可验证 ARM chroot 内的仓库依赖注入和 aarch64 ELF 产物。
+
 ## 仓库内依赖
 
 ```yaml

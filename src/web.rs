@@ -28,6 +28,14 @@ fn route(
         let mut route = vec![""];
         route.extend_from_slice(tail);
         (target, route)
+    } else if let ["", "mirror", repo, arch, _] = parts.as_slice() {
+        let Some(target) = apps.iter().find(|a| a.name == *repo && a.arch == *arch) else {
+            return Ok(data(
+                json!({"error":"unknown repository or architecture"}),
+                404,
+            ));
+        };
+        (target, parts)
     } else {
         (&apps[0], parts)
     };
@@ -91,6 +99,10 @@ fn route(
         ("POST", ["", "api", "v1", "check", n]) => a.check_versions(n)?,
         ("GET", ["", "api", "v1", "history", offset]) => a.history(offset.parse()?, None)?,
         ("GET", ["", "api", "v1", "history", offset, n]) => a.history(offset.parse()?, Some(n))?,
+        ("GET", ["", "api", "v1", "builds"]) => a.build_packages()?,
+        ("GET", ["", "api", "v1", "builds", name, before]) => {
+            a.package_builds(name, before.parse()?)?
+        }
         ("GET", ["", "api", "v1", "releases"]) => a.releases()?,
         ("POST", ["", "api", "v1", "releases", id, "activate"]) => {
             let _guard = publish
@@ -142,12 +154,42 @@ fn route(
         ("GET", ["", "api", "v1", "jobs", id, "log"]) => {
             let p = a.job(num(id)?).join("log");
             let mut b = vec![];
-            if p.exists() {
-                let mut f = fs::File::open(p)?;
-                f.seek(SeekFrom::Start(f.metadata()?.len().saturating_sub(65536)))?;
-                f.take(65536).read_to_end(&mut b)?;
+            let offset = match fs::File::open(p) {
+                Ok(mut f) => {
+                    let offset = f.metadata()?.len().saturating_sub(65536);
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.take(65536).read_to_end(&mut b)?;
+                    offset
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            };
+            json!({"tail":String::from_utf8_lossy(&b), "offset":offset})
+        }
+        ("GET", ["", "api", "v1", "jobs", id, "log", "raw", start @ ..]) if start.len() <= 1 => {
+            let id = num(id)?;
+            let mut f = fs::File::open(a.job(id).join("log"))?;
+            let offset = start.first().map_or(Ok(0u64), |s| s.parse())?;
+            let size = f.metadata()?.len();
+            if offset > size {
+                return Ok(data(json!({"error":"log offset exceeds file size"}), 416));
             }
-            json!({"tail":String::from_utf8_lossy(&b)})
+            f.seek(SeekFrom::Start(offset))?;
+            let len = size - offset;
+            return Ok(Response::new(
+                200.into(),
+                vec![
+                    header("Content-Type", "text/plain; charset=utf-8"),
+                    header(
+                        "Content-Disposition",
+                        &format!("attachment; filename=kiln-{id}.log"),
+                    ),
+                ],
+                f.take(len),
+                Some(usize::try_from(len)?),
+                None,
+            )
+            .boxed());
         }
         ("POST", ["", "api", "v1", "jobs", id, "publish"]) => {
             let _guard = publish

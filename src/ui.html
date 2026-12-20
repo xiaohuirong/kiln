@@ -5,10 +5,24 @@
 [hidden]{display:none!important}#pages,#tabs{margin:18px 0}#pages .chosen,#save,#send{background:#223345;color:white}#tabs .chosen{border-color:#ed6231}#reload,#compare{margin-left:auto}#repo{margin-bottom:40px;grid-template-columns:minmax(190px,24%) 1fr}#search,dialog input{width:100%;margin-bottom:12px}#code,#diff{display:block;background:#12202e;color:#e0edf7;padding:16px;width:100%;font:14px/1.65 monospace;tab-size:4;border-radius:9px;height:50vh;max-height:none;margin:14px 0;resize:vertical}button:disabled{opacity:.48;cursor:default}dialog{border:0;border-radius:14px;padding:24px;width:min(92%,460px)}dialog::backdrop{background:#12202e80}#tabs button{overflow-wrap:anywhere}@media(max-width:740px){#repo{grid-template-columns:1fr}}
 #nodeCards,.stats{display:grid;gap:16px}#nodeCards{grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr));margin-bottom:40px}.stats{grid-template-columns:repeat(3,1fr);background:#f5f7fa;padding:14px;border-radius:9px;font-size:18px}.stats small{font-size:13px}#nodeCards .row{margin-top:16px}
 #auditPage select{background:white;color:inherit;padding:11px;border:1px solid #dae0e6;border-radius:8px;font:inherit;max-width:100%}#auditPage{margin-bottom:42px}#auditTags{display:block;overflow-wrap:anywhere}#auditExample{max-height:55vh}
+#logPanel{margin:18px 0;border:1px solid #2f4357;border-radius:10px;overflow:hidden;background:#101c29;color:#e0edf7}
+#logPanel .row{padding:9px 12px;gap:8px;background:#1a2b3b}#logPanel small{color:#afc2d2}#logPanel button,#logSearch{padding:4px 9px;background:#25394b;color:inherit;border-color:#4c6277;font-size:13px}
+#logPanel button:hover{border-color:#ffc3a4}#logSearch{min-width:125px;flex:1}#logSearch::placeholder{color:#afc2d2}#logFollow{min-width:0;margin:0;accent-color:#ffc3a4}#logPanel label{font-size:13px;display:flex;gap:5px;align-items:center}
+#logExpand{margin-left:auto}#log{margin:0;border-radius:0;background:inherit;color:inherit;height:clamp(210px,54vh,660px);max-height:none;overflow-anchor:none;tab-size:4}#log mark{background:#ffe5a1;color:#19232e}#log mark.current{background:#f89052}
+#logDialog{width:min(96vw,1450px);max-width:none;padding:0;background:transparent}#logDialog #logPanel{margin:0}#logDialog #log{height:74vh}#logTask{overflow-wrap:anywhere}
+#buildBrowser{grid-template-columns:minmax(185px,27%) minmax(0,1fr);margin-bottom:48px}
+#buildSidebar{display:flex;flex-direction:column;gap:8px}#packageSearch{min-width:0;width:100%}#list{overflow:auto}
+#packageTitle{font-size:23px}#buildTable,#archiveTable{overflow:auto;margin:12px 0}#buildBrowser table{width:100%;border-collapse:collapse;font-size:14px;text-align:left}
+#buildBrowser td,#buildBrowser th{padding:8px;border-bottom:1px solid #e0e4ea;vertical-align:middle}
+#buildBrowser th{white-space:nowrap}#buildBrowser td:first-child{overflow-wrap:anywhere}#buildBrowser td time{white-space:nowrap}
+#buildBrowser td em{float:none;white-space:nowrap}#buildBrowser td button{white-space:nowrap;font-size:13px;padding:5px 9px}
+#jobDetail,#archive{margin-top:22px;padding-top:16px;border-top:1px solid #e0e4ea}#archive summary{cursor:pointer}
+@media(max-width:740px){#buildBrowser{grid-template-columns:1fr}#buildSidebar{max-height:270px}}
+@media(max-width:740px){#logDialog #log{height:65vh}}
 </style>
 <main><header><b>Kiln</b><span id="meta">本地构建控制台</span><form id="auth"><input type="password" id="key" placeholder="输入 state 目录中的 token" required><button>连接</button></form></header>
 <div id="err" role="alert"></div>
-<nav id="pages" class="row" hidden><button class="chosen" id="tasks">构建任务</button><button id="recipes">配方仓库</button><button id="nodes">构建节点</button><button id="audit">Lilac 兼容性</button><span class="row" id="architectures" style="margin-left:auto"></span></nav><small id="targetNote"></small>
+<nav id="pages" class="row" hidden><button class="chosen" id="tasks">构建记录</button><button id="recipes">配方仓库</button><button id="nodes">构建节点</button><button id="audit">Lilac 兼容性</button><span class="row" id="architectures" style="margin-left:auto"></span></nav><small id="targetNote"></small>
 <div id="auditPage" hidden>
 <h1>Lilac 兼容性</h1>
 <div class="row"><select id="auditScope" aria-label="扫描范围"></select><input id="auditSearch" type="search" placeholder="搜索包名或检查结果"><select id="auditTag" aria-label="按用法筛选"></select></div>
@@ -37,19 +51,107 @@
 <input id="message" aria-label="提交说明"><input type="password" autocomplete="off" id="pat" placeholder="GitHub 令牌">
 <div class="row"><button id="closePush">取消</button><button id="send">确认提交</button></div></dialog>
 <div id="buildPage">
-<h1>构建任务</h1><form id="submit"><input id="pkg" list="names" placeholder="搜索并选择软件包" required><datalist id="names"></datalist><button id="launch">＋ 发起构建</button><button id="check" type="button">检查上游</button></form>
-<small id="version"></small><section><aside id="list">尚未连接</aside><article><div class="row"><h2 id="title">任务详情</h2><button id="cancel" hidden>取消任务</button><button id="retry" hidden>重新构建</button><button id="activate" hidden>切换到此版本</button><button id="pub" hidden>发布到镜像</button></div><p id="plan">连接后选择一个任务查看构建记录。</p><small id="hash"></small><pre id="log">等待构建日志…</pre><div id="files"></div></article></section><details style="margin:22px 0 72px"><summary>Lilac 构建历史</summary><article><div class="row"><button id="latest">全部记录</button><button id="filter">按输入的包名查询</button><small id="count"></small></div><div id="history"></div><button id="older" hidden>下一页</button></article></details></div></main>
+<h1>软件包构建记录</h1><form id="submit" hidden><input id="pkg" list="names" placeholder="输入要构建的软件包" required><datalist id="names"></datalist><button id="launch">＋ 发起构建</button><button id="check" type="button">检查上游</button></form>
+<small id="version"></small>
+<section id="buildBrowser">
+<aside id="buildSidebar"><input id="packageSearch" type="search" placeholder="搜索软件包" aria-label="搜索构建记录中的软件包" disabled><div id="list">尚未连接</div></aside>
+<article>
+<h2 id="packageTitle">选择软件包</h2>
+<div id="packageHistory" hidden>
+<div id="buildTable" hidden><table aria-label="构建记录"><thead><tr><th scope="col">版本</th><th scope="col">入队时间</th><th scope="col">状态</th><th scope="col">总用时</th><th scope="col">日志</th></tr></thead><tbody id="buildRows"></tbody></table></div>
+<p id="buildEmpty" hidden>此架构还没有 Kiln 构建记录。</p>
+<div class="row"><button id="newestBuilds" hidden>最新记录</button><button id="olderBuilds" hidden>更早记录</button></div>
+<details id="archive" hidden><summary id="archiveTitle">Lilac 历史记录</summary>
+<div id="archiveTable" hidden><table aria-label="Lilac 历史记录"><thead><tr><th scope="col">版本</th><th scope="col">构建时间</th><th scope="col">状态</th><th scope="col">耗时</th></tr></thead><tbody id="archiveRows"></tbody></table></div>
+<div class="row"><button id="newestArchive" hidden>最新历史记录</button><button id="olderArchive" hidden>更早历史记录</button></div>
+</details>
+</div>
+<div id="jobDetail" hidden>
+<div class="row"><h2 id="title" tabindex="-1"></h2><button id="cancel" hidden>取消任务</button><button id="retry" hidden>重新构建</button><button id="activate" hidden>切换到此版本</button><button id="pub" hidden>发布到镜像</button></div>
+<p id="plan"></p><small id="hash"></small>
+<div id="logHome">
+<div id="logPanel">
+<div class="row"><strong id="logHeading">构建日志</strong><small id="logTask" hidden></small><small id="logSummary" role="status"></small><button id="logExpand" hidden>展开</button></div>
+<div class="row" id="logTools" hidden>
+<input id="logSearch" type="search" placeholder="搜索日志" aria-label="搜索日志">
+<button id="logPrev" aria-label="上一处匹配" title="上一处匹配" disabled>↑</button><button id="logNext" aria-label="下一处匹配" title="下一处匹配" disabled>↓</button>
+<small id="logCount" role="status"></small><label><input id="logFollow" type="checkbox">跟随最新</label>
+<button id="logFull" hidden>加载完整日志</button><button id="logDownload" disabled>下载原始日志</button>
+</div>
+<pre id="log" tabindex="0" aria-labelledby="logHeading">等待构建日志…</pre>
+</div>
+</div>
+<dialog id="logDialog" aria-labelledby="logHeading logTask"></dialog>
+<div id="files"></div>
+</div></article></section>
+</div></main>
 <script>
 const template=document.querySelector('main').cloneNode(true)
-function mount(main,prefix='',credential='',initialJob=0){
+const ansiPalette=['#17212e','#f47777','#8fdb9a','#e9c775','#82b9ff','#d49aeb','#83dad9','#dbe4ed',
+ '#8a9aab','#ffaaaa','#b1f3b6','#ffe5a1','#abcfff','#ebbaed','#acf4f4','#ffffff']
+function ansiColor(n){
+ if(!Number.isInteger(n)||n<0||n>255)return
+ if(n<16)return ansiPalette[n]
+ if(n>=232)return 'rgb('+Array(3).fill(8+(n-232)*10).join(',')+')'
+ const levels=[0,95,135,175,215,255], i=n-16
+ return 'rgb('+[levels[Math.floor(i/36)],levels[Math.floor(i/6)%6],levels[i%6]].join(',')+')'
+}
+function ansiChunks(output){
+ const chunks=[]
+ const escape=/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[PX^_][^\x1b]*(?:\x1b\\|$)|[ -/]*[@-Z\\-_])/g
+ let cursor=0,style={}
+ function append(end){
+  const text=output.slice(cursor,end).replace(/\r\n?/g,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g,'')
+  if(text)chunks.push({text,style:Object.entries(style).map(([key,value])=>key+':'+value).join(';')})
+ }
+ for(const match of output.matchAll(escape)){
+  append(match.index)
+  cursor=match.index+match[0].length
+  if(!/^\x1b\[[\d;]*m$/.test(match[0]))continue
+  const codes=match[0].slice(2,-1).split(';').map(Number)
+  for(let i=0;i<codes.length;i++){
+   const n=codes[i]
+   if(n===0)style={}
+   else if(n===1)style['font-weight']='bold'
+   else if(n===2)style.opacity='.7'
+   else if(n===3)style['font-style']='italic'
+   else if(n===4)style['text-decoration']='underline'
+   else if(n===22){delete style['font-weight'];delete style.opacity}
+   else if(n===23)delete style['font-style']
+   else if(n===24)delete style['text-decoration']
+   else if(n>=30&&n<=37)style.color=ansiPalette[n-30]
+   else if(n>=90&&n<=97)style.color=ansiPalette[n-82]
+   else if(n>=40&&n<=47)style['background-color']=ansiPalette[n-40]
+   else if(n>=100&&n<=107)style['background-color']=ansiPalette[n-92]
+   else if(n===39)delete style.color
+   else if(n===49)delete style['background-color']
+   else if(n===38||n===48){
+    const mode=codes[++i]
+    let color
+    if(mode===5)color=ansiColor(codes[++i])
+    if(mode===2){
+     const rgb=codes.slice(i+1,i+4)
+     i+=3
+     if(rgb.length===3&&rgb.every(v=>v>=0&&v<=255))color='rgb('+rgb.join(',')+')'
+    }
+    if(color)style[n===38?'color':'background-color']=color
+   }
+  }
+ }
+ append(output.length)
+ return chunks
+}
+function mount(main,prefix='',credential='',initialJob=0,initialPackage=''){
 const $=id=>main.querySelector('#'+id), show=(id,t)=>$(id).textContent=t
-let admin=false, token='', selected=initialJob, base='',busy=false,targets=[],currentArch='',repoName=''
+let admin=false, token='', selected=initialJob, base='',busy=false,refreshPending=false,targets=[],currentArch='',repoName=''
+let buildPackage=initialPackage, buildBefore=0, scrollToJob=0, catalogRows=[], recipeNames=[]
+let catalogKey='',buildRowsKey='',archiveLoaded=false,archiveNext=0
 const scopeFor=arch=>arch===targets[0]?'':'targets/'+encodeURIComponent(arch)+'/'
-function switchTarget(arch,id=0){
+function switchTarget(arch,id=0,name=buildPackage){
  clearInterval(poll)
  const next=template.cloneNode(true)
  main.replaceWith(next)
- mount(next,scopeFor(arch),token,id)
+ mount(next,scopeFor(arch),token,id,name)
 }
 async function api(path,body,scope=path.startsWith('recipes/')||path==='packages'||path==='sync'?'':prefix){
  const res=await fetch(scope+'api/v1/'+path,{headers:{Authorization:'Bearer '+token},method:body?'POST':'GET',body:JSON.stringify(body)})
@@ -57,30 +159,281 @@ async function api(path,body,scope=path.startsWith('recipes/')||path==='packages
 }
 function guard(fn){return async e=>{e?.preventDefault();show('err','');try{await fn()}catch(x){show('err',x.message)}}}
 const status={success:'成功',failed:'失败',running:'构建中',queued:'排队中',interrupted:'已中断',cancelling:'取消中',cancelled:'已取消'}
+const activeJob=status=>['running','queued','cancelling'].includes(status)
+const log=$('log'), logDialog=$('logDialog'), logPanel=$('logPanel'), follow=$('logFollow'), logSearch=$('logSearch')
+let logView, logMatches=[], matchIndex=0
+function selectMatch(index,reveal){
+ for(const mark of logMatches[matchIndex]||[])mark.classList.remove('current')
+ matchIndex=index
+ const marks=logMatches[index]||[]
+ for(const mark of marks)mark.classList.add('current')
+ $('logPrev').disabled=$('logNext').disabled=!logMatches.length
+ show('logCount',logMatches.length?(index+1)+' / '+logMatches.length:logSearch.value?'无匹配':'')
+ if(reveal&&marks.length){
+  follow.checked=false
+  const frame=log.getBoundingClientRect(), match=marks[0].getBoundingClientRect()
+  if(match.top<frame.top||match.bottom>frame.bottom)log.scrollTop+=match.top-frame.top-log.clientHeight/3
+ }
+}
+function renderLog(reveal=false){
+ const top=log.scrollTop, query=logSearch.value, chunks=logView.chunks
+ const text=chunks.map(chunk=>chunk.text).join('')
+ const pattern=query&&new RegExp(query.replace(/[.*+?^\x24{}()|[\]\\]/g,'\\$&'),'giu')
+ const matches=pattern?[...text.matchAll(pattern)]:[]
+ logMatches=matches.map(()=>[])
+ const content=document.createDocumentFragment()
+ let offset=0, i=0
+ for(const {text,style} of chunks){
+  const span=style?document.createElement('span'):content
+  if(style)span.style.cssText=style
+  const end=offset+text.length
+  let cursor=0
+  while(i<matches.length&&matches[i].index<end){
+   const match=matches[i], start=Math.max(0,match.index-offset), stop=Math.min(text.length,match.index+match[0].length-offset)
+   span.append(text.slice(cursor,start))
+   const mark=document.createElement('mark')
+   mark.textContent=text.slice(start,stop)
+   span.append(mark);logMatches[i].push(mark)
+   cursor=stop
+   if(match.index+match[0].length>end)break
+   i++
+  }
+  span.append(text.slice(cursor))
+  if(style)content.append(span)
+  offset=end
+ }
+ log.replaceChildren(text?content:logView.placeholder)
+ log.scrollTop=follow.checked?log.scrollHeight:top
+ selectMatch(Math.min(matchIndex,Math.max(matches.length-1,0)),reveal)
+}
+function setLogOutput(view,output,placeholder){
+ if(view.output===output&&view.placeholder===placeholder)return
+ view.output=output;view.placeholder=placeholder;view.chunks=ansiChunks(output)
+ renderLog()
+}
+function logUrl(id,offset){
+ return prefix+'api/v1/jobs/'+id+'/log/raw'+(offset===undefined?'':'/'+offset)
+}
+async function fetchRawLog(id,offset){
+ const response=await fetch(logUrl(id,offset),{headers:{Authorization:'Bearer '+token}})
+ if(!response.ok)throw Error((await response.json()).error)
+ return response
+}
+async function updateLog(job){
+ const id=job.id
+ if(logView?.id!==id){
+  logView={id,offset:0,full:null}
+  logSearch.value='';matchIndex=0
+  follow.checked=activeJob(job.status)
+  log.scrollTop=0
+  $('logTools').hidden=$('logExpand').hidden=false
+  $('logFull').hidden=$('logDownload').disabled=true
+  show('logSummary','')
+  setLogOutput(logView,'','正在读取日志…')
+ }
+ const view=logView, full=view.full
+ let text
+ if(full){
+  const response=await fetchRawLog(id,full.offset)
+  const bytes=await response.arrayBuffer()
+  if(id!==selected||view.full!==full)return
+  full.offset+=bytes.byteLength
+  full.text+=full.decoder.decode(bytes,{stream:true})
+  text=full.text
+ }else{
+  const preview=await api('jobs/'+id+'/log')
+  if(id!==selected||view.full)return
+  view.offset=preview.offset
+  text=preview.tail
+ }
+ $('logFull').hidden=!view.offset&&!full
+ $('logDownload').disabled=!text
+ show('logFull',full?'返回末尾预览':'加载完整日志')
+ show('logSummary',!full&&view.offset?'显示最后 64 KiB':'')
+ const output=text+(job.error?(text&&!text.endsWith('\n')?'\n':'')+'\x1b[31m✗ '+job.error+'\x1b[0m':'')
+ setLogOutput(view,output,activeJob(job.status)?'等待构建输出…':'没有日志输出')
+}
+logSearch.oninput=()=>{matchIndex=0;renderLog(true)}
+function stepMatch(step){
+ if(logMatches.length)selectMatch((matchIndex+step+logMatches.length)%logMatches.length,true)
+}
+$('logPrev').onclick=()=>stepMatch(-1)
+$('logNext').onclick=()=>stepMatch(1)
+logSearch.onkeydown=e=>{
+ if(e.isComposing||!['Enter','ArrowUp','ArrowDown'].includes(e.key))return
+ e.preventDefault()
+ stepMatch(e.key==='ArrowUp'||e.key==='Enter'&&e.shiftKey?-1:1)
+}
+follow.onchange=()=>{if(follow.checked)log.scrollTop=log.scrollHeight}
+log.onscroll=()=>{if(log.scrollHeight-log.clientHeight-log.scrollTop>12)follow.checked=false}
+$('logFull').onclick=guard(async()=>{
+ if(logView.full){
+  logView.full=null
+  show('logFull','加载完整日志')
+ }else{
+  logView.full={offset:0,text:'',decoder:new TextDecoder()}
+  show('logFull','返回末尾预览')
+ }
+ await refresh()
+})
+$('logDownload').onclick=guard(async()=>{
+ const id=logView.id, data=await (await fetchRawLog(id)).blob()
+ const link=document.createElement('a')
+ link.href=URL.createObjectURL(data)
+ link.download='kiln-'+currentArch+'-'+id+'.log'
+ link.click()
+ setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+})
+$('logExpand').onclick=()=>{
+ if(logDialog.open){logDialog.close();return}
+ const top=log.scrollTop
+ logDialog.append(logPanel);$('logTask').hidden=false
+ show('logExpand','收起')
+ logDialog.showModal()
+ log.scrollTop=follow.checked?log.scrollHeight:top
+}
+logDialog.onclose=()=>{
+ const top=log.scrollTop
+ $('logHome').append(logPanel);$('logTask').hidden=true
+ show('logExpand','展开')
+ log.scrollTop=follow.checked?log.scrollHeight:top
+ $('logExpand').focus()
+}
+function choosePackage(name,id=0){
+ if(name!==buildPackage){
+  buildPackage=name;buildBefore=0;archiveLoaded=false
+  $('buildTable').hidden=$('buildEmpty').hidden=$('olderBuilds').hidden=$('newestBuilds').hidden=true
+  $('archive').open=false;$('archive').hidden=$('archiveTable').hidden=true
+  $('newestArchive').hidden=$('olderArchive').hidden=true
+ }
+ selected=id
+ $('jobDetail').hidden=true
+ show('packageTitle',name)
+ $('packageHistory').hidden=false
+}
+function statusTag(value){
+ const tag=document.createElement('em')
+ tag.className=value;tag.textContent=status[value]||value||'—'
+ return tag
+}
+function renderPackageList(){
+ const query=$('packageSearch').value.trim().toLowerCase()
+ const key=JSON.stringify([query,buildPackage,catalogRows])
+ if(key===catalogKey)return
+ catalogKey=key
+ const items=catalogRows.filter(p=>p.name.toLowerCase().includes(query))
+ $('list').replaceChildren()
+ if(!items.length)show('list',query?'没有匹配的软件包':'还没有软件包')
+ for(const item of items){
+  const button=document.createElement('button'), count=document.createElement('small')
+  button.textContent=item.name
+  button.classList.toggle('chosen',item.name===buildPackage)
+  button.setAttribute('aria-pressed',item.name===buildPackage)
+  if(item.status)button.prepend(statusTag(item.status))
+  const total=(item.count||0)+(item.archived||0)
+  count.textContent=total?total+' 次构建':'暂无构建'
+  button.append(document.createElement('br'),count)
+  button.onclick=guard(async()=>{
+   if(item.name===buildPackage)return
+   choosePackage(item.name)
+   if(admin&&recipeNames.includes(item.name))$('pkg').value=item.name
+   renderPackageList()
+   await refresh()
+  })
+  $('list').append(button)
+ }
+}
+$('packageSearch').oninput=renderPackageList
+function renderBuildTable(name,{builds,next}){
+ const key=JSON.stringify([name,buildBefore,selected,builds])
+ $('packageHistory').hidden=false
+ show('packageTitle',name)
+ $('newestBuilds').hidden=!buildBefore
+ $('olderBuilds').hidden=!next
+ $('olderBuilds').onclick=guard(()=>{buildBefore=next;return refresh()})
+ if(key===buildRowsKey)return
+ buildRowsKey=key
+ $('buildTable').hidden=!builds.length
+ $('buildEmpty').hidden=!!builds.length
+ $('buildRows').replaceChildren()
+ for(const build of builds){
+  const row=$('buildRows').insertRow(), version=row.insertCell(), time=document.createElement('time')
+  version.textContent=build.versions.join(' / ')||'—'
+  if(build.recipe_version){
+   const label=document.createElement('small');label.textContent='配方版本'
+   version.append(document.createElement('br'),label)
+  }
+  time.dateTime=new Date(build.created*1000).toISOString()
+  time.textContent=new Date(time.dateTime).toLocaleString()
+  row.insertCell().append(time)
+  row.insertCell().append(statusTag(build.status),build.trial?' · 试构建':'')
+  row.insertCell().textContent=build.finished==null?'—':Math.max(0,build.finished-build.created)+' s'
+  const button=document.createElement('button')
+  button.textContent='#'+build.id
+  button.setAttribute('aria-label','查看 #'+build.id+' 构建日志')
+  button.setAttribute('aria-pressed',build.id===selected)
+  button.classList.toggle('chosen',build.id===selected)
+  button.onclick=guard(async()=>{
+   if(selected!==build.id)$('jobDetail').hidden=true
+   selected=scrollToJob=build.id
+   await refresh()
+  })
+  row.insertCell().append(button)
+ }
+}
+$('newestBuilds').onclick=guard(()=>{buildBefore=0;return refresh()})
+async function archivePage(before=0){
+ const name=buildPackage, h=await api('history/'+before+'/'+encodeURI(name))
+ if(name!==buildPackage)return
+ archiveLoaded=true
+ $('archiveRows').replaceChildren()
+ for(const j of h.rows){
+  const row=$('archiveRows').insertRow()
+  row.insertCell().textContent=j.pkg_version||'—'
+  row.insertCell().textContent=j.ts?new Date(j.ts).toLocaleString():'—'
+  row.insertCell().append(statusTag(j.result==='successful'?'success':j.result))
+  row.insertCell().textContent=j.elapsed==null?'—':j.elapsed+' s'
+ }
+ $('archiveTable').hidden=!h.rows.length
+ $('newestArchive').hidden=!before
+ archiveNext=h.next
+ $('olderArchive').hidden=!archiveNext
+}
+$('archive').ontoggle=guard(()=>{if($('archive').open&&!archiveLoaded)return archivePage()})
+$('newestArchive').onclick=guard(()=>archivePage())
+$('olderArchive').onclick=guard(()=>archivePage(archiveNext))
 async function refresh(){
- if(busy||!token)return;busy=true
+ if(!token||!main.isConnected)return
+ if(busy){refreshPending=true;return}
+ busy=true
  try{
- const a=await api('jobs');base=prefix+'mirror/'+a.repo+'/'+a.arch+'/'
+ const a=await api('builds');base='mirror/'+a.repo+'/'+a.arch+'/'
  repoName=a.repo
  show('meta',(!$('repo').hidden?repoName+' · 共享配方':a.repo+' / '+a.arch+' · '+a.builder)+(admin?' · 管理员':' · 只读'))
- if(!selected&&a.jobs.length)selected=a.jobs[0].id
- show('list',a.jobs.length?'':'还没有任务')
- for(const j of a.jobs){
- const btn=document.createElement('button'),tag=document.createElement('em'),date=document.createElement('time')
- tag.className=j.status;tag.textContent=status[j.status];date.textContent=new Date(j.created*1000).toLocaleString()
- btn.append(tag,'#'+j.id+'  '+j.name+(j.trial?' · 试构建':''),document.createElement('br'),date)
- if(j.id===selected)btn.className='chosen'
- btn.onclick=guard(()=>{selected=j.id;return refresh()});$('list').append(btn)
+ const packages=new Map(a.packages.map(p=>[p.name,p])), archive=new Map(Object.entries(a.archive))
+ for(const name of [...archive.keys(),...recipeNames]){
+  if(!packages.has(name)&&/^[a-z0-9_+@][a-z0-9._+@-]*$/i.test(name))packages.set(name,{name})
  }
+ catalogRows=[...packages.values()].map(p=>({...p,archived:archive.get(p.name)||0}))
+ renderPackageList()
+ if(!buildPackage)return
+ const name=buildPackage,before=buildBefore
+ const page=await api('builds/'+encodeURI(name)+'/'+before)
+ if(name!==buildPackage||before!==buildBefore)return
+ renderBuildTable(name,page)
+ const archived=archive.get(name)||0
+ $('archive').hidden=!archived
+ show('archiveTitle','Lilac 历史记录'+(archived?' · '+archived+' 次':''))
+ if(archived&&!page.builds.length&&!archiveLoaded)$('archive').open=true
  if(!selected)return
- const id=selected,[j,l]=await Promise.all([api('jobs/'+id),api('jobs/'+id+'/log')]);if(id!==selected)return
+ const id=selected,j=await api('jobs/'+id);if(id!==selected)return
  show('title','#'+id+'  '+j.name+(j.trial?' · 试构建':'')+' · '+status[j.status])
+ show('logTask',$('title').textContent)
  show('plan',j.plan.join(' → '));show('hash',(j.revision?'Git '+j.revision.slice(0,12)+' · ':'')+'源码 SHA-256  '+j.sha256)
- const output=l.tail+(j.error?'\n✗ '+j.error:'')
- if($('log').textContent!==output){show('log',output);$('log').scrollTop=$('log').scrollHeight}
- const releases=await api('releases')
- $('retry').hidden=j.trial||!admin||['running','queued','cancelling'].includes(j.status)
- $('retry').onclick=guard(async()=>{selected=(await api('jobs/'+id+'/retry',{})).id;await refresh()})
+ const [releases]=await Promise.all([api('releases'),updateLog(j)])
+ if(id!==selected)return
+ $('retry').hidden=j.trial||!admin||activeJob(j.status)
+ $('retry').onclick=guard(async()=>{choosePackage(name,(await api('jobs/'+id+'/retry',{})).id);buildBefore=0;await refresh()})
  $('cancel').hidden=!admin||!['running','queued'].includes(j.status)
  $('cancel').onclick=guard(async()=>{await api('jobs/'+id+'/cancel',{});await refresh()})
  $('activate').hidden=!admin||!j.published||releases.current===id
@@ -89,22 +442,14 @@ async function refresh(){
  $('pub').onclick=guard(async()=>{if(confirm('将任务 #'+id+' 的所有产物发布到公开镜像？')){await api('jobs/'+id+'/publish',{});await refresh()}})
  show('files',j.published?(releases.current===id?'当前镜像 · '+base:'历史快照 · #'+id):'')
  for(const f of j.artifacts){const p=document.createElement('p'),link=document.createElement(releases.current===id?'a':'span');link.textContent=f.file;if(releases.current===id)link.href=base+f.file;p.append(link,' · '+f.size+' B');$('files').append(p)}
- }finally{busy=false}
-}
-async function historyPage(before=0,name=''){
- const h=await api('history/'+before+(name?'/'+encodeURIComponent(name):''))
- show('count',h.count+' 条记录');show('history','')
- for(const j of h.rows){
- const p=document.createElement('p'),tag=document.createElement('em')
- tag.className=j.result==='failed'?'failed':'success';tag.textContent=j.result
- p.append(tag,'#'+j.id+'  '+j.pkgbase+'  '+(j.pkg_version||'')+' · '+new Date(j.ts).toLocaleString()+' · '+j.elapsed+' s')
- $('history').append(p)
+ $('jobDetail').hidden=false
+ if(follow.checked)log.scrollTop=log.scrollHeight
+ if(scrollToJob===id){scrollToJob=0;$('title').focus({preventScroll:true});$('jobDetail').scrollIntoView({block:'start'})}
+ }finally{
+  busy=false
+  if(refreshPending){refreshPending=false;refresh().catch(e=>show('err',e.message))}
  }
- $('older').hidden=h.rows.length<100
- $('older').onclick=guard(()=>historyPage(h.rows.at(-1).id,name))
 }
-$('latest').onclick=guard(()=>historyPage())
-$('filter').onclick=guard(()=>historyPage(0,$('pkg').value))
 $('auth').onsubmit=guard(async()=>{token=$('key').value;
  const health=await api('health');admin=health.role==='admin'
  show('targetNote',health.target_note||'')
@@ -121,15 +466,19 @@ $('auth').onsubmit=guard(async()=>{token=$('key').value;
    $('architectures').append(button)
   })
  }
- $('launch').hidden=$('check').hidden=!admin
+ $('submit').hidden=!admin
  show('version',health.workers+' 个执行槽 · '+(health.revision||'本地配方').slice(0,12))
- await refresh();await historyPage();const list=await api('packages');$('names').replaceChildren(...list.map(p=>new Option(p.name,p.name)));$('key').value='';$('auth').hidden=true;$('auth').style.display='none';$('pages').hidden=false})
+ recipeNames=(await api('packages')).map(p=>p.name)
+ $('names').replaceChildren(...recipeNames.map(name=>new Option(name,name)))
+ await refresh()
+ $('packageSearch').disabled=false;$('key').value='';$('auth').hidden=true;$('pages').hidden=false
+})
 $('check').onclick=guard(async()=>{show('version','检查中…');const v=await api('check/'+encodeURIComponent($('pkg').value),{});show('version','上游版本  '+(v.versions.join(' / ')||'无规则'))})
 $('submit').onsubmit=guard(async()=>{if(!admin)return
  const name=$('pkg').value,plan=await api('plans/'+encodeURIComponent(name))
  if(!confirm('确认构建 '+plan.arch+' · '+plan.order.join(' → ')+'？'))return
- selected=(await api('jobs',{package:name})).id;await refresh()})
-const poll=setInterval(()=>{if(token)($('nodePage').hidden?refresh():showNodes()).catch(e=>show('err',e.message))},2500)
+ choosePackage(name,(await api('jobs',{package:name})).id);buildBefore=0;await refresh()})
+const poll=setInterval(()=>{if(!$('pages').hidden)($('nodePage').hidden?refresh():showNodes()).catch(e=>show('err',e.message))},2500)
 const code=$('code')
 let pkg='',file='',doc=null,original='',names=[],working=false
 const dirty=()=>doc && code.value!==original
@@ -342,8 +691,8 @@ $('trial').onclick=run(async()=>{
  const arch=$('trialArch').value
  if(!confirm('目标 '+arch+' · 使用 '+pkg+'/'+file+' 的草稿执行试构建？日志对只读用户可见，产物不可发布。'))return
  const job=await api(endpoint(),{action:'build',etag:doc.etag},scopeFor(arch))
- if(arch!==currentArch)return switchTarget(arch,job.id)
- selected=job.id;page(false);await refresh()
+ if(arch!==currentArch)return switchTarget(arch,job.id,pkg)
+ choosePackage(pkg,job.id);buildBefore=0;page(false);await refresh()
 })
 function base64(text){
  let bytes=''

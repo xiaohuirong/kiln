@@ -104,7 +104,7 @@ light = true
 
 四核树莓派示例见 deploy/kiln-worker-light.service。复制到 ~/.config/systemd/user 后执行 `systemctl --user enable --now kiln-worker-light.service`，需要退出登录后仍运行时启用 loginctl enable-linger。该示例绑定 CPU 2，CPU 配额为单核 25%，每进程地址空间上限 192 MiB。light 模式要求温度低于 68 °C、一分钟负载低于 1.5、可用内存大于 768 MiB。仅适用于轻量离线任务，依赖必须已就绪。
 
-在「构建节点」中查看本地和远程状态，管理员可探测、暂停和恢复。暂停设置持久化，正在执行的任务继续，未开始的任务保持排队。远程自动探测由 probe_interval 启用，单位为秒。探测失败时暂停派发，探测恢复后继续。节点 API 为 GET `api/v1/nodes` 和 POST `api/v1/nodes/{arch}/{probe|pause|resume}`。附加架构的任务和镜像路径以 `targets/{arch}/` 为前缀。
+在「构建节点」中查看本地和远程状态，管理员可探测、暂停和恢复。暂停设置持久化，正在执行的任务继续，未开始的任务保持排队。远程自动探测由 probe_interval 启用，单位为秒。探测失败时暂停派发，探测恢复后继续。节点 API 为 GET `api/v1/nodes` 和 POST `api/v1/nodes/{arch}/{probe|pause|resume}`。附加架构的任务 API 以 `targets/{arch}/` 为前缀。镜像统一使用 `mirror/$repo/$arch/`，可直接作为 pacman 的 Server 路径。
 
 ### Lilac 迁移检查
 

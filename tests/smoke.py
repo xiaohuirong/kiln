@@ -83,6 +83,7 @@ signing_key="test@kiln.invalid"
             assert api("/api/v1/health")["role"]=="admin"
             page=api("/api/v1/history/0",key="reader-token")
             assert page["count"]==106 and len(page["rows"])==100
+            assert page["next"]==7 and api("/api/v1/history/7")["next"] is None
             assert len(api("/api/v1/history/7")["rows"])==6
             assert api("/api/v1/history/0/legacy")["count"]==53
             assert api("/api/v1/check/app",{})["versions"]==["17"]
@@ -97,6 +98,22 @@ signing_key="test@kiln.invalid"
             result=wait(1)
             assert len(result["artifacts"])==2
             assert api(jobs+"/1/log")["tail"]
+            catalog=api("/api/v1/builds",key="reader-token")
+            assert catalog["packages"]==[{"name":"app","status":"success","count":1}]
+            assert catalog["archive"]=={"legacy":53,"mono":53}
+            page=api("/api/v1/builds/app/0",key="reader-token")
+            assert page["next"] is None and page["builds"][0]["versions"]==(["1-1"] if mode=="plugin" else [])
+            raw=jobs+"/1/log/raw"
+            api(raw,expected=401,raw=True)
+            headers={"Authorization":"Bearer "+(root/"state/reader-token").read_text().strip()}
+            def raw_log(path):
+                return urllib.request.urlopen(urllib.request.Request("http://"+addr+path,headers=headers),timeout=15)
+            with raw_log(raw) as res:
+                original=res.read()
+                assert res.headers["Content-Type"]=="text/plain; charset=utf-8"
+                assert original==(root/"state/jobs/1/log").read_bytes()
+            with raw_log(raw+"/8") as res:
+                assert res.read()==original[8:]
             requests=[("initialize",{"protocolVersion":"2025-06-18"}),("tools/list",{}),("tools/call",{"name":"diagnose","arguments":{"id":1}}),("tools/call",{"name":"publish","arguments":{"id":1}})]
             rpc="".join(json.dumps({"jsonrpc":"2.0","id":i,"method":m,"params":p})+"\n" for i,(m,p) in enumerate(requests))
             answers=subprocess.check_output([binary,"mcp",cfg],text=True,input=rpc,cwd=root)
@@ -129,6 +146,13 @@ signing_key="test@kiln.invalid"
             assert wait(1)["published"] and api("/api/v1/releases")["current"]==1
             wait(2,"interrupted")
             assert api("/api/v1/history/0")["count"]==106
+            with sqlite3.connect(root/"state/kiln.db") as db:
+                db.executemany("insert into jobs(name,status) values(?,'failed')",
+                               [("app",)]*21+[("lib",)]*105)
+            first=api("/api/v1/builds/app/0")
+            assert len(first["builds"])==20
+            earlier=api("/api/v1/builds/app/"+str(first["next"]))
+            assert len(earlier["builds"])==2 and earlier["builds"][-1]["id"]==1
             print(mode,"OK")
         finally:
             proc.terminate();proc.wait()

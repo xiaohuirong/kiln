@@ -1,0 +1,18 @@
+[Unit]
+Description=Kiln AArch64 QEMU user-mode worker
+After=network.target systemd-binfmt.service
+
+[Service]
+User=kilnrunner
+Group=kiln
+RuntimeDirectory=kiln-qemu-user
+RuntimeDirectoryMode=0750
+Environment=TMPDIR=/var/lib/kiln-jobs
+ExecStart=/usr/local/bin/kiln worker /etc/kiln/qemu-user.toml
+Restart=on-failure
+RestartSec=10
+LimitCORE=0
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

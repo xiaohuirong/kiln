@@ -96,9 +96,28 @@ fn socket(cfg: &V) -> Result<UnixStream> {
         cfg["socket"].as_str().context("missing socket")?,
     )?)
 }
+pub fn uses_devtools(cfg: &V) -> bool {
+    matches!(cfg["executor"].as_str(), Some("devtools" | "qemu-user"))
+}
+fn worker_arch(cfg: &V) -> &'static str {
+    if cfg["executor"] == "qemu-user" {
+        "aarch64"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+fn worker_sample(cfg: &V) -> V {
+    let mut sample = nodes::sample();
+    sample["arch"] = json!(worker_arch(cfg));
+    sample["executor"] = json!(cfg["executor"].as_str().unwrap_or("sandbox"));
+    sample
+}
 pub fn status(cfg: &V) -> Result<V> {
     if cfg.get("socket").is_none() {
-        return Ok(nodes::sample());
+        if cfg["executor"] == "qemu-user" {
+            native::qemu_user_ready()?;
+        }
+        return Ok(worker_sample(cfg));
     }
     let mut s = socket(cfg)?;
     frame(&mut s, json!("status"))?;
@@ -153,10 +172,14 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
     let action = read(s)?;
-    let mut v = nodes::sample();
-    let limit = check_load(&cfg, &v);
+    let mut v = worker_sample(&cfg);
+    let limit = check_load(&cfg, &v).and_then(|()| {
+        if cfg["executor"] == "qemu-user" {
+            native::qemu_user_ready()?;
+        }
+        Ok(())
+    });
     if action == "status" {
-        v["executor"] = json!(cfg["executor"].as_str().unwrap_or("sandbox"));
         v["daemon_pid"] = json!(std::process::id());
         v["busy"] = json!(slot.try_lock().is_err());
         if let Err(e) = limit {
@@ -173,6 +196,9 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
     execute_worker(cfg, s.try_clone()?, s, true)
 }
 pub fn worker(cfg: V) -> Result<()> {
+    if cfg["executor"] == "qemu-user" {
+        native::qemu_user_ready()?;
+    }
     let Some(path) = cfg.get("socket") else {
         return execute_worker(
             cfg,
@@ -242,21 +268,22 @@ fn execute_worker(
 
     let header = read(&mut input)?;
     ensure!(
-        header["protocol"] == 1 && header["arch"] == std::env::consts::ARCH,
+        header["protocol"] == 1 && header["arch"] == worker_arch(&cfg),
         "worker protocol or architecture mismatch"
     );
     receive(&mut input, &path, false)?;
+    let target_arch = worker_arch(&cfg);
     let app = App {
         root: work.clone(),
         source_state: path.clone(),
         state: path,
-        arch: std::env::consts::ARCH.into(),
+        arch: target_arch.into(),
         config: cfg,
         token: String::new(),
         reader: String::new(),
         name: "worker".into(),
     };
-    let native = app.config["executor"] == "devtools";
+    let native = uses_devtools(&app.config);
     let default = format!("extra-{}", app.arch);
     let profile = header["profile"].as_str().unwrap_or(&default);
     ensure!(
@@ -288,8 +315,13 @@ fn execute_worker(
             .to_string(),
     ]);
     if native {
+        let action = if app.config["executor"] == "qemu-user" {
+            "native-build-aarch64"
+        } else {
+            "native-build"
+        };
         cmd.current_dir(&work)
-            .args(["/usr/bin/sudo", "-n", "/usr/local/bin/kiln", "native-build"]);
+            .args(["/usr/bin/sudo", "-n", "/usr/local/bin/kiln", action]);
     } else {
         let root = app.config["rootfs"].as_str().context("missing rootfs")?;
         app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;

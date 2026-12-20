@@ -266,8 +266,10 @@ impl App {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("native-build") {
-        return native::build();
+    match args.get(1).map(String::as_str) {
+        Some("native-build") => return native::build(false),
+        Some("native-build-aarch64") => return native::build(true),
+        _ => {}
     }
     let cfg: V = serde_json::to_value(
         fs::read_to_string(args.get(2).map(String::as_str).unwrap_or("kiln.toml"))?
@@ -283,7 +285,7 @@ fn main() -> Result<()> {
         return remote::connect(&cfg);
     }
     if args.get(1).map(String::as_str) == Some("worker-status") {
-        if cfg["executor"] != "devtools" {
+        if !remote::uses_devtools(&cfg) {
             let root = Path::new(cfg["rootfs"].as_str().context("missing rootfs")?);
             ensure!(
                 root.join("usr/bin/makepkg").is_file() && Path::new("/usr/bin/bwrap").is_file(),
@@ -415,6 +417,7 @@ impl App {
  create table if not exists checks(job integer primary key,versions text);
  create table if not exists trials(job integer primary key);
  create table if not exists jobs(id integer primary key autoincrement,name text,status text,created integer default(unixepoch()),finished integer,digest text,plan text,error text default '',artifacts text default '[]',published integer default 0);
+ create index if not exists jobs_by_package on jobs(name,id);
  update jobs set status='interrupted',error='server restarted',finished=unixepoch() where status in ('running','cancelling');")?;
         let identity = json!([
             app.root,

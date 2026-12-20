@@ -5,11 +5,17 @@ with tempfile.TemporaryDirectory() as state:
     root=Path(state)
     (root/'packages/demo').mkdir(parents=True)
     (root/'packages/demo/PKGBUILD').write_text("pkgname=demo")
+    (root/'packages/other').mkdir()
+    (root/'packages/other/PKGBUILD').write_text("pkgname=other")
+    (root/'history.jsonl').write_text(json.dumps({
+        'id':1,'pkgbase':'demo','pkg_version':'0.9-1','result':'successful',
+        'ts':'2025-01-01T00:00:00Z','elapsed':12,
+    })+'\n')
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         host="127.0.0.1:%d"%sock.getsockname()[1]
     url="http://"+host+"/"
-    (root/'config').write_text(f'listen="{host}"\nsource="packages"\nbuilder="archive"\n[targets.aarch64]\nbuilder="archive"')
+    (root/'config').write_text(f'listen="{host}"\nsource="packages"\nbuilder="archive"\nhistory="history.jsonl"\n[targets.aarch64]\nbuilder="archive"')
     server=subprocess.Popen([Path('target/debug/kiln').resolve(),'serve','config'],cwd=root)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,9 +59,14 @@ with tempfile.TemporaryDirectory() as state:
                 def page(code):
                     return call("ExecuteScript",script=code,args=[],newSandbox=False,sandbox=None)["value"]
                 wait("!document.getElementById('pages').hidden")
+                page("""const search=document.getElementById('packageSearch');search.value='demo';search.dispatchEvent(new Event('input'))""")
+                assert js("return document.querySelectorAll('#list button').length")==1
+                page("document.querySelector('#list button').click()")
+                wait("document.getElementById('archiveRows').textContent.includes('0.9-1')")
+                assert js("return document.getElementById('jobDetail').hidden")
                 page("document.getElementById('recipes').click()")
                 wait("document.getElementById('code').value==='pkgname=demo'")
-                page("""const c=document.getElementById('code');c.value+='#测试';c.dispatchEvent(new Event('input'));document.getElementById('compare').click()""")
+                page(r"""const c=document.getElementById('code');c.value+='\npkgver=1.0\npkgrel=1\n#测试';c.dispatchEvent(new Event('input'));document.getElementById('compare').click()""")
                 assert '测试' in js("return document.getElementById('diff').textContent")
                 page("document.getElementById('save').click()")
                 wait("!document.getElementById('trial').disabled")
@@ -77,14 +88,38 @@ with tempfile.TemporaryDirectory() as state:
                 wait("document.getElementById('err').textContent.includes('409')")
                 assert page("return window.put.sha==='abc' && window.put.branch==='main' && !document.getElementById('pat').value")
                 page("window.confirm=()=>true;document.getElementById('trial').click()")
-                wait("document.getElementById('title').textContent.includes('试构建')")
+                wait("document.querySelector('#buildRows tr')?.textContent.includes('1.0-1') && document.getElementById('title').textContent.includes('成功')")
                 assert js("return document.getElementById('pub').hidden")
+                logfile=root/'state/jobs/1/log'
+                logfile.write_text('\x1b[31m旧\x1b[0m版本 <b>literal</b>\n'+('normal output\n'*5200)+'旧版本\n')
+                wait("!document.getElementById('logFull').hidden")
+                assert js("return !document.getElementById('log').textContent.includes('literal')")
+                page("document.getElementById('logFull').click()")
+                wait("document.getElementById('log').textContent.includes('<b>literal</b>')")
+                assert js("return !document.querySelector('#log b') && document.querySelector('#log span').style.color")
+                page("""const input=document.getElementById('logSearch');input.value='旧版本';input.dispatchEvent(new Event('input'))""")
+                assert js("return document.getElementById('logCount').textContent")== '1 / 2'
+                page("document.getElementById('logNext').click();document.getElementById('logExpand').click()")
+                assert js("return document.getElementById('logDialog').open && document.getElementById('logCount').textContent==='2 / 2'")
+                page("document.getElementById('logDialog').close()")
+                with logfile.open('a') as output:
+                    output.write('增量输出\n')
+                wait("document.getElementById('log').textContent.includes('增量输出')")
+                page("document.getElementById('recipes').click()")
+                wait("!document.getElementById('repo').hidden")
+                page("""const c=document.getElementById('code');c.value=c.value.replace('1.0','2.0');c.dispatchEvent(new Event('input'));document.getElementById('save').click()""")
+                wait("!document.getElementById('trial').disabled")
+                page("document.getElementById('trial').click()")
+                wait("document.querySelectorAll('#buildRows tr').length===2")
+                assert js("return document.querySelector('#buildRows tr:first-child').textContent.includes('2.0-1')")
+                page("document.querySelector('#buildRows tr:last-child button').click()")
+                wait("!document.getElementById('jobDetail').hidden && document.getElementById('title').textContent.startsWith('#1 ')")
                 page("document.querySelector('#architectures button:last-child').click()")
                 wait("document.getElementById('meta').textContent.includes('aarch64')")
-                assert not js("return document.getElementById('title').textContent.includes('试构建')")
+                assert js("return document.getElementById('jobDetail').hidden")
                 wait("!document.getElementById('pages').hidden")
                 page("document.querySelector('#architectures button:first-child').click()")
-                wait("document.getElementById('title').textContent.includes('试构建')")
+                wait("document.querySelectorAll('#buildRows tr').length===2")
                 wait("!document.getElementById('pages').hidden")
                 page("document.getElementById('recipes').click()")
                 wait("document.getElementById('code').value.includes('测试')")
@@ -101,7 +136,7 @@ with tempfile.TemporaryDirectory() as state:
                 wait("document.getElementById('auditName').textContent==='demo'")
                 page("document.getElementById('auditOpen').click()")
                 wait("!document.getElementById('repo').hidden && document.getElementById('code').value.includes('测试')")
-                print("Firefox editor and compatibility panel OK")
+                print("Firefox package history, build logs, editor and compatibility panel OK")
             finally:
                 p.terminate()
                 p.wait(timeout=15)

@@ -8,6 +8,12 @@
 !/deploy/worker.toml
 !/deploy/send-worker.py
 !/deploy/user-worker.sh
+!/deploy/kiln-qemu-user.service
+!/deploy/native/
+/deploy/native/*
+!/deploy/native/qemu-user.toml
+!/deploy/native/qemu-user.sudoers
+!/deploy/native/qemu-user/
 /tests/browser.py
 /tests/ssh.py
 /tests/pi_light.py
