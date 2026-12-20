@@ -7,10 +7,9 @@ pub fn main() -> Result<()> {
         Some("native-build-aarch64") => return native::build(true),
         _ => {}
     }
-    let cfg: V = serde_json::to_value(
-        fs::read_to_string(args.get(2).map(String::as_str).unwrap_or("kiln.toml"))?
-            .parse::<toml::Table>()?,
-    )?;
+    let cfg = read_config(Path::new(
+        args.get(2).map(String::as_str).unwrap_or("kiln.toml"),
+    ))?;
     if args.get(1).map(String::as_str) == Some("worker") {
         return remote::worker(cfg);
     }

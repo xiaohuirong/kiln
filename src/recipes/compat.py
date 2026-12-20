@@ -112,16 +112,108 @@ def update_pkgver_and_pkgrel(version,updpkgsums=True):
         print(line)
     if updpkgsums: run_cmd(["updpkgsums"])
 
+def inspect_pkgbuild():
+    native = os.uname().machine
+    arches = dict.fromkeys([native, *json.loads(os.environ.get("KILN_TARGET_ARCHES", "[]"))])
+    sources = {}
+    has_pkgver = False
+    for arch in arches:
+        raw = subprocess.check_output(
+            ["/usr/bin/bash", "-c", os.environ["KILN_PKGBUILD_INFO"], "kiln", arch, "*"],
+            text=True,
+        ).split("\0")
+        if raw[-3:] != ["end", "yes", ""] or len(raw) % 2 != 1:
+            raise ValueError("incomplete PKGBUILD metadata")
+        sources.update(dict.fromkeys(value for kind, value in zip(raw[::2], raw[1::2])
+                                    if kind == "source" and is_pinnable_git(value)))
+        if arch == native:
+            has_pkgver = "pkgver" in raw[::2]
+    return list(sources), has_pkgver
+
+def is_pinnable_git(source):
+    url = source.split("::", 1)[-1]
+    query = url.partition("?")[2].split("#", 1)[0]
+    fragment = url.partition("#")[2].split("?", 1)[0]
+    return (url.startswith("git://") or url.startswith("git+") and "://" in url
+            ) and not (query == "signed" and fragment.startswith("tag="))
+
+def resolve_git_sources(sources):
+    pins = []
+    full_commit = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+    for source in sources:
+        url = source.split("::", 1)[-1].removeprefix("git+")
+        base = re.split(r"[#?]", url, maxsplit=1)[0]
+        fragment = url.partition("#")[2].split("?", 1)[0]
+        kind, _, value = fragment.partition("=")
+        if kind == "commit" and full_commit.fullmatch(value):
+            ref, commit = "commit", value
+        else:
+            if not fragment:
+                ref = "HEAD"
+            elif kind == "branch" and value:
+                ref = "refs/heads/" + value
+            elif kind == "tag" and value:
+                ref = "refs/tags/" + value
+            else:
+                raise ValueError("Git source requires a branch, tag or full commit hash")
+            refs = [ref, ref + "^{}"] if kind == "tag" else [ref]
+            output = subprocess.check_output(
+                ["git", "ls-remote", "--symref", "--exit-code", "--", base, *refs],
+                text=True,
+                env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file:git:https:http"),
+            )
+            resolved = {}
+            for line in output.splitlines():
+                oid, _, name = line.partition("\t")
+                if name not in refs:
+                    continue
+                if name == "HEAD" and oid.startswith("ref: "):
+                    ref = oid.removeprefix("ref: ")
+                elif full_commit.fullmatch(oid):
+                    resolved[name] = oid
+            commit = resolved.get(refs[0] + "^{}") or resolved.get(refs[0])
+            if commit is None:
+                raise ValueError(f"no commit for Git ref {ref}")
+        pins.append({"source": source, "ref": ref, "commit": commit.lower()})
+    return pins
+
+def git_pin_suffix(pins):
+    args = []
+    for item in pins:
+        source = item["source"]
+        base = re.split(r"[#?]", source, maxsplit=1)[0]
+        query = source.partition("?")[2].split("#", 1)[0]
+        pinned = base + (f"?{query}" if query else "") + "#commit=" + item["commit"]
+        args.extend((source, pinned))
+    return ("\n" + os.environ["KILN_PIN_GIT"] + "\n_kiln_pin_git_sources " +
+            shlex.join(args) + " || return 1\nunset -f _kiln_pin_git_sources\n")
+
 def vcs_update():
     import shutil
     import tempfile
-    global did_vcs_update
+    global did_vcs_update, git_pins
     did_vcs_update=True
     shutil.rmtree('src',ignore_errors=True)
     try:
         if os.environ.get("KILN_STAGE")=="prepare_update":
+            sources, _ = inspect_pkgbuild()
+            git_pins = resolve_git_sources(sources)
+            pkgbuild = Path("PKGBUILD")
+            suffix = git_pin_suffix(git_pins).encode() if git_pins else b""
+            before = pkgbuild.read_bytes()
             with tempfile.TemporaryDirectory() as sources:
-                subprocess.run(["makepkg","-od","--noprepare","-A"],env=dict(os.environ,SRCDEST=sources),check=True)
+                if suffix:
+                    pkgbuild.write_bytes(before + suffix)
+                try:
+                    subprocess.run(["makepkg","-od","--noprepare","-A"],
+                                   env=dict(os.environ,SRCDEST=sources),check=True)
+                finally:
+                    if suffix:
+                        updated = pkgbuild.read_bytes()
+                        if not updated.endswith(suffix):
+                            pkgbuild.write_bytes(before)
+                            raise ValueError("makepkg changed the Git source patch")
+                        pkgbuild.write_bytes(updated.removesuffix(suffix))
         else:
             run_cmd(["makepkg","-od","--noprepare","-A"])
     finally:
@@ -136,7 +228,8 @@ lib.__all__=['_G','re','get_pkgver_and_pkgrel','update_pkgrel','vcs_update','aur
 sys.modules['lilaclib']=lib
 scope={k:getattr(lib,k) for k in lib.__all__}
 stage=os.environ.get("KILN_STAGE")
-use_lilac=stage!="prepare_update" or os.environ.get("KILN_RUN_LILAC")=="1"
+use_lilac=stage not in ("prepare_update", "probe_git") or (
+    stage == "prepare_update" and os.environ.get("KILN_RUN_LILAC")=="1")
 module=runpy.run_path('lilac.py',init_globals=scope) if use_lilac and Path('lilac.py').exists() else scope
 def hook(stage):
     if stage in module: module[stage]()
@@ -146,15 +239,24 @@ def hook(stage):
         module['_hook']()
     elif stage in yaml: scope[yaml[stage]]()
 did_vcs_update=False
+git_pins=[]
 if stage=="prepare_update":
     if use_lilac:
         hook("pre_build")
-    if not did_vcs_update and re.search(r"^\s*(?:function\s+)?pkgver\s*\(\s*\)",Path("PKGBUILD").read_text(),re.M):
+    sources, has_pkgver = inspect_pkgbuild()
+    changed_sources = sources != [pin["source"] for pin in git_pins]
+    if has_pkgver and (not did_vcs_update or changed_sources):
         vcs_update()
+    elif changed_sources:
+        git_pins = resolve_git_sources(sources)
     value=run_cmd(["/usr/bin/bash","-c",'source PKGBUILD >/dev/null && printf "%s%s-%s" "${epoch:+$epoch:}" "$pkgver" "$pkgrel"'])
     if not value or not re.fullmatch(r'(?:[0-9]+:)?[a-zA-Z0-9.+_~]+-[0-9]+(?:\.[0-9]+)?',value):
         raise ValueError("invalid prepared package version")
     Path(".kiln-prepared-version").write_text(value.removeprefix("0:"))
+    Path(".kiln-git-sources.json").write_text(json.dumps(git_pins))
+elif stage=="probe_git":
+    sources, _ = inspect_pkgbuild()
+    Path(".kiln-git-sources.json").write_text(json.dumps(resolve_git_sources(sources)))
 elif stage=="build_prepared":
     subprocess.run(["makepkg","--syncdeps","--noconfirm","--holdver","--nosign"],check=True)
     hook("post_build")

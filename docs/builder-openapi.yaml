@@ -22,6 +22,10 @@ paths:
                 properties:
                   api_version: {const: 1}
                   status: {const: ok}
+                  features:
+                    type: array
+                    items: {type: string}
+                    examples: [[recipe_files, git_sources]]
         '401': {$ref: '#/components/responses/Unauthorized'}
   /workers:
     get:
@@ -57,7 +61,7 @@ paths:
                 required: [sha256, size]
                 properties:
                   sha256: {$ref: '#/components/schemas/Sha256'}
-                  size: {type: integer, minimum: 1}
+                size: {type: integer, minimum: 0}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '413': {$ref: '#/components/responses/Error'}
@@ -279,6 +283,34 @@ components:
         pkgbuild: {$ref: '#/components/schemas/Sha256'}
         profile: {type: string, examples: [extra-aarch64]}
         timeout_seconds: {type: integer, minimum: 1, maximum: 86400, default: 3600}
+        files:
+          type: array
+          description: Uploaded files relative to the PKGBUILD directory. These overlay files fetched from the recipe repository.
+          maxItems: 4096
+          items:
+            type: object
+            required: [path, sha256]
+            properties:
+              path: {type: string, minLength: 1, maxLength: 512, examples: [patches/fix.patch]}
+              sha256: {$ref: '#/components/schemas/Sha256'}
+              executable: {type: boolean, default: false}
+        git_sources:
+          type: array
+          description: Exact expanded Git source entries and commits used for the build. Signed tag entries retain their makepkg verification and cannot be replaced by this field.
+          maxItems: 128
+          items:
+            type: object
+            required: [source, ref, commit]
+            properties:
+              source: {type: string, minLength: 1, maxLength: 4096, examples: ['demo::git+https://example.org/demo.git#branch=main']}
+              ref: {type: string, minLength: 1, maxLength: 1024, examples: [refs/heads/main]}
+              commit: {type: string, pattern: '^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$'}
+        expected_version:
+          type: string
+          description: Expected full Arch package version as recorded in .PKGINFO.
+          minLength: 1
+          maxLength: 512
+          examples: ['2:1.4.r71-1']
         dependencies:
           type: array
           maxItems: 128

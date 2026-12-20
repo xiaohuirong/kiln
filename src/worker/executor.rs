@@ -35,7 +35,40 @@ impl App {
         work: &Path,
         version: Option<&str>,
         log: &fs::File,
-    ) -> Result<String> {
+    ) -> Result<(String, V)> {
+        let pins = self.update_recipe_stage(work, "prepare_update", version, log)?;
+        let version = work.join(".kiln-prepared-version");
+        ensure!(
+            version.symlink_metadata()?.is_file(),
+            "invalid prepared version"
+        );
+        let value = fs::read_to_string(&version)?;
+        fs::remove_file(version)?;
+        Ok((value.trim().to_owned(), pins))
+    }
+
+    pub fn probe_git_sources(&self, work: &Path, log: &fs::File) -> Result<V> {
+        self.update_recipe_stage(work, "probe_git", None, log)
+    }
+
+    fn update_recipe_stage(
+        &self,
+        work: &Path,
+        stage: &str,
+        version: Option<&str>,
+        log: &fs::File,
+    ) -> Result<V> {
+        let manifest = work.join(".kiln-git-sources.json");
+        ensure!(
+            manifest
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && work
+                    .join(".kiln-prepared-version")
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "reserved recipe filename"
+        );
         let mut cmd = Command::new("/usr/bin/timeout");
         cmd.current_dir(work).args(["-k", "10", "180"]);
         self.namespace(
@@ -47,10 +80,8 @@ impl App {
             ),
             work,
             work,
-            Some(("prepare_update", version.map(str::to_owned))),
+            Some((stage, version.map(str::to_owned))),
         )?;
-        let version = work.join(".kiln-prepared-version");
-        ensure!(!version.exists(), "reserved recipe filename");
         let status = cmd
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -58,12 +89,13 @@ impl App {
             .status()?;
         ensure!(status.success(), "recipe preparation failed: {status}");
         ensure!(
-            version.symlink_metadata()?.is_file(),
-            "invalid prepared version"
+            manifest.symlink_metadata()?.is_file(),
+            "invalid Git source manifest"
         );
-        let value = fs::read_to_string(&version)?;
-        fs::remove_file(version)?;
-        Ok(value.trim().to_owned())
+        let pins = serde_json::from_reader(fs::File::open(&manifest)?.take(1_048_576))?;
+        recipes::pkgbuild::validate_pins(&pins)?;
+        fs::remove_file(manifest)?;
+        Ok(pins)
     }
 
     pub fn prepared_build(
@@ -129,7 +161,7 @@ impl App {
         let mirror = self.config["mirror_dir"].as_str();
         let preparing = hook
             .as_ref()
-            .is_some_and(|(stage, _)| *stage == "prepare_update");
+            .is_some_and(|(stage, _)| matches!(*stage, "prepare_update" | "probe_git"));
         if self.allowed("compat", n) || preparing {
             ensure!(mirror.is_some(), "compat requires mirror_dir");
             if let Some((stage, _)) = &hook {
@@ -162,6 +194,23 @@ impl App {
                 "KILN_HOOKS",
                 include_str!("../recipes/compat.py"),
             ]);
+            if preparing {
+                let targets = self.config["targets"]
+                    .as_object()
+                    .map(|targets| targets.keys().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                cmd.args([
+                    "--setenv",
+                    "KILN_PKGBUILD_INFO",
+                    recipes::pkgbuild::INFO_SCRIPT,
+                    "--setenv",
+                    "KILN_PIN_GIT",
+                    recipes::pkgbuild::PIN_SCRIPT,
+                    "--setenv",
+                    "KILN_TARGET_ARCHES",
+                    &json!(targets).to_string(),
+                ]);
+            }
             if self.allowed("compat", n) {
                 cmd.args([
                     "--ro-bind",

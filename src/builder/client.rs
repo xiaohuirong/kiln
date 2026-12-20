@@ -17,7 +17,7 @@ impl Client {
         );
         Ok(Self {
             url: value.to_owned(),
-            key: key(config_path(config, "key_file")?)?,
+            key: configured_key(config)?,
         })
     }
 
@@ -139,6 +139,27 @@ impl Client {
         let name = filename(file)?;
         ensure!(package_name(name), "invalid package archive {name}");
         Ok(json!({"name":name,"sha256":self.upload(file)?}))
+    }
+
+    pub fn upload_recipe_file(&self, root: &Path, name: &str) -> Result<V> {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, meta) = recipe_file(root, name)?;
+        Ok(json!({
+            "path":name,
+            "sha256":self.upload(&path)?,
+            "executable":meta.permissions().mode() & 0o111 != 0,
+        }))
+    }
+
+    pub fn require_feature(&self, feature: &str) -> Result<()> {
+        let health = self.get("/api/v1/health")?;
+        ensure!(
+            health["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|f| f == feature)),
+            "Builder server does not support {feature}; upgrade kilnd"
+        );
+        Ok(())
     }
 
     pub fn submit(&self, pkgbuild: &Path, mut spec: V) -> Result<i64> {

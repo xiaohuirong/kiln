@@ -11,13 +11,15 @@ impl Drop for Workspace {
 }
 
 fn initialize_updates(app: &App) -> Result<()> {
-    app.db()?.execute_batch(
+    let db = app.db()?;
+    db.execute_batch(
         "create table if not exists batches (
             id integer primary key, created integer not null default(unixepoch()), automatic integer not null
          );
          create table if not exists recipe_versions (
             batch integer not null, package text not null, original text not null, digest text not null,
-            upstream text not null, version text, revision text, checked integer not null default(unixepoch()),
+            upstream text not null, version text, revision text, git_sources text,
+            checked integer not null default(unixepoch()),
             primary key(batch,package)
          );
          create index if not exists recipe_versions_package on recipe_versions(package,batch);
@@ -27,6 +29,16 @@ fn initialize_updates(app: &App) -> Result<()> {
          );
          update batch_reports set status='interrupted',finished=unixepoch() where status='running';"
     )?;
+    let has_git_sources: bool = db.query_row(
+        "select exists(select 1 from pragma_table_info('recipe_versions') where name='git_sources')",
+        [], |row| row.get(0),
+    )?;
+    if !has_git_sources {
+        db.execute(
+            "alter table recipe_versions add column git_sources text",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -317,8 +329,9 @@ fn prepare_batch<'a>(
             fs::rename(temp, &cache)?;
         }
         db.execute(
-            "insert into recipe_versions(batch,package,original,digest,upstream,version,checked) values(?,?,?,?,?,?,coalesce(?,unixepoch()))",
-            params![batch, name, update.original, update.digest, update.versions.to_string(), update.version, update.checked],
+            "insert into recipe_versions(batch,package,original,digest,upstream,version,git_sources,checked) values(?,?,?,?,?,?,?,coalesce(?,unixepoch()))",
+            params![batch, name, update.original, update.digest, update.versions.to_string(), update.version,
+                update.git_sources.as_ref().map(V::to_string), update.checked],
         )?;
     }
     let mut revisions = BTreeMap::new();

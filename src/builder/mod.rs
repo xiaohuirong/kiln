@@ -2,6 +2,7 @@ use super::*;
 
 mod cli;
 mod client;
+mod display;
 pub use cli::main as client_main;
 mod server;
 mod worker;
@@ -10,16 +11,6 @@ use client::Client;
 
 const MIB: u64 = 1024 * 1024;
 const INPUT_LIMIT: u64 = 16 * 1024 * MIB;
-
-fn read_config(path: &Path) -> Result<V> {
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
-    Ok(serde_json::to_value(
-        contents
-            .parse::<toml::Table>()
-            .with_context(|| format!("parsing config {}", path.display()))?,
-    )?)
-}
 
 fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
     let is_flag = |arg: &String| arg == "-c" || arg == "--config";
@@ -47,6 +38,75 @@ fn package_name(name: &str) -> bool {
     name.len() <= 255 && valid(name) && build::package(name)
 }
 
+fn recipe_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.chars().any(|c| c.is_control() || c == '\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !matches!(part, "." | ".." | ".git"))
+        && !matches!(path.split('/').next(), Some("PKGBUILD" | "pkg" | "src"))
+}
+
+fn recipe_file(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata)> {
+    ensure!(recipe_path(name), "invalid recipe input path {name:?}");
+    let mut path = root.to_owned();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let meta = path
+            .symlink_metadata()
+            .with_context(|| format!("reading recipe input {name:?}"))?;
+        if parts.peek().is_none() {
+            ensure!(
+                meta.is_file(),
+                "recipe input must be a regular file: {name:?}"
+            );
+            return Ok((path, meta));
+        }
+        ensure!(
+            meta.is_dir(),
+            "recipe input parent must be a directory: {name:?}"
+        );
+    }
+    unreachable!("recipe path has at least one component")
+}
+
+fn staged_recipe_files(root: &Path) -> Result<Vec<String>> {
+    let mut dirs = vec![root.to_owned()];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for path in entries(&dir)? {
+            let name = filename(&path)?;
+            if matches!(name, ".git" | "src" | "pkg" | "__pycache__") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("invalid recipe filename")?;
+            if matches!(
+                relative,
+                "PKGBUILD" | ".SRCINFO" | "lilac.py" | "lilac.yaml"
+            ) {
+                continue;
+            }
+            let kind = path.symlink_metadata()?.file_type();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else {
+                ensure!(
+                    kind.is_file() && recipe_path(relative),
+                    "invalid recipe input {relative:?}"
+                );
+                files.push(relative.to_owned());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 fn http_url(url: &str) -> bool {
     url.len() <= 8192
         && !url
@@ -59,9 +119,19 @@ fn http_url(url: &str) -> bool {
             .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
 }
 
-fn key(path: &Path) -> Result<String> {
-    let key = fs::read_to_string(path)?;
-    let key = key.trim_end_matches(['\r', '\n']);
+fn configured_key(config: &V) -> Result<String> {
+    let key = match (config.get("key"), config.get("key_file")) {
+        (Some(_), Some(_)) => bail!("specify only one of key or key_file"),
+        (Some(key), None) => key.as_str().context("key must be a string")?.to_owned(),
+        (None, Some(_)) => {
+            let path = config_path(config, "key_file")?;
+            fs::read_to_string(path)
+                .with_context(|| format!("reading key file {}", path.display()))?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        }
+        (None, None) => bail!("specify key or key_file"),
+    };
     ensure!(
         key.len() >= 32
             && key.len() <= 256
@@ -70,7 +140,7 @@ fn key(path: &Path) -> Result<String> {
                 .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c)),
         "invalid builder key (expected 32–256 URL-safe ASCII characters)"
     );
-    Ok(key.to_owned())
+    Ok(key)
 }
 
 fn config_path<'a>(value: &'a V, field: &str) -> Result<&'a Path> {
@@ -224,15 +294,35 @@ impl App {
         profile: &str,
         timeout: u64,
         log: &fs::File,
+        input: &V,
     ) -> Result<()> {
         let config = &self.config["builder_service"];
         let client = Client::from_config(config)?;
+        let files = staged_recipe_files(work)?;
+        if !files.is_empty() {
+            client.require_feature("recipe_files")?;
+        }
+        if input.get("git_sources").is_some() {
+            client.require_feature("git_sources")?;
+        }
         let mut dependencies = Vec::new();
         for dep in entries(deps)? {
             ensure!(!self.job(id).join("cancel").exists(), "cancelled");
             dependencies.push(client.file_dependency(&dep)?);
         }
         let mut spec = json!({"arch":self.arch,"profile":profile,"timeout_seconds":timeout,"dependencies":dependencies});
+        if let Some(pins) = input.get("git_sources") {
+            spec["git_sources"] = pins.clone();
+            spec["expected_version"] = input["version"].clone();
+        }
+        if !files.is_empty() {
+            let mut uploaded = Vec::new();
+            for path in files {
+                ensure!(!self.job(id).join("cancel").exists(), "cancelled");
+                uploaded.push(client.upload_recipe_file(work, &path)?);
+            }
+            spec["files"] = json!(uploaded);
+        }
         if let Some(source) = config["recipe_source"].as_str() {
             let job = self.jobs(id)?;
             let revision = job["revision"]

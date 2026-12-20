@@ -35,6 +35,26 @@ struct App {
     publish_lock: Arc<std::sync::Mutex<()>>,
     source_locks: Arc<source::Locks>,
 }
+
+fn read_config(path: &Path) -> Result<V> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
+    let table = contents.parse::<toml::Table>().map_err(|error| {
+        // TOML errors can include source lines containing credentials.
+        if let Some(span) = error.span() {
+            let line = contents.as_bytes()[..span.start.min(contents.len())]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            anyhow::anyhow!("invalid TOML in {} at line {line}", path.display())
+        } else {
+            anyhow::anyhow!("invalid TOML in {}", path.display())
+        }
+    })?;
+    Ok(serde_json::to_value(table)?)
+}
+
 fn valid(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with(['.', '-'])

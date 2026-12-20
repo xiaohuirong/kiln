@@ -6,8 +6,19 @@ pub struct Preparation {
     pub digest: String,
     pub versions: V,
     pub version: Option<String>,
+    pub git_sources: Option<V>,
     pub checked: Option<i64>,
     pub hooks_prepared: bool,
+}
+
+struct Previous {
+    original: String,
+    digest: String,
+    upstream: String,
+    age: i64,
+    checked: i64,
+    version: Option<String>,
+    git_sources: Option<String>,
 }
 
 pub enum VersionCheck {
@@ -30,20 +41,35 @@ pub fn prepare(
     copy_tree(&source.join(name), Some(&path), &mut hash)?;
     let original = format!("{:x}", hash.finalize());
     let info = recipe(&path)?;
-    let previous: Option<(String, String, String, i64, i64, Option<String>)> = app.db()?.query_row(
-        "select original,digest,upstream,unixepoch()-checked,checked,version from recipe_versions where package=? order by batch desc limit 1",
-        [name], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
-    ).optional()?;
+    let previous = app
+        .db()?
+        .query_row(
+            "select original,digest,upstream,unixepoch()-checked,checked,version,git_sources
+         from recipe_versions where package=? order by batch desc limit 1",
+            [name],
+            |r| {
+                Ok(Previous {
+                    original: r.get(0)?,
+                    digest: r.get(1)?,
+                    upstream: r.get(2)?,
+                    age: r.get(3)?,
+                    checked: r.get(4)?,
+                    version: r.get(5)?,
+                    git_sources: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
     let mut versions = previous
         .as_ref()
-        .map(|(_, _, v, _, _, _)| serde_json::from_str(v))
+        .map(|prev| serde_json::from_str(&prev.upstream))
         .transpose()?
         .unwrap_or(json!([]));
     let hooks_prepared = app.allowed("compat", name);
     let needs_observation = versions[0].as_str().is_none()
         || previous
             .as_ref()
-            .is_none_or(|(old, digest, _, _, _, _)| &original != old && &original != digest);
+            .is_none_or(|prev| original != prev.original && original != prev.digest);
     let probe = match check {
         VersionCheck::Disabled => false,
         VersionCheck::Requested => true,
@@ -51,38 +77,75 @@ pub fn prepare(
             hooks_prepared && needs_observation && lilac::uses_new_version(&info, &path)?
         }
     };
+    let mut throttled = false;
     if probe {
         let observed = app.check_recipe(name, &info, &path)?["versions"].clone();
         let mut accepted = observed.clone();
-        if let Some((_, _, _, age, _, _)) = previous {
+        if let Some(prev) = &previous {
             for (i, v) in observed.as_array().into_iter().flatten().enumerate() {
                 if *v != versions[i]
                     && versions[i].is_string()
-                    && age < lilac::throttle(&info["yaml"]["update_on"][i]["lilac_throttle"])?
+                    && prev.age < lilac::throttle(&info["yaml"]["update_on"][i]["lilac_throttle"])?
                 {
                     accepted[i] = versions[i].clone();
+                    throttled = true;
                 }
             }
         }
         versions = accepted;
     }
     let mut version = None;
-    if let Some((old, digest, recorded, _, _, prior_version)) = &previous
-        && (&original == old || &original == digest)
-        && versions == serde_json::from_str::<V>(recorded)?
-        && app.state.join("prepared").join(digest).is_dir()
+    let mut git_sources = None;
+    let can_prepare = hooks_prepared
+        || (app.config["rootfs"].is_string() && app.config["mirror_dir"].is_string());
+    let mut reused = false;
+    if let Some(prev) = &previous
+        && (original == prev.original || original == prev.digest)
+        && versions == serde_json::from_str::<V>(&prev.upstream)?
+        && app.state.join("prepared").join(&prev.digest).is_dir()
     {
         fs::remove_dir_all(&path)?;
-        version = prior_version.clone();
         copy_tree(
-            &app.state.join("prepared").join(digest),
+            &app.state.join("prepared").join(&prev.digest),
             Some(&path),
             &mut Sha256::new(),
         )?;
-    } else if hooks_prepared
-        || (app.config["rootfs"].is_string() && app.config["mirror_dir"].is_string())
-    {
-        version = Some(app.prepare_update(&path, versions[0].as_str(), &log)?);
+        let pins: Option<V> = prev
+            .git_sources
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        let has_pins = pins
+            .as_ref()
+            .and_then(V::as_array)
+            .is_some_and(|pins| !pins.is_empty());
+        let observed_pins = if can_prepare
+            && (pins.is_none()
+                || (has_pins && !throttled && !matches!(check, VersionCheck::Disabled)))
+        {
+            Some(app.probe_git_sources(&path, &log)?)
+        } else {
+            pins.clone()
+        };
+        if observed_pins == pins
+            || (pins.is_none()
+                && observed_pins
+                    .as_ref()
+                    .and_then(V::as_array)
+                    .is_some_and(Vec::is_empty))
+        {
+            reused = true;
+            version = prev.version.clone();
+            git_sources = observed_pins;
+        } else {
+            fs::remove_dir_all(&path)?;
+            copy_tree(&source.join(name), Some(&path), &mut Sha256::new())?;
+        }
+    }
+    if !reused && can_prepare {
+        let (prepared, pins) = app.prepare_update(&path, versions[0].as_str(), &log)?;
+        version = Some(prepared);
+        git_sources = Some(pins);
     }
     let mut hash = Sha256::new();
     copy_tree(&path, None, &mut hash)?;
@@ -92,15 +155,24 @@ pub fn prepare(
         &log,
         "{name}: recipe={digest} version={version:?} upstream={versions}"
     )?;
+    for pin in git_sources
+        .as_ref()
+        .and_then(V::as_array)
+        .into_iter()
+        .flatten()
+    {
+        writeln!(&log, "Git source {} at {}", pin["ref"], pin["commit"])?;
+    }
     let recorded_versions = versions.to_string();
-    let checked = previous
-        .and_then(|(_, _, recorded, _, date, _)| (recorded_versions == recorded).then_some(date));
+    let checked =
+        previous.and_then(|prev| (recorded_versions == prev.upstream).then_some(prev.checked));
     Ok(Preparation {
         path,
         original,
         digest,
         versions,
         version,
+        git_sources,
         checked,
         hooks_prepared,
     })
@@ -111,7 +183,7 @@ impl App {
         ensure!(valid(package), "invalid package name");
         let db = self.db()?;
         let mut query = db.prepare(
-            "select batch,checked,version,upstream,original,digest,revision from recipe_versions
+            "select batch,checked,version,upstream,original,digest,revision,git_sources from recipe_versions
              where package=? order by batch desc limit 100",
         )?;
         let mut rows = query.query([package])?;
@@ -124,7 +196,8 @@ impl App {
                 "upstream":serde_json::from_str::<V>(&r.get::<_,String>(3)?)?,
                 "original_sha256":r.get::<_,String>(4)?,
                 "recipe_sha256":r.get::<_,String>(5)?,
-                "revision":r.get::<_,Option<String>>(6)?
+                "revision":r.get::<_,Option<String>>(6)?,
+                "git_sources":r.get::<_,Option<String>>(7)?.map(|pins| serde_json::from_str::<V>(&pins)).transpose()?
             }));
         }
         Ok(json!({"package":package,"versions":versions}))

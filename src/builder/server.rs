@@ -73,6 +73,7 @@ fn json_response(status: u16, v: V) -> ResponseBox {
 
 pub fn serve(config: V) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
+    let access_key = Sha256::digest(configured_key(&config)?).into();
     let storage = config_path(&config, "storage")?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -98,7 +99,6 @@ pub fn serve(config: V) -> Result<()> {
         .create(true)
         .open(db_path.with_extension("builder-lock"))?;
     db_lock.try_lock().context("builder database in use")?;
-    let access_key = Sha256::digest(key(config_path(&config, "key_file")?)?).into();
     let base_url = config["public_url"]
         .as_str()
         .unwrap_or("")
@@ -323,9 +323,10 @@ impl Service {
                 .ok_or_else(|| ApiError::new(400, "invalid_request", "invalid job id"))
         };
         let res = match (method.as_str(), parts.as_slice()) {
-            ("GET", ["", "api", "v1", "health"]) => {
-                json_response(200, json!({"api_version":1,"status":"ok"}))
-            }
+            ("GET", ["", "api", "v1", "health"]) => json_response(
+                200,
+                json!({"api_version":1,"status":"ok","features":["recipe_files","git_sources"]}),
+            ),
             ("GET", ["", "api", "v1", "workers"]) => {
                 let samples = self
                     .samples
@@ -355,9 +356,6 @@ impl Service {
                         .context("blob upload failed")?;
                 if size > self.limit {
                     return Err(ApiError::new(413, "too_large", "upload exceeds size limit"));
-                }
-                if size == 0 {
-                    return Err(ApiError::new(400, "invalid_request", "empty upload"));
                 }
                 output.sync_all().context("sync blob")?;
                 let digest = build::checksum(&tmp.0)?;
@@ -600,6 +598,59 @@ impl Service {
             meta.is_file() && (1..=MIB).contains(&meta.len()),
             "invalid PKGBUILD size"
         );
+        if let Some(pins) = spec.get("git_sources") {
+            recipes::pkgbuild::validate_pins(pins)?;
+        }
+        if let Some(version) = spec.get("expected_version") {
+            ensure!(
+                version.as_str().is_some_and(|text| {
+                    !text.is_empty()
+                        && text.len() <= 512
+                        && text
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._+-~:".contains(&b))
+                }),
+                "invalid expected package version"
+            );
+        }
+        if let Some(files) = spec.get("files") {
+            let files = files
+                .as_array()
+                .filter(|files| files.len() <= 4096)
+                .context("invalid recipe file list")?;
+            let mut paths = BTreeSet::new();
+            for file in files {
+                let path = file["path"]
+                    .as_str()
+                    .filter(|name| recipe_path(name))
+                    .context("invalid recipe file path")?;
+                ensure!(paths.insert(path), "duplicate recipe file {path}");
+                let hash = file["sha256"]
+                    .as_str()
+                    .filter(|hash| digest(hash))
+                    .context("invalid recipe file digest")?;
+                let meta = self
+                    .blob(hash)
+                    .symlink_metadata()
+                    .context("recipe file blob missing")?;
+                ensure!(
+                    meta.is_file() && meta.len() <= self.limit,
+                    "invalid recipe file size"
+                );
+                ensure!(
+                    file.get("executable").is_none_or(V::is_boolean),
+                    "invalid recipe file executable flag"
+                );
+            }
+            for path in &paths {
+                for (index, _) in path.match_indices('/') {
+                    ensure!(
+                        !paths.contains(&path[..index]),
+                        "conflicting recipe file paths"
+                    );
+                }
+            }
+        }
         if let Some(value) = spec.get("timeout_seconds") {
             ensure!(
                 value.as_u64().is_some_and(|v| (1..=86400).contains(&v)),
@@ -645,8 +696,7 @@ impl Service {
             ensure!(
                 origin["revision"]
                     .as_str()
-                    .is_some_and(|rev| (rev.len() == 40 || rev.len() == 64)
-                        && rev.bytes().all(|b| b.is_ascii_hexdigit())),
+                    .is_some_and(recipes::pkgbuild::full_commit),
                 "invalid recipe revision"
             );
             ensure!(

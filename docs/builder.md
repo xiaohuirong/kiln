@@ -23,21 +23,40 @@ url = "http://127.0.0.1:8790"
 key_file = "/安全目录/builder.key"
 ~~~
 
+客户端和服务端都可以在 TOML 中用 `key = "实际密钥"` 替代 `key_file`。`key` 和 `key_file` 必须二选一。使用内联密钥时，请将配置文件权限设为 `0600`。
+
 ~~~sh
+kilnc help
+kilnc help submit
 kilnc workers
-kilnc submit --pkgbuild ./PKGBUILD --arch aarch64 \
+kilnc submit
+kilnc submit --pkgbuild ./packages/demo --arch aarch64 \
+  --file scripts/helper.sh \
   --dep ./libfoo-2-1-aarch64.pkg.tar.zst \
   --dep https://mirror.example.org/libbar-1-1-any.pkg.tar.xz
 kilnc list
+kilnc --json list
 kilnc status 17
 kilnc attach 17
 kilnc cancel 17
 kilnc download 17 --output ./out
 ~~~
 
+`kilnc --help` 查看命令总览，`kilnc 命令 --help` 查看该命令的参数和示例。帮助和 `kilnc --version` 可在配置前使用。
+
+`list`、`status`、`cancel`、`workers` 和 `health` 默认显示表格。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
+
 `submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地包文件、URL，或者 `包文件名=URL`。可用 `--profile` 指定构建配置，用 `--timeout` 指定超时秒数。`list --before ID` 继续分页，`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个分包，CLI 在写入目标之前检查服务提供的 SHA-256。
 
-如果 PKGBUILD 的 `source` 依赖仓库内的补丁、安装脚本等本地配方文件，可在服务端 `[recipe_sources]` 登记允许读取的 Git 仓库，并在提交时传入 `--source demorepo --revision 完整提交哈希 --directory packages/包名`。Builder 从指定提交取普通配方文件，使用本次投递的 PKGBUILD 执行构建。对需要从网络取的普通源码，由 makepkg 根据 PKGBUILD 和 Worker 的网络配置处理。
+`submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
+
+也可以在服务端 `[recipe_sources]` 登记配方 Git 仓库，然后提交 `--source demorepo --revision 完整提交哈希 --directory packages/包名`。Builder 从指定提交取配方文件，并以本次上传的 PKGBUILD 和附带文件覆盖同路径的内容。
+
+## 固定上游 Git 提交
+
+配方仓库的 `recipe.revision` 用来取得 PKGBUILD 旁的文件。软件源码的 Git 选择器由独立的 `git_sources` 记录，包含展开后的 `source` 字符串、原始 ref 和完整提交哈希。Kiln 更新管理器在更新沙箱中先解析这些选择器，再用固定的提交运行 VCS 版本计算。更新沙箱需要安装 Git，并能访问对应上游。记录会进入配方版本历史和构建指纹。构建时只改工作副本，推回配方仓库的 PKGBUILD 保留原来的分支选择器。
+
+有 `git_sources` 的任务会在 Worker 中把匹配的源码选择器换成 `#commit=...`，并继续跑正常的 prepare、pkgver、build 和 package 阶段。上游移动分支后仍可构建原提交，只要远端仍提供该对象。固定提交取不到，或产物 `.PKGINFO` 的版本与 `expected_version` 不符时，任务失败。签名标签保留 makepkg 的标签与签名验证流程。Git 提交锁定不涵盖非 Git 下载、构建工具链和未固定的间接依赖，也不保证包文件逐字节相同。
 
 ## 接口与状态
 
@@ -56,6 +75,8 @@ kilnc download 17 --output ./out
 日志响应包含起始字节偏移、下一偏移和任务状态。客户端从返回的 `next_offset` 继续读。等待构建时，无新内容的日志请求会返回空文本。终态下读到空文本即可关闭跟随。API 错误提供 HTTP 状态码和 `error.code`、`error.message`。任务不存在或产物文件缺失返回 404，终态任务不可取消时返回 409。
 
 任务排队后可立即取消。运行中任务先进入 `cancelling`。支持取消协议的新 Worker 收到停止信号后终止构建。旧 Worker 会完成本次执行，Builder 丢弃该任务的返回产物并将任务记录为取消。重启 Builder 后，排队的任务保留，之前正在执行的任务登记为 `interrupted`。
+
+API 先用 Blob 接口上传本地配方文件，再通过 `files` 提交文件在配方目录中的相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。新版 `GET /health` 会在 `features` 中列出 `recipe_files` 和 `git_sources`，客户端在使用新字段前检查对应能力。
 
 产物 URL 需要携带同一密钥。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
 
@@ -78,6 +99,7 @@ Kiln 仍配置 `builder = "arch"`。添加以下表即可改走 Builder API。�
 [builder_service]
 url = "http://127.0.0.1:8790"
 key_file = "/etc/kiln-builder/key"
+# Or replace key_file with key = "..."
 # recipe_source = "demorepo"
 # recipe_path = "packages"
 ~~~

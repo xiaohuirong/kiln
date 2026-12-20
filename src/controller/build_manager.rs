@@ -171,6 +171,11 @@ impl App {
         if let Some(url) = self.config["builder_service"]["url"].as_str() {
             input["builder_service"] = json!(url);
         }
+        if let Some(pins) = prep.git_sources.as_ref()
+            && pins.as_array().is_some_and(|pins| !pins.is_empty())
+        {
+            input["git_sources"] = pins.clone();
+        }
         let digest = format!("{:x}", Sha256::digest(input.to_string()));
         if !force {
             let mut q = tx.prepare(

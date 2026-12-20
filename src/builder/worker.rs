@@ -87,21 +87,51 @@ fn execute(
     let deps = dir.join("deps");
     fs::create_dir(&work)?;
     fs::create_dir(&deps)?;
+    let mut budget = INPUT_LIMIT;
     if let Some(origin) = spec.get("recipe") {
         writeln!(
             &*log,
             "==> Fetching recipe files from {} at {}",
             origin["source"], origin["revision"]
         )?;
-        fetch_recipe(service, origin, &dir, &work)?;
+        budget -= fetch_recipe(service, origin, &dir, &work)?;
     }
     let pkgbuild = service.blob(
         spec["pkgbuild"]
             .as_str()
             .context("missing PKGBUILD digest")?,
     );
-    fs::copy(pkgbuild, work.join("PKGBUILD"))?;
-    let mut budget = INPUT_LIMIT;
+    let pkgbuild_path = work.join("PKGBUILD");
+    budget -= fs::copy(pkgbuild, &pkgbuild_path)?;
+    for file in spec["files"].as_array().into_iter().flatten() {
+        ensure!(!service.cancelled(id)?, "build cancelled");
+        let name = file["path"].as_str().context("missing recipe file path")?;
+        let hash = file["sha256"]
+            .as_str()
+            .context("missing recipe file digest")?;
+        let blob = service.blob(hash);
+        let size = blob.metadata()?.len();
+        ensure!(
+            size <= budget.min(service.limit),
+            "recipe files exceed input limit"
+        );
+        let path = work.join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        ensure!(fs::copy(blob, &path)? == size, "recipe blob changed");
+        let mode = if file["executable"] == true {
+            0o700
+        } else {
+            0o600
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        budget -= size;
+    }
+    if let Some(pins) = spec.get("git_sources") {
+        recipes::pkgbuild::apply_pins(&pkgbuild_path, pins)?;
+        for pin in pins.as_array().into_iter().flatten() {
+            writeln!(&*log, "==> Git source {} at {}", pin["ref"], pin["commit"])?;
+        }
+    }
     for entry in spec["dependencies"].as_array().into_iter().flatten() {
         ensure!(!service.cancelled(id)?, "build cancelled");
         let name = entry["name"].as_str().context("missing dependency name")?;
@@ -166,6 +196,13 @@ fn execute(
             .filter(|n| valid(n))
             .context("invalid package name")?;
         let pkgver = field("pkgver = ").context("missing package version")?;
+        if let Some(expected) = spec["expected_version"].as_str() {
+            ensure!(
+                recipes::pkgbuild::expected_version(expected)
+                    == recipes::pkgbuild::expected_version(pkgver),
+                "{pkgname}: expected package version {expected}, built {pkgver}"
+            );
+        }
         artifacts.push(
             json!({"name":name,"pkgname":pkgname,"pkgver":pkgver,"arch":arch,
                               "sha256":build::checksum(&path)?,"size":path.metadata()?.len()}),
@@ -226,7 +263,7 @@ fn fetch_dependency(
     }
 }
 
-fn fetch_recipe(service: &Service, origin: &V, job: &Path, work: &Path) -> Result<()> {
+fn fetch_recipe(service: &Service, origin: &V, job: &Path, work: &Path) -> Result<u64> {
     let repo = job.join("recipe.git");
     fs::create_dir(&repo)?;
     let git = |args: &[&str]| -> Result<Vec<u8>> {
@@ -293,7 +330,7 @@ fn fetch_recipe(service: &Service, origin: &V, job: &Path, work: &Path) -> Resul
         }
     }
     ensure!(count > 0, "recipe directory not found");
-    Ok(())
+    Ok(bytes)
 }
 
 #[allow(clippy::too_many_arguments)]

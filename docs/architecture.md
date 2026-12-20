@@ -8,7 +8,7 @@
 | 更新管理器 | [source.rs](../src/recipes/source.rs)、[updates.rs](../src/recipes/updates.rs)、[compat.py](../src/recipes/compat.py) | 拉取配方，运行 nvchecker，在隔离工作目录执行受支持的 Lilac 钩子和 `pkgver()`，写回配方文件。主库记录 `recipe_versions` 和待处理的 Git 变更。 |
 | 构建管理器 | [build_manager.rs](../src/controller/build_manager.rs)、[history.rs](../src/controller/history.rs) | 针对同一架构判断复用、跳过或构建，固定配方目录和仓库依赖，将决策写入 `jobs`、`managed_jobs` 和 `job_inputs`。 |
 | 构建调度器 | [scheduler.rs](../src/controller/scheduler.rs)、[nodes.rs](../src/worker/nodes.rs) | 根据依赖、槽位、Worker 采样和历史耗时派发。记录实际 Worker、开始时间和耗时。 |
-| 构建器 | [builder/](../src/builder/)、[build.rs](../src/controller/build.rs)、[protocol.rs](../src/worker/protocol.rs) | 独立 Builder 可以接收 PKGBUILD 和依赖包，调度原生与 QEMU Worker，自行取得上游源码并提供实时日志和产物下载。Kiln 通过 Builder API 投递，也支持原有执行入口。 |
+| 构建器 | [builder/](../src/builder/)、[build.rs](../src/controller/build.rs)、[protocol.rs](../src/worker/protocol.rs) | 独立 Builder 接收 PKGBUILD、本地配方文件、上游 Git 提交和依赖包，由原生或 QEMU Worker 获取上游源码并执行完整 makepkg。Kiln 可通过 Builder API 投递，也支持原有执行入口。 |
 | 产物管理器 | [artifacts.rs](../src/controller/artifacts.rs) | 依据构建清单验证文件类型、大小和 SHA-256，提供依赖文件和发布输入，比较同输入构建的文件摘要。 |
 | 发布管理器 | [release.rs](../src/controller/release.rs) | 处理自动发布和人工确认，检查运行时依赖，签名和验证 Arch 索引及包文件，原子切换当前镜像。 |
 | 日志管理器 | [logs.rs](../src/controller/logs.rs)、[web.rs](../src/interface/web.rs) | 按架构、批次和任务组织日志，提供尾部查询和从字节偏移读取的接口。 |
@@ -29,6 +29,8 @@
 更新工作从固定的配方快照开始。各包使用独立目录并发计算版本，更新线程数由 `update_threads` 控制。配方版本记录保存原始与准备后目录摘要、上游观测值、准备后的版本和已推送提交。配置可写 Git 远端时，同仓库的 fetch、提交、push 和快照切换按顺序执行。写回只修改该包实际变动的文件。推送前校验上游该包的目录版本，普通 Git 推送同时保护分支前进顺序。配方推送成功后再创建构建任务，后续编译失败时提交保留。
 
 状态目录中的 `prepared/<摘要>/` 保存准备后的配方文件。依赖配方的 Lilac 钩子使用 `_G.newver` 时，更新管理器会在允许探测的批次里为缺少有效版本记录的依赖补查上游。构建器从任务的 `source/` 创建工作副本。仓库没有配置 Git 写回时，准备结果保存在本地状态目录。任意 Lilac 钩子的支持范围取决于隔离环境和兼容层，钩子调用 AUR 写回会记入日志。一个仓库的各架构共享准备后的配方，实际产物版本按架构登记。
+
+更新沙箱会解析 Git 源码选择器，并将原始 ref 和完整提交存入 `recipe_versions.git_sources`。需要构建时，这些提交和准备后的版本一起参与计划指纹。本地执行入口和独立 Builder 都在任务副本中应用 Git 提交锁定。Worker 执行正常的 `pkgver()`，构建管理器校验产物版本后才会接受产物。
 
 ## 构建决策与输入
 

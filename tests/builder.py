@@ -16,6 +16,7 @@ import urllib.request
 builder = Path("target/debug/kilnd").resolve()
 client = Path("target/debug/kilnc").resolve()
 kiln = Path("target/debug/kiln").resolve()
+recipes_dir = Path("src/recipes").resolve()
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
 
@@ -40,6 +41,7 @@ with tempfile.TemporaryDirectory() as directory:
         return json.loads(inp.read(size))
 
     calls = []
+    modes = {}
     cancelled = threading.Event()
     started = threading.Event()
 
@@ -58,6 +60,7 @@ with tempfile.TemporaryDirectory() as directory:
                     files = {}
                     while (part := read(inp)) is not None:
                         files[part["path"]] = inp.read(part["len"])
+                        modes[part["path"]] = part["mode"]
                     calls.append((arch, files))
                     frame(out, {"log": "compile started\n"})
                     if b"slow" in files["work/PKGBUILD"]:
@@ -65,12 +68,21 @@ with tempfile.TemporaryDirectory() as directory:
                         assert inp.read(1) == b"\x01"
                         cancelled.set()
                         return frame(out, {"error": "cancel received"})
-                    version = "2-1" if b"pkgver=2" in files["work/PKGBUILD"] else "1-1"
-                    package = archive(root / (arch + "-package"), "demo", version, arch)
+                    if b"pkgname=pin-test" in files["work/PKGBUILD"]:
+                        with tempfile.TemporaryDirectory(dir=root) as build_dir:
+                            build_dir = Path(build_dir)
+                            (build_dir / "PKGBUILD").write_bytes(files["work/PKGBUILD"])
+                            subprocess.run(["makepkg", "--nodeps", "--noconfirm", "--nosign",
+                                            "--holdver"], cwd=build_dir, check=True)
+                            package = next(build_dir.glob("pin-test-*.pkg.tar.*"))
+                            package_name, contents = package.name, package.read_bytes()
+                    else:
+                        version = "2-1" if b"pkgver=2" in files["work/PKGBUILD"] else "1-1"
+                        package = archive(root / (arch + "-package"), "demo", version, arch)
+                        package_name, contents = package.name, package.read_bytes()
                     frame(out, {"log": "compile finished\n"})
                     frame(out, {"ready": True})
-                    contents = package.read_bytes()
-                    frame(out, {"path": package.name, "len": len(contents)})
+                    frame(out, {"path": package_name, "len": len(contents)})
                     out.write(contents)
                     frame(out, None)
             except (BrokenPipeError, ConnectionResetError):
@@ -108,16 +120,26 @@ with tempfile.TemporaryDirectory() as directory:
             return "127.0.0.1:%d" % sock.getsockname()[1]
 
     service_address = address()
-    (root / "PKGBUILD").write_text("pkgname=demo\npkgver=1\npkgrel=1\narch=(any)\n")
+    (root / "PKGBUILD").write_text(
+        "pkgname=demo\npkgver=1\npkgrel=1\narch=(any)\n"
+        "_patch=client.patch\nsource=(\"$_patch\" 'https://example.invalid/src.tar.gz')\n"
+        "source_aarch64=('arm.patch')\nsource_x86_64=('x86.patch')\ninstall=demo.install\n")
+    for name in ("client.patch", "arm.patch", "x86.patch", "demo.install"):
+        (root / name).touch()
+    extra = root / "extras" / "script"
+    extra.parent.mkdir()
+    extra.write_text("#!/usr/bin/bash\n")
+    extra.chmod(0o755)
+    (root / "private-file").write_text("outside the source list")
     (root / "slow").write_text("# slow")
     recipe = root / "recipe" / "packages" / "demo"
     recipe.mkdir(parents=True)
     (recipe / "PKGBUILD").write_text("pkgver=unmodified")
     (recipe / "local.patch").write_text("recipe context")
 
-    def git(*args):
+    def git(*args, cwd=root / "recipe"):
         return subprocess.check_output(["git", "-c", "user.name=Kiln Test",
-            "-c", "user.email=kiln@example.invalid", *args], cwd=root / "recipe", text=True).strip()
+            "-c", "user.email=kiln@example.invalid", *args], cwd=cwd, text=True).strip()
 
     git("init", "-q", "-b", "main")
     git("add", ".")
@@ -159,6 +181,15 @@ key_file="{root / 'key'}"
         return subprocess.check_output(
             [client, *args], cwd=root, env=cli_env, text=True, timeout=15)
 
+    def cli_json(*args):
+        return json.loads(cli("--json", *args))
+
+    def cli_error(*args):
+        result = subprocess.run([client, *args], cwd=root, env=cli_env,
+                                text=True, capture_output=True, timeout=15)
+        assert result.returncode != 0 and not result.stdout, result
+        return result.stderr
+
     def api(address, path, token=None, body=None, headers=None):
         headers = dict(headers or {})
         if token is not None:
@@ -183,16 +214,51 @@ key_file="{root / 'key'}"
 
     try:
         await_result(lambda: api(service_address,"/api/v1/health",key))
-        assert json.loads(cli("health"))["status"] == "ok"
-        assert json.loads(cli("-c", client_cfg, "health"))["status"] == "ok"
-        assert json.loads(cli("health", "--config", client_cfg))["status"] == "ok"
+        missing = root / "missing.toml"
+        overview = cli("-c", missing, "--help")
+        assert "Commands:" in overview and "Examples:" in overview
+        assert "key_file" in overview and "inline string" in overview
+        assert cli("-c", missing, "help") == overview
+        assert cli("-c", missing) == overview
+        for command in ("submit", "status", "list", "cancel", "attach",
+                        "download", "workers", "health"):
+            help_text = cli(command, "-c", missing, "--help")
+            assert f"Usage: kilnc {command}" in help_text
+            assert cli("-c", missing, "help", command) == help_text
+        assert all(flag in cli("help", "submit") for flag in
+                   ("--pkgbuild", "--arch", "--dependency", "--revision", "--timeout"))
+        assert "reading config" in cli_error("-c", missing, "submit")
+        assert "invalid value" in cli_error("-c", missing, "status", "0")
+        assert "unrecognized subcommand" in cli_error("-c", missing, "stat")
+        assert cli("--version").startswith("kilnc ")
+
+        assert cli("health").splitlines()[0].split() == ["STATUS", "API", "VERSION"]
+        assert cli_json("health")["status"] == "ok"
+        assert cli_json("-c", client_cfg, "health")["status"] == "ok"
+        assert json.loads(cli("health", "--config", client_cfg, "--json"))["status"] == "ok"
+        assert cli("list") == "No jobs.\n"
+        workers = cli("workers")
+        assert workers.startswith("WORKER") and all(w in workers for w in ("native", "qemu-static"))
+
+        inline_cfg = root / "inline.toml"
+        inline = f'url="http://{service_address}"\nkey="{key}"\n'
+        inline_cfg.write_text(inline)
+        assert cli_json("-c", inline_cfg, "health")["status"] == "ok"
+        inline_cfg.write_text(inline + f'key_file="{root / "key"}"\n')
+        assert "specify only one of key or key_file" in cli_error("-c", inline_cfg, "health")
+        inline_cfg.write_text(inline.rstrip().removesuffix('"'))
+        error = cli_error("-c", inline_cfg, "health")
+        assert "invalid TOML" in error and key not in error
+        inline_cfg.write_text(f'url="http://{service_address}"\nkey=123\n')
+        assert "key must be a string" in cli_error("-c", inline_cfg, "health")
         home = root / "home"
         home_dir = home / ".config/kiln-builder"
         home_dir.mkdir(parents=True)
         (home_dir / "client.toml").write_text(client_cfg.read_text())
         home_env = dict(os.environ, HOME=str(home))
         home_env.pop("XDG_CONFIG_HOME", None)
-        assert json.loads(subprocess.check_output([client, "health"], env=home_env))["status"] == "ok"
+        assert json.loads(subprocess.check_output(
+            [client, "health", "--json"], env=home_env))["status"] == "ok"
 
         try:
             api(service_address,"/api/v1/jobs")
@@ -200,33 +266,48 @@ key_file="{root / 'key'}"
             assert error.code == 401 and json.load(error)["error"]["code"] == "unauthorized"
         else:
             raise AssertionError("unauthenticated access")
-        job = cli("submit", "--pkgbuild", "PKGBUILD", "--arch", "aarch64",
+        assert "reading recipe input" in cli_error("submit", "--arch", "aarch64",
+                                                   "--file", "missing.patch")
+        assert "invalid recipe input path" in cli_error("submit", "--arch", "aarch64",
+                                                       "--file", "../private-file")
+        job = cli("submit", "--arch", "aarch64", "--file", "extras/script",
                   "--dep", dep, "--dep", f"remote-1-1-any.pkg.tar.xz=http://127.0.0.1:{fileserver.server_port}/{dep.name}",
                   "--source", "demo", "--revision", revision, "--directory", "packages/demo").strip()
         assert "compile finished" in cli("attach", job)
-        result = json.loads(cli("status", job))
+        result = cli_json("status", job)
         assert result["status"] == "success" and result["worker"] == "qemu-static",result
         _, files = calls[0]
         assert files["work/PKGBUILD"] == (root / "PKGBUILD").read_bytes()
         assert files["work/local.patch"] == b"recipe context"
+        assert files["work/client.patch"] == files["work/arm.patch"] == files["work/demo.install"] == b""
+        assert files["work/extras/script"] == extra.read_bytes() and modes["work/extras/script"] & 0o111
+        assert "work/x86.patch" not in files and "work/private-file" not in files
         assert files[f"deps/{dep.name}"] == files["deps/remote-1-1-any.pkg.tar.xz"]
         cli("download", job, "--output", "downloads")
         artifact = result["artifacts"][0]
+        details = cli("status", job)
+        assert details.startswith("FIELD") and "ARTIFACT" in details and artifact["name"] in details
         assert hashlib.sha256((root / "downloads" / artifact["name"]).read_bytes()).hexdigest() == artifact["sha256"]
         assert (root / "storage/jobs" / job / "build.log").is_file()
 
         slow = cli("submit", "--pkgbuild", "slow", "--arch", "x86_64").strip()
         assert started.wait(8)
-        queued = cli("submit", "--pkgbuild", "PKGBUILD", "--arch", "x86_64").strip()
-        assert json.loads(cli("cancel", queued))["status"] == "cancelled"
-        assert json.loads(cli("cancel", slow))["status"] in ("cancelling", "cancelled")
+        queued = cli("submit", "--pkgbuild", root, "--arch", "x86_64").strip()
+        cancellation = cli("cancel", queued)
+        assert cancellation.startswith("FIELD") and "cancelled" in cancellation
+        assert cli_json("cancel", slow)["status"] in ("cancelling", "cancelled")
         assert cancelled.wait(8)
-        await_result(lambda: json.loads(cli("status", slow))["status"] == "cancelled")
-        assert len(json.loads(cli("list"))["jobs"]) == 3
+        await_result(lambda: cli_json("status", slow)["status"] == "cancelled")
+        listing = cli("list")
+        assert listing.startswith("ID") and "DURATION" in listing and "cancelled" in listing
+        assert len(cli_json("list")["jobs"]) == 3
+        assert len(cli_json("list", "--before", queued)["jobs"]) == 2
 
         recipes = root / "controller-source" / "demo"
         recipes.mkdir(parents=True)
-        (recipes / "PKGBUILD").write_text("pkgname=demo\npkgver=2\npkgrel=1\narch=(any)\n")
+        (recipes / "PKGBUILD").write_text(
+            "pkgname=demo\npkgver=2\npkgrel=1\narch=(any)\nsource=(hook.patch)\n")
+        (recipes / "hook.patch").write_bytes(b"updated recipe input")
         controller_address = address()
         controller_cfg = root / "kiln.toml"
         controller_cfg.write_text(f'''name="bridge"
@@ -238,7 +319,7 @@ builder="arch"
 
 [builder_service]
 url="http://{service_address}"
-key_file="{root / 'key'}"
+key="{key}"
 ''')
         controller = subprocess.Popen([kiln, "serve", controller_cfg])
         token=lambda: (root / "kiln-state/token").read_text().strip()
@@ -252,7 +333,8 @@ key_file="{root / 'key'}"
         assert job_info["status"]=="success",job_info
         assert job_info["artifacts"][0]["pkgver"]=="2-1"
         service_job=job_info["builder_jobs"]["demo"]
-        assert json.loads(cli("status",str(service_job)))["status"]=="success"
+        assert cli_json("status",str(service_job))["status"]=="success"
+        assert calls[-1][1]["work/hook.patch"] == b"updated recipe input"
 
         payload={"arch":"x86_64","pkgbuild":hashlib.sha256((root/"PKGBUILD").read_bytes()).hexdigest()}
         headers={"Idempotency-Key":"fixture"}
@@ -265,14 +347,75 @@ key_file="{root / 'key'}"
             assert error.code==409 and json.load(error)["error"]["code"]=="idempotency_conflict"
         else:
             raise AssertionError("different requests shared an idempotency key")
-        await_result(lambda: json.loads(cli("status",str(requested["id"])))["status"]=="success")
+        await_result(lambda: cli_json("status",str(requested["id"]))["status"]=="success")
         p.terminate()
         p.wait(timeout=10)
+        server_cfg.write_text(server_cfg.read_text().replace(
+            f'key_file="{root / "key"}"', f'key="{key}"'))
         p=subprocess.Popen([builder,"serve",server_cfg])
         await_result(lambda: api(service_address,"/api/v1/health",key))
         assert same(payload)["id"]==requested["id"]
-        assert json.loads(cli("status",job))["artifacts"]==result["artifacts"]
+        assert cli_json("status",job)["artifacts"]==result["artifacts"]
         assert "compile finished" in cli("attach",job)
+
+        upstream = root / "upstream"
+        upstream.mkdir()
+        git("init", "-qb", "main", cwd=upstream)
+        (upstream / "value").write_text("old commit\n")
+        git("add", "value", cwd=upstream)
+        git("commit", "-qm", "old", cwd=upstream)
+        old = git("rev-parse", "HEAD", cwd=upstream)
+        pkg = root / "pin-test"
+        pkg.mkdir()
+        (pkg / "PKGBUILD").write_text(f"""pkgname=pin-test
+pkgver=0
+pkgrel=1
+arch=(any)
+license=(MIT)
+source=('upstream::git+{upstream.as_uri()}#branch=main')
+sha256sums=(SKIP)
+pkgver() {{ git -C upstream rev-list --count HEAD; }}
+package() {{ install -Dm644 upstream/value "$pkgdir/usr/share/pin-test/value"; }}
+""")
+        env = dict(os.environ, KILN_RECIPE='{"name":"pin-test","yaml":{}}',
+                   KILN_STAGE="prepare_update", KILN_PKGBUILD_INFO=(recipes_dir / "pkgbuild-info.sh").read_text(),
+                   KILN_PIN_GIT=(recipes_dir / "pin-git.sh").read_text())
+        subprocess.run(["python", "-I", recipes_dir / "compat.py"], cwd=pkg, env=env, check=True)
+        pins = json.loads((pkg / ".kiln-git-sources.json").read_text())
+        expected = (pkg / ".kiln-prepared-version").read_text()
+        assert pins[0]["commit"] == old and pins[0]["ref"] == "refs/heads/main"
+        assert expected == "1-1" and "#branch=main" in (pkg / "PKGBUILD").read_text()
+
+        (upstream / "value").write_text("new commit\n")
+        git("commit", "-qam", "new", cwd=upstream)
+        with urllib.request.urlopen(urllib.request.Request(
+            f"http://{service_address}/api/v1/blobs", (pkg / "PKGBUILD").read_bytes(),
+            {"Authorization": f"Bearer {key}", "Content-Type": "application/octet-stream"}),
+            timeout=5,
+        ) as response:
+            pin_blob = json.load(response)["sha256"]
+        pin_input = {"arch": "x86_64", "pkgbuild": pin_blob, "git_sources": pins,
+                     "expected_version": expected}
+        pinned = str(api(service_address, "/api/v1/jobs", key, pin_input)["id"])
+        assert old in cli("attach", pinned)
+        outcome = cli_json("status", pinned)
+        assert outcome["status"] == "success" and outcome["artifacts"][0]["pkgver"] == expected, outcome
+        cli("download", pinned, "--output", "pinned")
+        with (root / "pinned" / outcome["artifacts"][0]["name"]).open("rb") as package:
+            assert subprocess.check_output(
+                ["bsdtar", "-xOf", "-", "usr/share/pin-test/value"], stdin=package
+            ) == b"old commit\n"
+
+        floating = cli("submit", "--pkgbuild", pkg / "PKGBUILD").strip()
+        cli("attach", floating)
+        outcome = cli_json("status", floating)
+        assert outcome["arch"] == os.uname().machine and outcome["artifacts"][0]["pkgver"] == "2-1"
+        mismatch = str(api(service_address, "/api/v1/jobs", key,
+                           dict(pin_input, expected_version="2-1"))["id"])
+        cli("attach", mismatch)
+        outcome = cli_json("status", mismatch)
+        assert outcome["status"] == "failed" and not outcome["artifacts"]
+        assert "expected package version 2-1, built 1-1" in outcome["error"]
         print("builder API, CLI, arch routing, uploads and URLs, logs, cancellation, downloads, restart and Kiln bridge OK")
     finally:
         if controller:

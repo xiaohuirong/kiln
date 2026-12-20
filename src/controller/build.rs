@@ -214,11 +214,17 @@ impl App {
                     profile.as_deref().context("missing Arch profile")?,
                     timeout,
                     log,
+                    &input,
                 )
-            } else if let Some(node) = node {
-                self.remote(id, node, &work, &deps, &mut cmd, log)
             } else {
-                self.execute(id, &mut cmd, log)
+                if let Some(pins) = input.get("git_sources") {
+                    recipes::pkgbuild::apply_pins(&work.join("PKGBUILD"), pins)?;
+                }
+                if let Some(node) = node {
+                    self.remote(id, node, &work, &deps, &mut cmd, log)
+                } else {
+                    self.execute(id, &mut cmd, log)
+                }
             }
             .with_context(|| format!("build {n}"))?;
             if (external || node.is_some()) && self.allowed("compat", n) {
@@ -258,6 +264,17 @@ impl App {
                         .output()?;
                     let s = String::from_utf8(info.stdout)?;
                     pkgver = json!(s.lines().find_map(|s| s.strip_prefix("pkgver = ")));
+                    if input.get("git_sources").is_some()
+                        && let Some(expected) = input["version"].as_str()
+                    {
+                        ensure!(
+                            pkgver.as_str().is_some_and(|built| {
+                                recipes::pkgbuild::expected_version(built)
+                                    == recipes::pkgbuild::expected_version(expected)
+                            }),
+                            "{n}: expected package version {expected}, built {pkgver}"
+                        );
+                    }
                     pkgname = json!(
                         s.lines()
                             .find_map(|s| s.strip_prefix("pkgname = "))
