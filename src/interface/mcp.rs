@@ -86,6 +86,13 @@ fn list(allow_trial: bool) -> V {
             &[],
         ),
         tool_def(
+            "releases",
+            "Inspect published packages, mirror files, pending builds, and release generations",
+            true,
+            json!({"arch": arch_prop}),
+            &[],
+        ),
+        tool_def(
             "list_recipes",
             "List all packages in the repository",
             true,
@@ -355,6 +362,11 @@ fn call(
         ),
         Some("overview") => ("GET", format!("{prefix}/api/v1/overview"), None),
         Some("nodes") => ("GET", format!("{prefix}/api/v1/nodes"), None),
+        Some("releases") => (
+            "GET",
+            format!("{}/api/v1/releases/detail", arch_prefix()?),
+            None,
+        ),
         Some("list_recipes") => ("GET", format!("{prefix}/api/v1/packages"), None),
         Some("recipe_files") => ("GET", format!("{prefix}/api/v1/recipes/{}", pkg()?), None),
         Some("read_recipe") => (

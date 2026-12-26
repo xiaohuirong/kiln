@@ -295,8 +295,19 @@ publish = "manual"
         )
         assert trial_status["trial"] is True
 
-        # Agent still cannot publish the successful hello job
+        # Agent still cannot publish the successful hello job or remove published packages
         http_req(f"{base}/api/v1/jobs/{hello_id}/publish", agent_tok, body={}, expected=403)
+        http_req(f"{base}/api/v1/releases/remove", agent_tok, body={"package": "hello"}, expected=403)
+
+        # Admin publishes hello, inspects /api/v1/releases/detail, then removes it cleanly
+        http_req(f"{base}/api/v1/jobs/{hello_id}/publish", admin_tok, body={}, expected=200)
+        rel_detail = http_req(f"{base}/api/v1/releases/detail", reader_tok, expected=200)
+        assert any(p["pkgbase"] == "hello" for p in rel_detail["packages"]), rel_detail
+        assert len(rel_detail["generations"]) >= 1 and rel_detail["generations"][0]["active"] is True
+        after_rm = http_req(
+            f"{base}/api/v1/releases/remove", admin_tok, body={"package": "hello"}, expected=200
+        )
+        assert not any(p["pkgbase"] == "hello" for p in after_rm["packages"]), after_rm
 
         # Build hello two more times and test GC retention (jobs_per_package = 1)
         for _ in range(2):

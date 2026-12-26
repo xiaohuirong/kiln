@@ -26,9 +26,11 @@ impl App {
                     && t.parse::<u128>().is_ok()
                     && let Ok(id) = i.parse::<i64>()
                 {
-                    ids.push(id);
+                    if id > 0 {
+                        ids.push(id);
+                    }
                     if target.as_ref() == Some(&p) {
-                        current = Some(id)
+                        current = (id > 0).then_some(id);
                     }
                 }
             }
@@ -258,6 +260,234 @@ impl App {
 
     pub fn current_release(&self) -> Result<V> {
         Ok(json!({"current":self.releases()?["current"],"packages":self.active_packages()?}))
+    }
+
+    pub fn release_detail(&self) -> Result<V> {
+        let root = self.state.join("mirror");
+        let current_dir = root.join("current");
+        let current_target = fs::read_link(&current_dir).ok();
+        let active = self.active_packages()?;
+        let url = format!("/mirror/{}/{}/", self.name, self.arch);
+
+        let mut packages = Vec::new();
+        if let Some(map) = active.as_object() {
+            for (pkgbase, entry) in map {
+                let job_id = entry["job"].as_i64();
+                let files: Vec<V> = entry["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| {
+                        let fname = f["file"].as_str().unwrap_or("");
+                        let fpath = current_dir.join(fname);
+                        let sig_exists =
+                            !fname.is_empty() && current_dir.join(format!("{fname}.sig")).is_file();
+                        let mut item = f.clone();
+                        item["present"] = json!(!fname.is_empty() && fpath.is_file());
+                        item["signed"] = json!(sig_exists);
+                        item
+                    })
+                    .collect();
+                packages.push(json!({
+                    "pkgbase": pkgbase,
+                    "job": job_id,
+                    "files": files,
+                }));
+            }
+        }
+
+        let mut mirror_files = Vec::new();
+        let mut total_bytes: u64 = 0;
+        if current_dir.is_dir() {
+            for path in entries(&current_dir)? {
+                let Ok(name) = filename(&path) else { continue };
+                if name.starts_with('.') || path.is_symlink() || !path.is_file() {
+                    continue;
+                }
+                let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+                total_bytes += size;
+                mirror_files.push(json!({
+                    "name": name,
+                    "size": size,
+                    "is_db": name.contains(".db") || name.contains(".files"),
+                    "is_sig": name.ends_with(".sig"),
+                    "is_package": build::package(name),
+                }));
+            }
+        }
+
+        let db = self.db()?;
+        let mut pending_publish = Vec::new();
+        {
+            let mut q = db.prepare(
+                "select id,name,created,finished,artifacts from jobs
+                 where status='success' and published=0 and id not in (select job from trials)
+                 order by id desc limit 30",
+            )?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let artifacts: V =
+                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(json!([]));
+                pending_publish.push(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "created": r.get::<_, i64>(2)?,
+                    "finished": r.get::<_, Option<i64>>(3)?,
+                    "artifacts": artifacts,
+                }));
+            }
+        }
+
+        let mut generations = Vec::new();
+        if root.is_dir() {
+            let mut raw_gens = Vec::new();
+            for p in entries(&root)? {
+                if !p.is_dir() || p.is_symlink() {
+                    continue;
+                }
+                let Ok(name) = filename(&p) else { continue };
+                if let Some((i, t)) = name.split_once('-')
+                    && let (Ok(id), Ok(ts_ns)) = (i.parse::<i64>(), t.parse::<u128>())
+                {
+                    let is_active = current_target.as_ref() == Some(&p);
+                    let meta: V = fs::read(p.join(".kiln-release"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let pkg_count = meta.as_object().map_or(0, |m| m.len());
+                    let gen_bytes: u64 = entries(&p)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|f| !f.is_symlink() && f.is_file())
+                        .filter_map(|f| f.metadata().ok().map(|m| m.len()))
+                        .sum();
+                    let job_name: Option<String> = if id > 0 {
+                        use rusqlite::OptionalExtension;
+                        db.query_row("select name from jobs where id=?", [id], |r| r.get(0))
+                            .optional()
+                            .unwrap_or(None)
+                    } else {
+                        None
+                    };
+                    let job_published: bool = if id > 0 {
+                        use rusqlite::OptionalExtension;
+                        db.query_row("select published from jobs where id=?", [id], |r| r.get(0))
+                            .optional()
+                            .unwrap_or(None)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    raw_gens.push((
+                        ts_ns,
+                        id,
+                        json!({
+                            "id": id,
+                            "timestamp": (ts_ns / 1_000_000_000) as i64,
+                            "active": is_active,
+                            "activatable": id > 0 && job_published && !is_active,
+                            "package": job_name,
+                            "package_count": pkg_count,
+                            "total_bytes": gen_bytes,
+                        }),
+                    ));
+                }
+            }
+            raw_gens.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            generations = raw_gens.into_iter().map(|(_, _, v)| v).collect();
+        }
+
+        let current = self.releases()?["current"].clone();
+        Ok(json!({
+            "repo": self.name,
+            "arch": self.arch,
+            "mirror_url": url,
+            "publish_mode": self.config["publish"].as_str().unwrap_or("auto"),
+            "signing_key": self.config["signing_key"].as_str(),
+            "current": current,
+            "total_bytes": total_bytes,
+            "packages": packages,
+            "pending_publish": pending_publish,
+            "generations": generations,
+            "mirror_files": mirror_files,
+        }))
+    }
+
+    pub fn unpublish_package(&self, pkgbase: &str) -> Result<V> {
+        ensure!(valid(pkgbase), "invalid package name");
+        let _lock = self
+            .publish_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publisher unavailable"))?;
+        let mut current = self.active_packages()?;
+        let removed_entry = current
+            .as_object_mut()
+            .context("invalid release metadata")?
+            .remove(pkgbase)
+            .with_context(|| format!("package {pkgbase} is not published"))?;
+        let removed_job = removed_entry["job"].as_i64();
+        let mut skip_files = std::collections::BTreeSet::<String>::new();
+        for f in removed_entry["files"].as_array().into_iter().flatten() {
+            if let Some(name) = f["file"].as_str() {
+                skip_files.insert(name.to_owned());
+                skip_files.insert(format!("{name}.sig"));
+            }
+        }
+        let base = self.state.join("mirror");
+        let cur_dir = base.join("current");
+        ensure!(cur_dir.is_dir(), "no active release");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let stage = base.join(format!("0-{stamp}.tmp"));
+        let _cleanup = Staging(stage.clone());
+        fs::create_dir(&stage)?;
+        let log = self.service_log(logs::Component::Publisher)?;
+        let mut remaining_pkgs = Vec::new();
+        for p in entries(&cur_dir)? {
+            let n = filename(&p)?;
+            if p.is_symlink() || !p.is_file() || n.starts_with('.') || skip_files.contains(n) {
+                continue;
+            }
+            if self.arch_build()
+                && (n.starts_with(&format!("{}.db", self.name))
+                    || n.starts_with(&format!("{}.files", self.name)))
+            {
+                continue;
+            }
+            fs::copy(&p, stage.join(n))?;
+            if self.arch_build() && build::package(n) {
+                remaining_pkgs.push(n.to_owned());
+            }
+        }
+        if self.arch_build() && !remaining_pkgs.is_empty() {
+            let key = self.config["signing_key"]
+                .as_str()
+                .filter(|k| !k.is_empty())
+                .context("signing_key required")?;
+            let db_file = format!("{}.db.tar.gz", self.name);
+            run(
+                Command::new("repo-add")
+                    .current_dir(&stage)
+                    .args(["-s", "-k", key, &db_file])
+                    .args(&remaining_pkgs),
+                &log,
+            )?;
+            self.validate_release(&stage)?;
+        }
+        fs::write(stage.join(".kiln-release"), current.to_string())?;
+        let release = base.join(format!("0-{stamp}"));
+        fs::rename(&stage, &release)?;
+        self.switch(&release)?;
+        if let Some(job_id) = removed_job {
+            self.db()?
+                .execute("update jobs set published=0 where id=?", [job_id])?;
+        }
+        let _ = self.service_event(
+            logs::Component::Publisher,
+            json!({"event": "unpublish", "package": pkgbase, "job": removed_job}),
+        );
+        self.release_detail()
     }
 
     fn legacy_index_contains(&self, filename: &str) -> Result<bool> {

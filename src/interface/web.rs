@@ -350,6 +350,15 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
         }
         ("GET", ["", "api", "v1", "releases"]) => a.releases()?,
         ("GET", ["", "api", "v1", "releases", "current"]) => a.current_release()?,
+        ("GET", ["", "api", "v1", "releases", "detail"]) => a.release_detail()?,
+        ("POST", ["", "api", "v1", "releases", "remove"]) => {
+            let mut body = String::new();
+            r.as_reader().take(4097).read_to_string(&mut body)?;
+            ensure!(body.len() <= 4096, "body too large");
+            let input: V = serde_json::from_str(&body)?;
+            let pkg = input["package"].as_str().context("missing package")?;
+            a.unpublish_package(pkg)?
+        }
         ("GET", ["", "api", "v1", "recipe-versions", package]) => {
             apps[0].recipe_versions(package)?
         }

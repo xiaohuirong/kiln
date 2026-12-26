@@ -534,6 +534,10 @@ dialog .row{margin-top:16px;justify-content:flex-end}
         <span class="nav-label">总览队列</span>
         <span class="rail-badge" id="navQueueBadge" hidden></span>
       </button>
+      <button id="mirrorTab" type="button" title="发布仓库">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+        <span class="nav-label">发布仓库</span>
+      </button>
       <button id="recipes" type="button" title="配方仓库">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15l2 2 4-4"/></svg>
         <span class="nav-label">配方仓库</span>
@@ -722,6 +726,66 @@ dialog .row{margin-top:16px;justify-content:flex-end}
           </div>
           <p id="matrixEmpty" class="empty-state" hidden>没有匹配的软件包。</p>
         </div>
+      </div>
+
+      <!-- 2b. Published Repository / Mirror Management -->
+      <div id="mirrorPage" hidden>
+        <div class="page-head">
+          <h1 id="mirrorHeading">发布仓库</h1>
+          <span class="row">
+            <button id="copyPacman" class="sm" type="button">复制 pacman.conf</button>
+            <button id="mirrorRefresh" class="sm" type="button">刷新</button>
+          </span>
+        </div>
+        <div class="kpi-grid" id="mirrorKpi"></div>
+        <div class="panel" id="mirrorMetaBar" style="padding:13px 16px"></div>
+
+        <div class="panel" id="mirrorPendingPanel" hidden>
+          <div class="row" style="margin-bottom:10px">
+            <h2 style="margin-right:auto">待发布产物</h2>
+          </div>
+          <div class="table-wrap">
+            <table aria-label="待发布产物">
+              <thead><tr><th>软件包</th><th>产物</th><th>任务</th><th>完成时间</th><th>操作</th></tr></thead>
+              <tbody id="mirrorPendingBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="row" style="margin-bottom:12px">
+            <h2 style="margin-right:auto">当前已发布软件包</h2>
+            <input id="mirrorSearch" type="search" placeholder="搜索已发布包…" aria-label="搜索已发布软件包" style="max-width:260px">
+          </div>
+          <div class="table-wrap">
+            <table aria-label="已发布软件包">
+              <thead><tr><th>软件包</th><th>版本</th><th>大小</th><th>签名</th><th>来源任务</th><th>操作</th></tr></thead>
+              <tbody id="mirrorPkgBody"></tbody>
+            </table>
+          </div>
+          <p id="mirrorPkgEmpty" class="empty-state" hidden>当前架构仓库还没有已发布的软件包。</p>
+        </div>
+
+        <div class="panel">
+          <h2 style="margin-bottom:12px">历史世代与回滚</h2>
+          <div class="table-wrap">
+            <table aria-label="仓库历史世代">
+              <thead><tr><th>世代</th><th>状态</th><th>触发包</th><th>包数量</th><th>总大小</th><th>发布时间</th><th>操作</th></tr></thead>
+              <tbody id="mirrorGenBody"></tbody>
+            </table>
+          </div>
+          <p id="mirrorGenEmpty" class="empty-state" hidden>暂无历史发布世代。</p>
+        </div>
+
+        <details id="mirrorFilesPanel" style="padding:12px 16px;border:1px solid var(--border);border-radius:12px;background:var(--surface)">
+          <summary style="cursor:pointer;font-weight:600;color:var(--text-2)" id="mirrorFilesSummary">镜像目录文件</summary>
+          <div class="table-wrap" style="margin-top:12px">
+            <table aria-label="镜像目录文件">
+              <thead><tr><th>文件名</th><th>类型</th><th>大小</th></tr></thead>
+              <tbody id="mirrorFilesBody"></tbody>
+            </table>
+          </div>
+        </details>
       </div>
 
       <!-- 3. Recipe Repository & Draft Editor -->
@@ -1237,11 +1301,11 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   function setPage(name){
     activePage=name
-    const views={tasks:'buildPage',overview:'overviewPage',recipes:'repo',nodes:'nodePage',batches:'batchesPage',audit:'auditPage'}
-    const btns={tasks:'tasks',overview:'overview',recipes:'recipes',nodes:'nodes',batches:'batchesTab'}
+    const views={tasks:'buildPage',overview:'overviewPage',mirror:'mirrorPage',recipes:'repo',nodes:'nodePage',batches:'batchesPage',audit:'auditPage'}
+    const btns={tasks:'tasks',overview:'overview',mirror:'mirrorTab',recipes:'recipes',nodes:'nodes',batches:'batchesTab'}
     for(const [k,vid] of Object.entries(views))$(vid).hidden=k!==name
     for(const [k,bid] of Object.entries(btns))$(bid).classList.toggle('chosen',k===name)
-    const showArch=name==='tasks'&&targets.length>1
+    const showArch=(name==='tasks'||name==='mirror')&&targets.length>1
     $('architectures').hidden=!showArch
     updateMeta()
     syncHash()
@@ -1977,6 +2041,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     const wanted=activePage||'tasks'
     setPage(wanted)
     if(wanted==='overview')await showOverview()
+    else if(wanted==='mirror')await showMirror()
     else if(wanted==='nodes')await showNodes()
     else if(wanted==='batches')await showBatches()
     else if(wanted==='recipes'){await loadRepository();if(buildPackage&&names.includes(buildPackage))await openRecipe(buildPackage);else if(names[0])await openRecipe(names[0])}
@@ -1994,6 +2059,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   }
   $('manualRefresh').onclick=guard(async()=>{
     if(activePage==='overview')await showOverview()
+    else if(activePage==='mirror')await showMirror()
     else if(activePage==='nodes')await showNodes()
     else if(activePage==='batches')await showBatches()
     else await refresh()
@@ -2003,8 +2069,183 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     if($('pages').hidden)return
     if(activePage==='nodes')showNodes().catch(e=>show('err',e.message))
     else if(activePage==='overview')showOverview().catch(e=>show('err',e.message))
+    else if(activePage==='mirror')showMirror().catch(e=>show('err',e.message))
     else if(activePage==='tasks')refresh().catch(e=>show('err',e.message))
   },2500)
+
+  // Published Repository / Mirror Management
+  let mirrorData=null
+  function renderMirror(){
+    if(!mirrorData)return
+    const d=mirrorData
+    const mBase=mirrorRoot+'mirror/'+d.repo+'/'+d.arch+'/'
+    show('mirrorHeading',d.repo+' / '+d.arch+' 发布仓库')
+    const pkgs=d.packages||[],pending=d.pending_publish||[],gens=d.generations||[],mfiles=d.mirror_files||[]
+    const totalArtifacts=pkgs.reduce((acc,p)=>acc+(p.files?.length||0),0)
+    const kpis=[
+      ['已发布包',totalArtifacts,'ok'],
+      ['待发布任务',pending.length,pending.length?'run':''],
+      ['仓库体积',fmtSize(d.total_bytes),'info'],
+      ['保留世代',gens.length,''],
+    ]
+    $('mirrorKpi').replaceChildren(...kpis.map(([lbl,val,cls])=>{
+      const c=document.createElement('div');c.className='kpi-card '+cls
+      const sm=document.createElement('small');sm.textContent=lbl
+      const st=document.createElement('strong');st.textContent=val
+      c.append(sm,st);return c
+    }))
+    const bar=$('mirrorMetaBar');bar.replaceChildren()
+    const row=document.createElement('div');row.className='row'
+    const fullUrl=new URL(mBase,location.href).href
+    const uPill=document.createElement('a');uPill.className='pill info mono';uPill.href=mBase;uPill.target='_blank';uPill.rel='noopener';uPill.textContent=fullUrl
+    const modePill=document.createElement('span');modePill.className='pill '+(d.publish_mode==='manual'?'warn':'ok')
+    modePill.textContent=d.publish_mode==='manual'?'手动发布':'自动发布'
+    row.append(uPill,modePill)
+    if(d.signing_key){
+      const kPill=document.createElement('span');kPill.className='pill mono';kPill.title=d.signing_key
+      kPill.textContent='GPG '+d.signing_key.slice(-16)
+      row.append(kPill)
+    }
+    bar.append(row)
+
+    $('mirrorPendingPanel').hidden=!pending.length
+    $('mirrorPendingBody').replaceChildren()
+    for(const j of pending){
+      const tr=$('mirrorPendingBody').insertRow()
+      const nc=tr.insertCell();nc.style.fontWeight='600';nc.textContent=j.name
+      const ac=tr.insertCell();ac.className='mono';ac.style.fontSize='12.5px'
+      ac.textContent=(j.artifacts||[]).map(a=>a.pkgname?(a.pkgname+' '+a.pkgver):a.file).join(', ')||'—'
+      const jbtn=document.createElement('button');jbtn.type='button';jbtn.textContent='#'+j.id
+      jbtn.onclick=guard(async()=>{setPage('tasks');choosePackage(j.name,j.id);scrollToJob=j.id;await refresh()})
+      tr.insertCell().append(jbtn)
+      const tm=document.createElement('time');tm.textContent=j.finished?new Date(j.finished*1000).toLocaleString():'—'
+      tr.insertCell().append(tm)
+      const act=tr.insertCell()
+      if(admin){
+        const pb=document.createElement('button');pb.type='button';pb.className='sm primary';pb.textContent='发布'
+        pb.onclick=guard(async()=>{
+          if(!confirm('确认将 #'+j.id+' ('+j.name+') 发布到 '+d.repo+'/'+d.arch+'？'))return
+          pb.disabled=true;pb.textContent='发布中…'
+          await api('jobs/'+j.id+'/publish',{})
+          await showMirror()
+        })
+        act.append(pb)
+      }else{
+        act.textContent='—'
+      }
+    }
+
+    const q=$('mirrorSearch').value.trim().toLowerCase()
+    const rows=[]
+    for(const p of pkgs){
+      for(const f of p.files||[]){
+        const name=f.pkgname||f.file||p.pkgbase
+        if(q&&![name,p.pkgbase,f.file,f.pkgver||''].join(' ').toLowerCase().includes(q))continue
+        rows.push({pkgbase:p.pkgbase,job:p.job,f})
+      }
+    }
+    rows.sort((a,b)=>(a.f.pkgname||a.pkgbase).localeCompare(b.f.pkgname||b.pkgbase))
+    $('mirrorPkgBody').replaceChildren()
+    $('mirrorPkgEmpty').hidden=rows.length>0
+    for(const {pkgbase,job,f} of rows){
+      const tr=$('mirrorPkgBody').insertRow()
+      const c0=tr.insertCell()
+      const strong=document.createElement('span');strong.style.fontWeight='600';strong.textContent=f.pkgname||f.file
+      c0.append(strong)
+      if(f.pkgname&&f.pkgname!==pkgbase){
+        const sm=document.createElement('small');sm.style.display='block';sm.textContent='pkgbase: '+pkgbase
+        c0.append(sm)
+      }
+      const vc=tr.insertCell();vc.className='mono';vc.textContent=f.pkgver||'—'
+      const sc=tr.insertCell();sc.className='mono';sc.textContent=fmtSize(f.size)
+      const sigc=tr.insertCell()
+      const sigTag=document.createElement('span');sigTag.className='pill '+(f.signed?'ok':f.present?'info':'bad')
+      sigTag.textContent=f.signed?'已签名':f.present?'未签名':'文件缺失'
+      sigc.append(sigTag)
+      const jc=tr.insertCell()
+      if(job){
+        const jb=document.createElement('button');jb.type='button';jb.textContent='#'+job
+        jb.onclick=guard(async()=>{setPage('tasks');choosePackage(pkgbase,job);scrollToJob=job;await refresh()})
+        jc.append(jb)
+      }else{jc.textContent='—'}
+      const ac=tr.insertCell(),arow=document.createElement('span');arow.className='row'
+      if(f.present){
+        const dl=document.createElement('a');dl.href=mBase+encodeURIComponent(f.file);dl.textContent='下载'
+        arow.append(dl)
+        if(f.signed){
+          const sg=document.createElement('a');sg.href=mBase+encodeURIComponent(f.file+'.sig');sg.textContent='.sig'
+          arow.append(sg)
+        }
+      }
+      if(admin){
+        const rm=document.createElement('button');rm.type='button';rm.className='sm danger';rm.textContent='移除'
+        rm.onclick=guard(async()=>{
+          if(!confirm('确认从 '+d.repo+'/'+d.arch+' 仓库中移除 '+pkgbase+'（及其全部子包）？'))return
+          rm.disabled=true
+          mirrorData=await api('releases/remove',{package:pkgbase})
+          renderMirror()
+        })
+        arow.append(rm)
+      }
+      ac.append(arow)
+    }
+
+    $('mirrorGenBody').replaceChildren()
+    $('mirrorGenEmpty').hidden=gens.length>0
+    for(const g of gens){
+      const tr=$('mirrorGenBody').insertRow()
+      const gc=tr.insertCell();gc.className='mono';gc.style.fontWeight='600'
+      gc.textContent=g.id>0?'#'+g.id:'移除操作'
+      const st=tr.insertCell()
+      const sp=document.createElement('span');sp.className='pill '+(g.active?'ok':'')
+      sp.textContent=g.active?'当前线上':'历史快照'
+      st.append(sp)
+      tr.insertCell().textContent=g.package||'—'
+      tr.insertCell().textContent=g.package_count+' 个'
+      const sz=tr.insertCell();sz.className='mono';sz.textContent=fmtSize(g.total_bytes)
+      const tm=document.createElement('time');tm.textContent=g.timestamp?new Date(g.timestamp*1000).toLocaleString():'—'
+      tr.insertCell().append(tm)
+      const ac=tr.insertCell()
+      if(admin&&g.activatable){
+        const rb=document.createElement('button');rb.type='button';rb.className='sm';rb.textContent='回滚到此世代'
+        rb.onclick=guard(async()=>{
+          if(!confirm('确认将 '+d.repo+'/'+d.arch+' 整个仓库切换到世代 #'+g.id+'？'))return
+          rb.disabled=true
+          await api('releases/'+g.id+'/activate',{})
+          await showMirror()
+        })
+        ac.append(rb)
+      }else{
+        ac.textContent=g.active?'当前':'—'
+      }
+    }
+
+    show('mirrorFilesSummary','镜像目录文件（'+mfiles.length+'）')
+    $('mirrorFilesBody').replaceChildren()
+    for(const mf of mfiles){
+      const tr=$('mirrorFilesBody').insertRow()
+      const a=document.createElement('a');a.className='mono';a.href=mBase+encodeURIComponent(mf.name);a.textContent=mf.name
+      tr.insertCell().append(a)
+      const kind=mf.is_db?'数据库索引':mf.is_sig?'GPG 签名':mf.is_package?'软件包':'文件'
+      tr.insertCell().textContent=kind
+      const sz=tr.insertCell();sz.className='mono';sz.textContent=fmtSize(mf.size)
+    }
+  }
+  async function showMirror(){
+    mirrorData=await api('releases/detail')
+    renderMirror()
+  }
+  $('mirrorTab').onclick=guard(async()=>{setPage('mirror');await showMirror()})
+  $('mirrorRefresh').onclick=guard(showMirror)
+  $('mirrorSearch').oninput=renderMirror
+  $('copyPacman').onclick=guard(async()=>{
+    const repo=mirrorData?.repo||repoName
+    const baseHref=new URL(mirrorRoot+'mirror/'+repo+'/',location.href).href
+    const snippet='['+repo+']\nSigLevel = Required DatabaseOptional\nServer = '+baseHref+'$arch\n'
+    await navigator.clipboard?.writeText(snippet)
+    show('copyPacman','已复制')
+    setTimeout(()=>show('copyPacman','复制 pacman.conf'),1400)
+  })
 
   // Recipe Editor, Syntax Highlighting & Git History / Diff
   const code=$('code'),codeHighlight=$('codeHighlight'),codeGutter=$('codeGutter')
@@ -2446,7 +2687,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     if(e.key==='['){e.preventDefault();toggleRail();return}
     if(e.key==='/'){
       e.preventDefault()
-      const target=activePage==='tasks'?$('packageSearch'):activePage==='recipes'?$('search'):activePage==='overview'?$('matrixSearch'):activePage==='audit'?$('auditSearch'):null
+      const target=activePage==='tasks'?$('packageSearch'):activePage==='recipes'?$('search'):activePage==='overview'?$('matrixSearch'):activePage==='mirror'?$('mirrorSearch'):activePage==='audit'?$('auditSearch'):null
       target?.focus()
     }
   }
