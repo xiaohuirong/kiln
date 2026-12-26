@@ -1,5 +1,6 @@
 use super::*;
 
+mod agent;
 mod cli;
 mod client;
 mod display;
@@ -38,18 +39,26 @@ fn package_name(name: &str) -> bool {
     name.len() <= 255 && valid(name) && build::package(name)
 }
 
-fn recipe_path(path: &str) -> bool {
+fn entrypoint_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
+        && !path.starts_with('/')
         && !path.chars().any(|c| c.is_control() || c == '\\')
         && path
             .split('/')
             .all(|part| !part.is_empty() && !matches!(part, "." | ".." | ".git"))
-        && !matches!(path.split('/').next(), Some("PKGBUILD" | "pkg" | "src"))
 }
 
-fn recipe_file(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata)> {
-    ensure!(recipe_path(name), "invalid recipe input path {name:?}");
+fn recipe_path(path: &str) -> bool {
+    entrypoint_path(path) && !matches!(path.split('/').next(), Some("PKGBUILD" | "pkg" | "src"))
+}
+
+fn input_file_for_kind(root: &Path, name: &str, kind: &str) -> Result<(PathBuf, fs::Metadata)> {
+    if kind == "arch-pkg" {
+        ensure!(recipe_path(name), "invalid recipe input path {name:?}");
+    } else {
+        ensure!(entrypoint_path(name), "invalid input file path {name:?}");
+    }
     let mut path = root.to_owned();
     let mut parts = name.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -69,7 +78,11 @@ fn recipe_file(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata)> {
             "recipe input parent must be a directory: {name:?}"
         );
     }
-    unreachable!("recipe path has at least one component")
+    unreachable!("input path has at least one component")
+}
+
+fn recipe_file(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata)> {
+    input_file_for_kind(root, name, "arch-pkg")
 }
 
 fn staged_recipe_files(root: &Path) -> Result<Vec<String>> {
@@ -119,18 +132,21 @@ fn http_url(url: &str) -> bool {
             .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
 }
 
-fn configured_key(config: &V) -> Result<String> {
-    let key = match (config.get("key"), config.get("key_file")) {
-        (Some(_), Some(_)) => bail!("specify only one of key or key_file"),
-        (Some(key), None) => key.as_str().context("key must be a string")?.to_owned(),
+fn configured_key_pair(config: &V, key_field: &str, file_field: &str) -> Result<String> {
+    let key = match (config.get(key_field), config.get(file_field)) {
+        (Some(_), Some(_)) => bail!("specify only one of {key_field} or {file_field}"),
+        (Some(key), None) => key
+            .as_str()
+            .with_context(|| format!("{key_field} must be a string"))?
+            .to_owned(),
         (None, Some(_)) => {
-            let path = config_path(config, "key_file")?;
+            let path = config_path(config, file_field)?;
             fs::read_to_string(path)
                 .with_context(|| format!("reading key file {}", path.display()))?
                 .trim_end_matches(['\r', '\n'])
                 .to_owned()
         }
-        (None, None) => bail!("specify key or key_file"),
+        (None, None) => bail!("specify {key_field} or {file_field}"),
     };
     ensure!(
         key.len() >= 32
@@ -143,6 +159,25 @@ fn configured_key(config: &V) -> Result<String> {
     Ok(key)
 }
 
+fn configured_key(config: &V) -> Result<String> {
+    configured_key_pair(config, "key", "key_file")
+}
+
+fn resolve_relative_key_file(config: &mut V, config_file: &Path, field: &str) -> Result<()> {
+    if config.get(field).is_some() {
+        let key_file = config_path(config, field)?;
+        if key_file.is_relative() {
+            config[field] = json!(
+                config_file
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(key_file)
+            );
+        }
+    }
+    Ok(())
+}
+
 fn config_path<'a>(value: &'a V, field: &str) -> Result<&'a Path> {
     let path = Path::new(
         value[field]
@@ -151,6 +186,22 @@ fn config_path<'a>(value: &'a V, field: &str) -> Result<&'a Path> {
     );
     ensure!(!path.as_os_str().is_empty(), "missing {field}");
     Ok(path)
+}
+
+fn parse_labels(value: &V) -> Result<Vec<String>> {
+    let list = value
+        .as_array()
+        .filter(|arr| arr.len() <= 32)
+        .context("labels must be an array of at most 32 strings")?;
+    let mut set = std::collections::BTreeSet::new();
+    for item in list {
+        let label = item
+            .as_str()
+            .filter(|s| valid(s) && s.len() <= 64)
+            .context("invalid label")?;
+        set.insert(label.to_owned());
+    }
+    Ok(set.into_iter().collect())
 }
 
 struct Temporary(PathBuf);
@@ -192,8 +243,11 @@ pub fn main() -> Result<()> {
     let config = take_config(&mut args)?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     if matches!(args.as_slice(), ["--help" | "-h"] | [_, "--help" | "-h"]) {
-        println!("kilnd [-c FILE] [serve | worker | worker-status] | keygen FILE");
+        println!(
+            "kilnd [-c FILE] [serve | worker | worker-status | agent | doctor | gc] | keygen FILE"
+        );
         println!("Default server config: /etc/kiln-builder/server.toml");
+        println!("Default worker/agent config: /etc/kiln-builder/worker.toml");
         return Ok(());
     }
     let selected = |positional: Option<&str>, default: &str| -> Result<PathBuf> {
@@ -208,10 +262,13 @@ pub fn main() -> Result<()> {
     match args.as_slice() {
         ["native-build"] if config.is_none() => native::build(false),
         ["native-build-aarch64"] if config.is_none() => native::build(true),
-        [] | ["serve", ..] if args.len() <= 2 => server::serve(read_config(&selected(
-            args.get(1).copied(),
-            "/etc/kiln-builder/server.toml",
-        )?)?),
+        [] | ["serve", ..] if args.len() <= 2 => {
+            let path = selected(args.get(1).copied(), "/etc/kiln-builder/server.toml")?;
+            let mut cfg = read_config(&path)?;
+            resolve_relative_key_file(&mut cfg, &path, "key_file")?;
+            resolve_relative_key_file(&mut cfg, &path, "worker_key_file")?;
+            server::serve(cfg)
+        }
         ["worker", ..] if args.len() <= 2 => remote::worker(read_config(&selected(
             args.get(1).copied(),
             "/etc/kiln-builder/worker.toml",
@@ -222,6 +279,79 @@ pub fn main() -> Result<()> {
                 "/etc/kiln-builder/worker.toml",
             )?)?;
             println!("{}", remote::status(&config)?);
+            Ok(())
+        }
+        ["agent", ..] if args.len() <= 2 => {
+            let path = selected(args.get(1).copied(), "/etc/kiln-builder/worker.toml")?;
+            let mut cfg = read_config(&path)?;
+            resolve_relative_key_file(&mut cfg, &path, "key_file")?;
+            agent::run(cfg)
+        }
+        ["doctor", rest @ ..] => {
+            let mut is_worker = false;
+            let mut as_json = false;
+            let mut positional = None;
+            for arg in rest {
+                match *arg {
+                    "--worker" => is_worker = true,
+                    "--json" => as_json = true,
+                    other if !other.starts_with('-') => {
+                        ensure!(positional.is_none(), "unexpected argument {other}");
+                        positional = Some(other);
+                    }
+                    other => bail!("unknown doctor flag {other}"),
+                }
+            }
+            let default = if is_worker {
+                "/etc/kiln-builder/worker.toml"
+            } else {
+                "/etc/kiln-builder/server.toml"
+            };
+            let cfg = read_config(&selected(positional, default)?)?;
+            let report = config::doctor_builder(&cfg, is_worker);
+            config::print_doctor(&report, as_json)?;
+            ensure!(report["ok"] == true, "doctor found issues");
+            Ok(())
+        }
+        ["gc", rest @ ..] => {
+            let mut dry_run = false;
+            let mut keep_jobs: Option<usize> = None;
+            let mut blobs_days: Option<u64> = None;
+            let mut positional = None;
+            let mut iter = rest.iter().copied();
+            while let Some(arg) = iter.next() {
+                match arg {
+                    "--dry-run" => dry_run = true,
+                    "--keep-jobs" => {
+                        let val = iter.next().context("expected a number after --keep-jobs")?;
+                        keep_jobs = Some(val.parse().context("invalid --keep-jobs")?);
+                    }
+                    "--blobs-days" => {
+                        let val = iter
+                            .next()
+                            .context("expected a number after --blobs-days")?;
+                        blobs_days = Some(val.parse().context("invalid --blobs-days")?);
+                    }
+                    other if !other.starts_with('-') => {
+                        ensure!(positional.is_none(), "unexpected argument {other}");
+                        positional = Some(other);
+                    }
+                    other => bail!("unknown gc flag {other}"),
+                }
+            }
+            let cfg = read_config(&selected(positional, "/etc/kiln-builder/server.toml")?)?;
+            config::validate_builder_server_config(&cfg)?;
+            let storage = config_path(&cfg, "storage")?;
+            let db_path = cfg["database"]
+                .as_str()
+                .map_or_else(|| storage.join("builder.db"), PathBuf::from);
+            let keep = keep_jobs.unwrap_or_else(|| {
+                cfg["retention"]["jobs_per_package"].as_u64().unwrap_or(100) as usize
+            });
+            let days =
+                blobs_days.unwrap_or_else(|| cfg["retention"]["blobs_days"].as_u64().unwrap_or(14));
+            let report = gc::gc_builder_storage(storage, &db_path, keep, days, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         ["keygen", path] if config.is_none() => {
@@ -240,7 +370,9 @@ pub fn main() -> Result<()> {
             )?;
             Ok(())
         }
-        _ => bail!("kilnd [-c FILE] [serve | worker | worker-status] | keygen FILE"),
+        _ => bail!(
+            "kilnd [-c FILE] [serve | worker | worker-status | agent | doctor | gc] | keygen FILE"
+        ),
     }
 }
 
@@ -258,6 +390,12 @@ pub fn validate_client(config: &V) -> Result<()> {
             "invalid builder recipe_path"
         );
     }
+    if let Some(labels) = config.get("labels") {
+        parse_labels(labels)?;
+    }
+    if let Some(kind) = config.get("kind") {
+        ensure!(kind.as_str().is_some_and(valid), "invalid builder kind");
+    }
     Ok(())
 }
 
@@ -274,7 +412,8 @@ impl App {
             .collect::<Vec<_>>();
         let sample = matching.iter().find_map(|worker| {
             let state = &worker["status"];
-            (state["online"] == true && state["blocked"].is_null()).then_some(state)
+            (worker["paused"] != true && state["online"] == true && state["blocked"].is_null())
+                .then_some(state)
         });
         let mut result = sample.cloned().unwrap_or_else(
             || json!({"online":false,"error":"no available Worker for this architecture"}),
@@ -311,6 +450,12 @@ impl App {
             dependencies.push(client.file_dependency(&dep)?);
         }
         let mut spec = json!({"arch":self.arch,"profile":profile,"timeout_seconds":timeout,"dependencies":dependencies});
+        if let Some(labels) = config.get("labels") {
+            spec["labels"] = labels.clone();
+        }
+        if let Some(kind) = config["kind"].as_str() {
+            spec["kind"] = json!(kind);
+        }
         if let Some(pins) = input.get("git_sources") {
             spec["git_sources"] = pins.clone();
             spec["expected_version"] = input["version"].clone();

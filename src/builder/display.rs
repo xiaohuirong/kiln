@@ -5,6 +5,8 @@ pub(super) enum View {
     Workers,
     List,
     Job,
+    Diagnosis,
+    Gc,
 }
 
 impl View {
@@ -24,6 +26,8 @@ impl View {
             Self::Workers => workers(&mut out, &data)?,
             Self::List => jobs(&mut out, &data)?,
             Self::Job => job(&mut out, &data)?,
+            Self::Diagnosis => diagnosis_view(&mut out, &data)?,
+            Self::Gc => gc_view(&mut out, &data)?,
         }
         Ok(())
     }
@@ -36,8 +40,19 @@ fn cell(value: &V) -> String {
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect(),
         V::Number(value) => value.to_string(),
+        V::Bool(b) => b.to_string(),
         _ => "-".into(),
     }
+}
+
+fn list_cell(value: &V) -> String {
+    value
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .map_or_else(
+            || "-".into(),
+            |items| items.iter().map(cell).collect::<Vec<_>>().join(", "),
+        )
 }
 
 fn table<const N: usize>(
@@ -131,8 +146,11 @@ fn workers(out: &mut impl Write, data: &V) -> Result<()> {
     let mut rows = Vec::new();
     for worker in workers {
         let status = &worker["status"];
-        let state = if status["online"] != true {
+        let online = status["online"] == true || worker["online"] == true;
+        let state = if !online {
             "offline"
+        } else if worker["paused"] == true {
+            "paused"
         } else if !status["blocked"].is_null() {
             "blocked"
         } else if status["busy"] == true {
@@ -147,17 +165,21 @@ fn workers(out: &mut impl Write, data: &V) -> Result<()> {
         {
             notes.push([cell(&worker["id"]), cell(detail)]);
         }
-        let profiles = worker["profiles"]
-            .as_array()
-            .filter(|profiles| !profiles.is_empty())
-            .map_or_else(
-                || "-".into(),
-                |profiles| profiles.iter().map(cell).collect::<Vec<_>>().join(", "),
-            );
+        let mode = worker["mode"].as_str().unwrap_or("socket").to_owned();
+        let kinds = worker
+            .get("kinds")
+            .map(list_cell)
+            .filter(|s| s != "-")
+            .unwrap_or_else(|| "arch-pkg".into());
+        let labels = list_cell(&worker["labels"]);
+        let profiles = list_cell(&worker["profiles"]);
         rows.push([
             cell(&worker["id"]),
+            mode,
             cell(&worker["arch"]),
             state.into(),
+            kinds,
+            labels,
             status["load"]
                 .as_f64()
                 .map_or_else(|| "-".into(), |load| format!("{load:.2}")),
@@ -171,7 +193,9 @@ fn workers(out: &mut impl Write, data: &V) -> Result<()> {
     }
     table(
         out,
-        ["WORKER", "ARCH", "STATE", "LOAD", "FREE MEM", "PROFILES"],
+        [
+            "WORKER", "MODE", "ARCH", "STATE", "KINDS", "LABELS", "LOAD", "FREE MEM", "PROFILES",
+        ],
         &rows,
     )?;
     if !notes.is_empty() {
@@ -191,9 +215,11 @@ fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
     let rows = jobs
         .iter()
         .map(|job| {
+            let kind = job["kind"].as_str().unwrap_or("arch-pkg").to_owned();
             [
                 cell(&job["id"]),
                 cell(&job["status"]),
+                kind,
                 cell(&job["arch"]),
                 cell(&job["worker"]),
                 age(job, now),
@@ -203,7 +229,7 @@ fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
         .collect::<Vec<_>>();
     table(
         out,
-        ["ID", "STATUS", "ARCH", "WORKER", "AGE", "DURATION"],
+        ["ID", "STATUS", "KIND", "ARCH", "WORKER", "AGE", "DURATION"],
         &rows,
     )?;
     if let Some(before) = data["next_before"].as_u64() {
@@ -214,15 +240,24 @@ fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
 
 fn job(out: &mut impl Write, job: &V) -> Result<()> {
     let now = now();
+    let kind = job["kind"].as_str().unwrap_or("arch-pkg").to_owned();
     let mut rows = vec![
         ["ID".into(), cell(&job["id"])],
         ["Status".into(), cell(&job["status"])],
+        ["Kind".into(), kind],
         ["Architecture".into(), cell(&job["arch"])],
         ["Profile".into(), cell(&job["profile"])],
         ["Worker".into(), cell(&job["worker"])],
         ["Age".into(), age(job, now)],
         ["Duration".into(), elapsed(job, now)],
     ];
+    let labels = list_cell(&job["labels"]);
+    if labels != "-" {
+        rows.push(["Labels".into(), labels]);
+    }
+    if job["retries"].as_u64().unwrap_or(0) > 0 {
+        rows.push(["Retries".into(), cell(&job["retries"])]);
+    }
     if job["error"].as_str().is_some_and(|error| !error.is_empty()) {
         rows.push(["Error".into(), cell(&job["error"])]);
     }
@@ -244,6 +279,59 @@ fn job(out: &mut impl Write, job: &V) -> Result<()> {
         writeln!(out)?;
         table(out, ["ARTIFACT", "SIZE", "DOWNLOAD URL"], &files)?;
     }
+    Ok(())
+}
+
+fn diagnosis_view(out: &mut impl Write, data: &V) -> Result<()> {
+    let analysis = &data["analysis"];
+    let mut rows = vec![
+        ["Job".into(), cell(&data["id"])],
+        ["Status".into(), cell(&data["status"])],
+        ["Category".into(), cell(&analysis["category"])],
+        ["Stage".into(), cell(&analysis["stage"])],
+        ["Summary".into(), cell(&analysis["summary"])],
+    ];
+    let missing = list_cell(&analysis["missing_dependencies"]);
+    if missing != "-" {
+        rows.push(["Missing Deps".into(), missing]);
+    }
+    let failed_files = list_cell(&analysis["failed_files"]);
+    if failed_files != "-" {
+        rows.push(["Failed Files".into(), failed_files]);
+    }
+    table(out, ["FIELD", "VALUE"], &rows)?;
+    if let Some(actions) = analysis["suggested_actions"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        writeln!(out, "\nSuggested actions:")?;
+        for action in actions {
+            writeln!(out, "  - {}", cell(action))?;
+        }
+    }
+    if let Some(excerpt) = analysis["error_excerpt"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        writeln!(out, "\nError excerpt:\n{excerpt}")?;
+    }
+    Ok(())
+}
+
+fn gc_view(out: &mut impl Write, data: &V) -> Result<()> {
+    let removed_jobs = data["removed_jobs"]
+        .as_array()
+        .map_or(0, std::vec::Vec::len);
+    let removed_blobs = data["removed_blobs"]
+        .as_array()
+        .map_or(0, std::vec::Vec::len);
+    let rows = [
+        ["Dry Run".into(), cell(&data["dry_run"])],
+        ["Freed".into(), size(data["freed_bytes"].as_u64())],
+        ["Removed Jobs".into(), removed_jobs.to_string()],
+        ["Removed Blobs".into(), removed_blobs.to_string()],
+    ];
+    table(out, ["FIELD", "VALUE"], &rows)?;
     Ok(())
 }
 
@@ -276,6 +364,50 @@ mod tests {
         assert!(output.contains("offline"));
         assert!(output.contains("connection lost [0m retrying"));
         assert!(!output.contains('\u{1b}'));
+        Ok(())
+    }
+
+    #[test]
+    fn renders_remote_workers_and_diagnosis_cleanly() -> Result<()> {
+        let w = json!({"workers":[{
+            "id":"arm-agent",
+            "mode":"remote",
+            "arch":"aarch64",
+            "kinds":["arch-pkg","image"],
+            "labels":["native","kvm"],
+            "paused":true,
+            "online":true,
+            "profiles":["extra-aarch64"],
+            "status":{"online":true,"load":0.42,"available":4096}
+        }]});
+        let mut out = Vec::new();
+        workers(&mut out, &w)?;
+        let text = String::from_utf8(out)?;
+        assert!(text.starts_with("WORKER"));
+        assert!(text.contains("remote"));
+        assert!(text.contains("paused"));
+        assert!(text.contains("arch-pkg, image"));
+        assert!(text.contains("native, kvm"));
+
+        let diag = json!({
+            "id": 9,
+            "status": "failed",
+            "analysis": {
+                "category": "DEPENDENCY_MISSING",
+                "stage": "deps",
+                "summary": "Missing dependencies: foo-devel",
+                "missing_dependencies": ["foo-devel"],
+                "failed_files": [],
+                "suggested_actions": ["Add foo-devel"],
+                "error_excerpt": "error: target not found: foo-devel"
+            }
+        });
+        let mut out2 = Vec::new();
+        diagnosis_view(&mut out2, &diag)?;
+        let text2 = String::from_utf8(out2)?;
+        assert!(text2.contains("DEPENDENCY_MISSING"));
+        assert!(text2.contains("foo-devel"));
+        assert!(text2.contains("Suggested actions:"));
         Ok(())
     }
 }

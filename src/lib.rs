@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 mod builder;
+mod config;
 mod controller;
+mod diagnosis;
+mod gc;
 mod interface;
 mod recipes;
 mod worker;
@@ -29,11 +32,75 @@ struct App {
     source_state: PathBuf,
     config: V,
     token: String,
+    agent: String,
     reader: String,
     arch: String,
     name: String,
     publish_lock: Arc<std::sync::Mutex<()>>,
     source_locks: Arc<source::Locks>,
+}
+
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    ha.iter()
+        .zip(hb.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+pub(crate) fn allowed_artifact_name(name: &str, kind: &str) -> bool {
+    if name.len() > 255 || !valid(name) {
+        return false;
+    }
+    if kind == "arch-pkg" {
+        return build::package(name);
+    }
+    const ALLOWED_EXTS: &[&str] = &[
+        ".pkg.tar.zst",
+        ".pkg.tar.xz",
+        ".iso",
+        ".qcow2",
+        ".raw",
+        ".raw.zst",
+        ".raw.xz",
+        ".img",
+        ".img.zst",
+        ".img.xz",
+        ".tar.gz",
+        ".tar.zst",
+        ".tar.xz",
+        ".efi",
+        ".vmlinuz",
+        ".sha256",
+        ".sig",
+        ".json",
+        ".bin",
+    ];
+    ALLOWED_EXTS.iter().any(|ext| name.ends_with(ext))
+}
+
+pub(crate) fn artifact_media_type(name: &str) -> &'static str {
+    if name.ends_with(".pkg.tar.zst") {
+        "application/vnd.archlinux.package+zstd"
+    } else if name.ends_with(".pkg.tar.xz") {
+        "application/vnd.archlinux.package+xz"
+    } else if name.ends_with(".iso") {
+        "application/x-iso9660-image"
+    } else if name.ends_with(".qcow2") {
+        "application/x-qemu-disk"
+    } else if name.ends_with(".json") {
+        "application/json"
+    } else if name.ends_with(".sha256") {
+        "text/plain"
+    } else if name.ends_with(".sig") {
+        "application/pgp-signature"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 fn read_config(path: &Path) -> Result<V> {

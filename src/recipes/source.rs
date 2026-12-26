@@ -327,6 +327,7 @@ mod tests {
             state,
             config: json!({"git_url":bare,"git_path":"packages"}),
             token: String::new(),
+            agent: String::new(),
             reader: String::new(),
             arch: "x86_64".into(),
             name: "push-test".into(),

@@ -1,18 +1,67 @@
 # 独立构建器
 
-`kilnd` 是独立构建服务端，`kilnc` 是它的命令行客户端。可以由同一个服务连接多种架构的常驻 Worker，例如原生 x86_64 和本机 QEMU static aarch64。服务负责接单、依赖文件获取、任务历史、日志和产物下载。Worker 在 Arch 构建环境中运行 makepkg，从 PKGBUILD 的 `source` 获取上游源码。Kiln 通过 Builder API 使用该服务，并继续管理配方更新、依赖发现和仓库签名发布。
+`kilnd` 是独立构建服务端，`kilnc` 是它的命令行客户端。同一个服务可以同时调度本地 Unix 套接字 Worker 与跨主机出站拉取式分布式代理（`kilnd agent`），支持多架构（如原生 `x86_64`、QEMU static `aarch64` 或远端 ARM 节点）和多任务类型（`arch-pkg`、`image`、`custom` 等）。服务负责接单、Blob 存储、租约与超时重试、日志流、结构化诊断、产物校验下载以及内置 Web 看板。Kiln 可通过 Builder API 使用该服务，并继续管理配方更新、依赖发现和仓库签名发布。
 
 [OpenAPI 3.1 接口规范](builder-openapi.yaml)
 
 ## 启动服务
 
 1. `cargo build --locked --release` 生成 `target/release/kilnd`、`target/release/kilnc` 和仓库主管理器 `target/release/kiln`。
-2. 用 `kilnd keygen /安全目录/builder.key` 创建新密钥。服务和受信客户端通过文件读取该密钥。对外服务使用 HTTPS 入口，把 `public_url` 设置成客户端可访问的完整服务前缀。
-3. 从 [示例配置](../packaging/kiln-builder.toml) 填写监听地址、存储目录、密钥路径和 Worker 套接字。放到 `/etc/kiln-builder/server.toml` 后执行 `kilnd`，也可用 `kilnd -c ./server.toml` 指定配置。每个 Worker 表对应一个常驻套接字和一个并发槽位，同一架构可以配置多个 Worker。指定 `profiles` 可允许该 Worker 支持的额外 Arch 构建配置。
-4. 独立服务可连接现有 Kiln 常驻 Worker。新 Worker 也可用 `kilnd worker -c worker.toml` 启动，Worker 默认读取 `/etc/kiln-builder/worker.toml`，配置沿用 `socket`、`executor`、`rootfs` 和其他 Worker 选项。服务账号需能访问配置的 Unix 套接字。对使用 sudo 的独立原生 Worker，可在 Worker 配置中设 `native_helper = "/usr/bin/kilnd"`，并在对应 sudoers 规则中授权该路径的 `native-build` 或 `native-build-aarch64` 子命令。
-5. [systemd 单元](../packaging/kiln-builder.service) 和 [服务账号定义](../packaging/kiln-builder.sysusers) 提供部署模板。示例中的 `kiln` 补充组用于访问现有 Worker 套接字。请将实际 Worker 套接字和密钥文件权限配给对应服务账号。
+2. 用 `kilnd keygen /安全目录/builder.key` 创建客户端密钥；若启用分布式 Worker，可另用 `kilnd keygen /安全目录/worker.key` 创建独立的 Worker 密钥（`worker_key_file` / `worker_key`；未配置时回退使用主密钥）。对外服务使用 HTTPS 入口，把 `public_url` 设置成客户端可访问的完整服务前缀。
+3. 从 [示例配置](../packaging/kiln-builder.toml) 填写监听地址、存储目录、密钥路径、Worker 配置以及可选的 `allow_remote_workers`、`lease_seconds`（15–3600，默认 90）、`max_retries`（0–5，默认 1）和 `[retention]`。放到 `/etc/kiln-builder/server.toml` 后执行 `kilnd`，也可用 `kilnd -c ./server.toml` 指定配置。静态套接字 Worker 的每个表对应一个并发槽位，可声明 `profiles`、`kinds`（默认 `["arch-pkg"]`）、`labels` 与 `weight`（1–10000，默认 100）。
+4. 独立服务既可连接本地 Unix 套接字 Worker（`kilnd worker -c worker.toml`），也可接受远端 `kilnd agent -c worker.toml` 出站注册（未配置静态 `[workers]` 时 `allow_remote_workers` 默认为 `true`）。对使用 sudo 的独立原生 Worker，可在 Worker 配置中设 `native_helper = "/usr/bin/kilnd"`，并在 sudoers 规则中授权 `native-build` 或 `native-build-aarch64` 子命令。
+5. 部署前后可用运维子命令自检和清理：
+   - `kilnd doctor [-c FILE] [--worker] [--json]`：校验服务端或 Worker 的配置 Schema、依赖工具、套接字、rootfs、QEMU binfmt 和驱动路径。
+   - `kilnd gc [-c FILE] [--dry-run] [--keep-jobs N] [--blobs-days N]`：清理过期任务目录与超出保留天数的未引用 Blob。
+6. [systemd 单元](../packaging/kiln-builder.service) 和 [服务账号定义](../packaging/kiln-builder.sysusers) 提供部署模板。示例中的 `kiln` 补充组用于访问现有 Worker 套接字。请将实际 Worker 套接字和密钥文件权限配给对应服务账号。
 
-一个密钥授权该服务的提交、取消、日志和产物读取。PKGBUILD 会执行代码，只向受信的构建客户端分发密钥，并使用已经隔离的 Worker 执行构建。URL 依赖由 Builder 服务账号获取，支持 HTTP 和 HTTPS。CLI 和 Kiln 使用相同的 Bearer 认证，密钥通过进程输入交给 HTTP 客户端。镜像代理应允许相应的上传体积。服务还按 `max_upload_bytes` 限制单个依赖文件和 blob，默认 2 GiB。
+主密钥（`key` / `key_file`）授权提交、取消、日志、诊断、Worker 暂停/恢复、GC 和产物读取；Worker 密钥（`worker_key` / `worker_key_file`）仅能调用 Worker 注册、心跳、领单、拉取 Blob、追加日志、上传产物与上报完成接口。任务会执行构建代码，只向受信客户端和隔离 Worker 分发密钥。URL 依赖由服务端（本地套接字模式）或 Agent（分布式模式）获取，支持 HTTP/HTTPS。服务按 `max_upload_bytes` 限制单个上传与产物文件体积，默认 2 GiB。
+
+## 内置 Web 看板
+
+访问 `kilnd` 根路径 `GET /`（或 `/index.html`）可打开内置单页 Web 看板（无需额外前端服务，输入 Builder API 密钥连接）：
+
+- **Jobs 视图**：按状态或关键字筛选任务，查看任务类型（`kind`）、标签、重试次数、实时增量日志（支持搜索高亮、自动跟随与 `.log` 下载）、结构化失败诊断卡片以及带签名的产物下载链接，支持取消运行中任务。
+- **Workers 视图**：展示所有本地套接字与远端 Agent Worker 的架构、模式（`socket`/`remote`）、支持的 `kinds`/`labels`/`profiles`、负载与可用内存，支持一键暂停/恢复接单。
+- **维护操作**：支持亮暗主题切换、GC 试运行（Dry Run）与立即执行 GC。
+
+## 多任务类型与通用产物
+
+除默认的 Arch 打包任务（`kind = "arch-pkg"`）外，`kilnd` 支持任意合法任务类型（例如 `image` 用于构建 `.qcow2`/`.iso` 系统镜像、`custom` 用于自定义脚本或工具链构建）：
+
+- **任务提交字段**：在 `POST /api/v1/jobs` 中可指定 `kind`（默认 `arch-pkg`）、`entrypoint`（相对工作目录的入口路径）、`args`（最多 64 个字符串参数）、`env`（最多 64 个大写环境变量，禁止覆盖 `KILN_*`/`PATH`/`LD_PRELOAD`/`LD_LIBRARY_PATH`/`HOME`）和 `labels`（最多 32 个标签）。非 `arch-pkg` 任务不强制要求 `pkgbuild`，但须至少提供 `files`、`recipe` 或 `entrypoint` 之一，且调度时忽略 `profile`，按 `arch` + `kind` + 全部所需 `labels` 匹配 Worker。
+- **Worker 驱动配置**：在 `worker.toml` 中可配置 `kinds = ["arch-pkg", "image"]`、`labels = ["native", "kvm"]`、`[drivers]`（例如 `image = "/usr/local/bin/kiln-image-driver"`，须为绝对路径）或 `allow_custom_entrypoint = true`（仅允许受信任环境直接执行任务上传的 `entrypoint`）。执行驱动时注入环境变量 `KILN_KIND`、`KILN_ARCH`、`KILN_WORK_DIR`、`KILN_DEPS_DIR`、`KILN_OUT_DIR`、`KILN_ARGS`（JSON 数组）及 `KILN_ENTRYPOINT`（如提供），驱动需将产物写入 `KILN_OUT_DIR`。
+- **通用产物白名单与 `media_type`**：`arch-pkg` 任务继续要求 `.pkg.tar.zst` / `.pkg.tar.xz` 并校验 `.PKGINFO`。非 `arch-pkg` 任务支持 `.qcow2`、`.iso`、`.raw`、`.raw.zst`、`.raw.xz`、`.img`、`.img.zst`、`.img.xz`、`.tar.gz`、`.tar.zst`、`.tar.xz`、`.efi`、`.vmlinuz`、`.sha256`、`.sig`、`.json`、`.bin` 及 `.pkg.tar.{zst,xz}` 等产物，清单记录 `kind` 与 `media_type`（如 `application/x-qemu-disk`、`application/x-iso9660-image`、`application/vnd.archlinux.package+zstd`）。
+
+## 分布式拉取式 Worker（`kilnd agent`）
+
+跨网络或 NAT 后的构建节点无需暴露 SSH 或监听端口，只需出站访问 `kilnd` 的 HTTPS/HTTP API：
+
+~~~toml
+# /etc/kiln-builder/worker.toml
+id = "arm-box-1"
+arch = "aarch64"
+executor = "devtools"          # sandbox | devtools | qemu-user | driver
+server = "https://build.example.org"
+key_file = "/etc/kiln-builder/worker.key"
+kinds = ["arch-pkg", "image"]
+labels = ["native", "kvm"]
+weight = 100
+heartbeat_seconds = 30
+poll_seconds = 3
+timeout = 1800
+
+[drivers]
+image = "/usr/local/bin/kiln-image-driver"
+~~~
+
+运行 `kilnd agent -c worker.toml` 后，Agent 执行以下生命周期：
+
+1. 启动时调用 `POST /api/v1/worker/register` 注册能力并获取服务端 `lease_seconds`。
+2. 后台线程按 `heartbeat_seconds` 定期调用 `POST /api/v1/worker/heartbeat` 上报资源采样、续约运行中任务租约，并接收暂停状态与取消列表（`cancel_jobs`）。
+3. 主循环在未暂停且未触发 `light` 限流时调用 `POST /api/v1/worker/claim` 领取匹配的任务。
+4. 通过 `GET /api/v1/blobs/{sha256}` 拉取 PKGBUILD/输入文件与本地依赖，流式调用 `POST /api/v1/jobs/{id}/log/append` 推送日志，完成后用 `POST /api/v1/jobs/{id}/artifacts/upload/{name}` 上传产物并调用 `POST /api/v1/jobs/{id}/complete` 触发服务端校验与定稿。
+5. 若 Agent 异常离线导致任务超过 `lease_seconds` 未续约，服务端租约回收线程会按 `max_retries` 自动将任务重新入队（并写入 `[kiln:stage=requeue]` 日志），重试耗尽后标记为 `interrupted`。
 
 ## CLI
 
@@ -34,21 +83,24 @@ kilnc submit --pkgbuild ./packages/demo --arch aarch64 \
   --file scripts/helper.sh \
   --dep ./libfoo-2-1-aarch64.pkg.tar.zst \
   --dep https://mirror.example.org/libbar-1-1-any.pkg.tar.xz
+kilnc submit --kind image --arch x86_64 --entrypoint build.sh --arg --qcow2 --label kvm
 kilnc list
 kilnc --json list
 kilnc status 17
+kilnc diagnose 17
 kilnc attach 17
 kilnc cancel 17
 kilnc download 17 --output ./out
+kilnc gc --dry-run
 ~~~
 
 `kilnc --help` 查看命令总览，`kilnc 命令 --help` 查看该命令的参数和示例。帮助和 `kilnc --version` 可在配置前使用。
 
-`list`、`status`、`cancel`、`workers` 和 `health` 默认显示表格。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
+`list`、`status`、`cancel`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
 
 成功任务的 `kilnc status ID` 显示产物下载链接。可直接用浏览器打开，也可以发给需要下载该产物的人。
 
-`submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地包文件、URL，或者 `包文件名=URL`。可用 `--profile` 指定构建配置，用 `--timeout` 指定超时秒数。`list --before ID` 继续分页，`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个分包，CLI 在写入目标之前检查服务提供的 SHA-256。
+`submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定超时秒数。`list --before ID` 继续分页，`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
 
 `submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
 
@@ -66,20 +118,25 @@ kilnc download 17 --output ./out
 
 | 操作 | 方法与路径 |
 | --- | --- |
+| Web 看板（无认证外壳） | `GET /`、`GET /index.html` |
 | 检查服务和 Worker | `GET /health`、`GET /workers` |
+| 暂停 / 恢复 Worker | `POST /workers/{id}/pause`、`POST /workers/{id}/resume` |
 | 上传一个文件 | `POST /blobs`，请求体为文件字节 |
 | 创建任务 | `POST /jobs`，返回 HTTP 202、任务 ID 和状态 URL |
-| 列表、详情 | `GET /jobs?before=<id>&limit=50`、`GET /jobs/{id}` |
+| 列表、详情、诊断 | `GET /jobs?before=<id>&limit=50`、`GET /jobs/{id}`、`GET /jobs/{id}/diagnosis` |
 | 取消 | `POST /jobs/{id}/cancel` |
 | 日志 | `GET /jobs/{id}/log?offset=0&limit=65536` |
 | 产物清单、下载 | `GET /jobs/{id}/artifacts`、`GET /jobs/{id}/artifacts/{name}` |
 | 浏览器直接下载 | `GET /downloads/{id}/{name}?token=<签名>` |
+| 触发存储 GC | `POST /gc`（可选 JSON：`dry_run`、`keep_jobs`、`blobs_days`） |
+| 远端 Worker 注册、心跳与领单 | `POST /worker/register`、`POST /worker/heartbeat`、`POST /worker/claim`（Worker 密钥） |
+| 远端 Worker 拉取与回传 | `GET /blobs/{sha256}`、`POST /jobs/{id}/log/append`、`POST /jobs/{id}/artifacts/upload/{name}`、`POST /jobs/{id}/complete`（Worker 密钥） |
 
-日志响应包含起始字节偏移、下一偏移和任务状态。客户端从返回的 `next_offset` 继续读。等待构建时，无新内容的日志请求会返回空文本。终态下读到空文本即可关闭跟随。API 错误提供 HTTP 状态码和 `error.code`、`error.message`。任务不存在或产物文件缺失返回 404，终态任务不可取消时返回 409。
+日志响应包含起始字节偏移、下一偏移和任务状态。客户端从返回的 `next_offset` 继续读。等待构建时，无新内容的日志请求会返回空文本。终态下读到空文本即可关闭跟随。`GET /jobs/{id}/diagnosis` 返回 `id`、`status`、`analysis`（`code`/`category`/`stage`/`summary`/`missing_dependencies`/`failed_files`/`error_excerpt`/`suggested_actions`）和 `job`。API 错误提供 HTTP 状态码和 `error.code`、`error.message`。任务不存在或产物文件缺失返回 404，终态任务不可取消或 Worker ID 冲突返回 409。
 
-任务排队后可立即取消。运行中任务先进入 `cancelling`。支持取消协议的新 Worker 收到停止信号后终止构建。旧 Worker 会完成本次执行，Builder 丢弃该任务的返回产物并将任务记录为取消。重启 Builder 后，排队的任务保留，之前正在执行的任务登记为 `interrupted`。
+任务排队后可立即取消。运行中任务先进入 `cancelling`。支持取消协议的套接字 Worker 和通过心跳收到 `cancel_jobs` 的分布式 Agent 会终止构建。旧 Worker 会完成本次执行，Builder 丢弃该任务的返回产物并将任务记录为取消。重启 Builder 后，排队的任务保留，之前正在执行的任务登记为 `interrupted`。
 
-API 先用 Blob 接口上传本地配方文件，再通过 `files` 提交文件在配方目录中的相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。新版 `GET /health` 会在 `features` 中列出 `recipe_files` 和 `git_sources`，客户端在使用新字段前检查对应能力。
+API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。`GET /health` 在 `features` 中列出 `["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc"]`，客户端在使用对应特性前可先检查能力声明。
 
 产物清单的 `url` 包含单个产物的下载签名。持有完整链接即可下载该文件，无需登录或添加 HTTP 认证头。更换服务端密钥后，已有链接失效，可查询任务取得新链接。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
 
@@ -105,6 +162,8 @@ key_file = "/etc/kiln-builder/key"
 # Or replace key_file with key = "..."
 # recipe_source = "demorepo"
 # recipe_path = "packages"
+# labels = ["native"]
+# kind = "arch-pkg"
 ~~~
 
 Kiln 上传准备好的 PKGBUILD 和已锁定的仓库包，可选提交配方 Git 来源。Builder 自己取源码并构建。Kiln 代理日志，转发取消，校验并取回包文件。Kiln 的任务详情把包名和 Builder 任务 ID 记录在 `builder_jobs`。测试可运行 `cargo build --locked && python tests/builder.py`。

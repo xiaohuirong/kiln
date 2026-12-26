@@ -16,7 +16,9 @@ use display::View;
 Examples:
   kilnc workers
   kilnc submit
+  kilnc submit --kind image --entrypoint build.sh --label kvm
   kilnc status 42
+  kilnc diagnose 42
   kilnc --json list
   kilnc help submit"
 )]
@@ -25,7 +27,7 @@ struct Cli {
     #[arg(short, long, global = true, value_name = "FILE", help_heading = "Global options", value_hint = clap::ValueHint::FilePath)]
     config: Option<PathBuf>,
 
-    /// Print JSON for list, status, cancel, workers, and health.
+    /// Print JSON for list, status, cancel, diagnose, gc, workers, and health.
     #[arg(long, global = true, help_heading = "Global options")]
     json: bool,
 
@@ -35,15 +37,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CommandLine {
-    /// Submit a PKGBUILD and print the new job ID.
+    /// Submit a build job (PKGBUILD or custom/image kind) and print the new job ID.
     #[command(after_help = "Examples:
   kilnc submit
   kilnc submit --pkgbuild ./packages/demo --arch aarch64 \\
     --dep ./libfoo-2-1-aarch64.pkg.tar.zst \\
     --dep https://mirror.example.org/libbar-1-1-any.pkg.tar.zst
   kilnc submit --pkgbuild ./PKGBUILD --arch aarch64 \\
-    --source demorepo --revision COMMIT --directory packages/demo")]
-    Submit(SubmitArgs),
+    --source demorepo --revision COMMIT --directory packages/demo
+  kilnc submit --kind image --arch x86_64 --entrypoint build.sh --label kvm")]
+    Submit(Box<SubmitArgs>),
 
     /// Show a job's status, assigned worker, and artifacts.
     #[command(after_help = "Example: kilnc status 42")]
@@ -101,6 +104,22 @@ enum CommandLine {
         artifact: Option<String>,
     },
 
+    /// Analyze a failed or completed job log for structured root causes.
+    #[command(after_help = "Example: kilnc diagnose 42")]
+    Diagnose {
+        /// Job ID returned by submit.
+        #[arg(value_name = "ID", value_parser = value_parser!(i64).range(1..))]
+        id: i64,
+    },
+
+    /// Trigger garbage collection of old jobs and unreferenced blobs on the server.
+    #[command(after_help = "Example: kilnc gc --dry-run")]
+    Gc {
+        /// Preview what would be removed without deleting files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Show worker architectures, availability, and build profiles.
     #[command(after_help = "Example: kilnc -c ./client.toml workers")]
     Workers,
@@ -112,11 +131,27 @@ enum CommandLine {
 
 #[derive(Args)]
 struct SubmitArgs {
-    /// Path to a PKGBUILD or its directory.
-    #[arg(long, value_name = "PATH", default_value = "PKGBUILD", value_hint = clap::ValueHint::AnyPath)]
+    /// Job kind (arch-pkg, image, custom, etc.).
+    #[arg(long, value_name = "KIND", default_value = "arch-pkg")]
+    kind: String,
+
+    /// Path to a PKGBUILD, or root directory for recipe/image inputs.
+    #[arg(long, visible_alias = "dir", value_name = "PATH", default_value = "PKGBUILD", value_hint = clap::ValueHint::AnyPath)]
     pkgbuild: PathBuf,
 
-    /// Include an extra file relative to the PKGBUILD. Repeat for multiple files.
+    /// Relative entrypoint path for non-arch-pkg jobs (e.g. build.sh).
+    #[arg(long, value_name = "PATH")]
+    entrypoint: Option<String>,
+
+    /// Argument passed to a driver or entrypoint. Repeat for multiple arguments.
+    #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+    args: Vec<String>,
+
+    /// Required worker label (e.g. native, kvm). Repeat for multiple labels.
+    #[arg(long = "label", value_name = "LABEL")]
+    labels: Vec<String>,
+
+    /// Include an extra file relative to the PKGBUILD or working directory. Repeat for multiple files.
     #[arg(long = "file", value_name = "PATH")]
     files: Vec<String>,
 
@@ -132,7 +167,7 @@ struct SubmitArgs {
     #[arg(long, value_name = "SECONDS", value_parser = value_parser!(u64).range(1..=86400))]
     timeout: Option<u64>,
 
-    /// Package path, HTTP(S) URL, or NAME=URL. Repeat for multiple packages.
+    /// Package/file path, HTTP(S) URL, or NAME=URL. Repeat for multiple dependencies.
     #[arg(long = "dep", visible_alias = "dependency", value_name = "PACKAGE")]
     dependencies: Vec<String>,
 
@@ -160,12 +195,8 @@ pub fn main() -> Result<()> {
         None => default_client_config()?,
     };
     let mut config = read_config(&path)?;
-    if config.get("key_file").is_some() {
-        let key_file = config_path(&config, "key_file")?;
-        if key_file.is_relative() {
-            config["key_file"] = json!(path.parent().unwrap_or(Path::new(".")).join(key_file));
-        }
-    }
+    config::validate_client_config(&config)?;
+    resolve_relative_key_file(&mut config, &path, "key_file")?;
     run(&Client::from_config(&config)?, command, args.json)
 }
 
@@ -224,13 +255,15 @@ fn run(client: &Client, command: CommandLine, json: bool) -> Result<()> {
         }
         CommandLine::Status { id } => View::Job.print(client.status(id)?, json),
         CommandLine::Cancel { id } => View::Job.print(client.cancel(id)?, json),
+        CommandLine::Diagnose { id } => View::Diagnosis.print(client.diagnose(id)?, json),
+        CommandLine::Gc { dry_run } => View::Gc.print(client.gc(dry_run)?, json),
         CommandLine::Attach { id, offset } => attach(client, id, offset),
         CommandLine::Download {
             id,
             output,
             artifact,
         } => download(client, id, &output, artifact.as_deref()),
-        CommandLine::Submit(args) => submit(client, args),
+        CommandLine::Submit(args) => submit(client, *args),
     }
 }
 
@@ -271,26 +304,23 @@ fn download(client: &Client, id: i64, output: &Path, selected: Option<&str>) -> 
 }
 
 fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
-    let mut pkgbuild = args.pkgbuild;
-    if pkgbuild.is_dir() {
-        pkgbuild.push("PKGBUILD");
+    ensure!(valid(&args.kind), "invalid job kind {}", args.kind);
+    let mut spec = json!({"arch": args.arch});
+    if args.kind != "arch-pkg" {
+        client.require_feature("job_kinds")?;
+        spec["kind"] = json!(args.kind);
     }
-    ensure!(
-        pkgbuild.symlink_metadata()?.is_file(),
-        "PKGBUILD must be a regular file"
-    );
-    let pkgbuild = pkgbuild.canonicalize()?;
-    let root = pkgbuild.parent().context("missing PKGBUILD directory")?;
-    let files = local_sources(&pkgbuild, &args.arch, &args.files, args.source.is_some())?;
-    if !files.is_empty() {
-        client.require_feature("recipe_files")?;
-    }
-    let mut spec = json!({"arch":args.arch});
     if let Some(profile) = args.profile {
         spec["profile"] = json!(profile);
     }
     if let Some(timeout) = args.timeout {
         spec["timeout_seconds"] = json!(timeout);
+    }
+    if !args.labels.is_empty() {
+        spec["labels"] = json!(args.labels);
+    }
+    if !args.args.is_empty() {
+        spec["args"] = json!(args.args);
     }
     if let Some(source) = args.source {
         spec["recipe"] =
@@ -300,19 +330,71 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
     for value in args.dependencies {
         dependencies.push(match url_dependency(&value) {
             Some(dep) => dep,
-            None => client.file_dependency(Path::new(&value))?,
+            None => client.file_dependency_for_kind(Path::new(&value), &args.kind)?,
         });
     }
-    if !files.is_empty() {
-        spec["files"] = json!(
-            files
-                .iter()
-                .map(|name| client.upload_recipe_file(root, name))
-                .collect::<Result<Vec<_>>>()?
-        );
-    }
     spec["dependencies"] = json!(dependencies);
-    println!("{}", client.submit(&pkgbuild, spec)?);
+
+    if args.kind == "arch-pkg" {
+        let mut pkgbuild = args.pkgbuild;
+        if pkgbuild.is_dir() {
+            pkgbuild.push("PKGBUILD");
+        }
+        ensure!(
+            pkgbuild.symlink_metadata()?.is_file(),
+            "PKGBUILD must be a regular file"
+        );
+        let pkgbuild = pkgbuild.canonicalize()?;
+        let root = pkgbuild.parent().context("missing PKGBUILD directory")?;
+        let files = local_sources(
+            &pkgbuild,
+            &args.arch,
+            &args.files,
+            spec.get("recipe").is_some(),
+        )?;
+        if !files.is_empty() {
+            client.require_feature("recipe_files")?;
+            spec["files"] = json!(
+                files
+                    .iter()
+                    .map(|name| client.upload_recipe_file(root, name))
+                    .collect::<Result<Vec<_>>>()?
+            );
+        }
+        println!("{}", client.submit(&pkgbuild, spec)?);
+        return Ok(());
+    }
+
+    // Non-arch-pkg job: no PKGBUILD or bwrap inspection required
+    let root = if args.pkgbuild.is_dir() {
+        args.pkgbuild.canonicalize()?
+    } else {
+        std::env::current_dir()?
+    };
+    let mut upload_set = std::collections::BTreeSet::new();
+    for path in &args.files {
+        input_file_for_kind(&root, path, &args.kind)?;
+        upload_set.insert(path.clone());
+    }
+    if let Some(ep) = &args.entrypoint {
+        ensure!(entrypoint_path(ep), "invalid entrypoint path {ep:?}");
+        spec["entrypoint"] = json!(ep);
+        if input_file_for_kind(&root, ep, &args.kind).is_ok() {
+            upload_set.insert(ep.clone());
+        }
+    }
+    if !upload_set.is_empty() {
+        let mut uploaded = Vec::new();
+        for name in &upload_set {
+            let mut entry = client.upload_input_file(&root, name, &args.kind)?;
+            if args.entrypoint.as_deref() == Some(name.as_str()) {
+                entry["executable"] = json!(true);
+            }
+            uploaded.push(entry);
+        }
+        spec["files"] = json!(uploaded);
+    }
+    println!("{}", client.submit_spec(spec)?);
     Ok(())
 }
 

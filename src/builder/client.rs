@@ -1,24 +1,27 @@
 use super::*;
 
+#[derive(Clone)]
 pub struct Client {
     url: String,
     key: String,
 }
 
 impl Client {
-    pub fn from_config(config: &V) -> Result<Self> {
-        let value = config["url"]
-            .as_str()
-            .context("missing builder URL")?
-            .trim_end_matches('/');
+    pub fn from_url_and_key(url: &str, key: String) -> Result<Self> {
+        let value = url.trim_end_matches('/');
         ensure!(
             http_url(value) && !value.contains(['?', '#']),
             "invalid builder URL"
         );
         Ok(Self {
             url: value.to_owned(),
-            key: configured_key(config)?,
+            key,
         })
+    }
+
+    pub fn from_config(config: &V) -> Result<Self> {
+        let value = config["url"].as_str().context("missing builder URL")?;
+        Self::from_url_and_key(value, configured_key(config)?)
     }
 
     fn request(
@@ -28,9 +31,10 @@ impl Client {
         body: Option<&Path>,
         output: &Path,
         content: &str,
+        extra_headers: &[(&str, &str)],
     ) -> Result<u16> {
         let output = output.canonicalize()?;
-        let timeout = if route == "/api/v1/blobs" || route.contains("/artifacts/") {
+        let timeout = if route.starts_with("/api/v1/blobs") || route.contains("/artifacts/") {
             "1800"
         } else {
             "25"
@@ -60,6 +64,9 @@ impl Client {
             "--url",
             &format!("{}{route}", self.url),
         ]);
+        for (name, val) in extra_headers {
+            curl.args(["--header", &format!("{name}: {val}")]);
+        }
         if let Some(input) = body {
             let absolute = input.canonicalize()?;
             let name = absolute.to_str().context("upload path must be UTF-8")?;
@@ -85,9 +92,16 @@ impl Client {
         Ok(String::from_utf8(result.stdout)?.parse()?)
     }
 
-    fn data(&self, method: &str, route: &str, body: Option<&Path>, content: &str) -> Result<V> {
+    fn data_raw(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&Path>,
+        content: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, V)> {
         let (tmp, _) = Temporary::new(&std::env::temp_dir())?;
-        let status = self.request(method, route, body, &tmp.0, content)?;
+        let status = self.request(method, route, body, &tmp.0, content, extra_headers)?;
         let mut bytes = Vec::new();
         fs::File::open(&tmp.0)?
             .take(8 * MIB + 1)
@@ -95,6 +109,18 @@ impl Client {
         ensure!(bytes.len() as u64 <= 8 * MIB, "builder response too large");
         let response = serde_json::from_slice::<V>(&bytes)
             .with_context(|| format!("invalid builder response (HTTP {status})"))?;
+        Ok((status, response))
+    }
+
+    fn data(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&Path>,
+        content: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<V> {
+        let (status, response) = self.data_raw(method, route, body, content, extra_headers)?;
         ensure!(
             (200..300).contains(&status),
             "builder HTTP {status}: {}",
@@ -106,7 +132,7 @@ impl Client {
     }
 
     pub fn get(&self, route: &str) -> Result<V> {
-        self.data("GET", route, None, "")
+        self.data("GET", route, None, "", &[])
     }
 
     pub fn post(&self, route: &str, body: &V) -> Result<V> {
@@ -117,16 +143,38 @@ impl Client {
             route,
             Some(&tmp.0),
             "Content-Type: application/json",
+            &[],
         )
     }
 
-    fn upload(&self, file: &Path) -> Result<String> {
+    pub fn post_status(&self, route: &str, body: &V) -> Result<(u16, V)> {
+        let (tmp, mut file) = Temporary::new(&std::env::temp_dir())?;
+        serde_json::to_writer(&mut file, body)?;
+        self.data_raw(
+            "POST",
+            route,
+            Some(&tmp.0),
+            "Content-Type: application/json",
+            &[],
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_bytes(&self, bytes: &[u8]) -> Result<String> {
+        let (tmp, mut file) = Temporary::new(&std::env::temp_dir())?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        self.upload(&tmp.0)
+    }
+
+    pub fn upload(&self, file: &Path) -> Result<String> {
         ensure!(file.metadata()?.is_file(), "upload requires a regular file");
         let res = self.data(
             "POST",
             "/api/v1/blobs",
             Some(file),
             "Content-Type: application/octet-stream",
+            &[],
         )?;
         let hash = res["sha256"]
             .as_str()
@@ -135,15 +183,79 @@ impl Client {
         Ok(hash.to_owned())
     }
 
+    pub fn download_blob(&self, sha: &str, target: &Path) -> Result<()> {
+        ensure!(digest(sha), "invalid blob digest");
+        let dir = target.parent().context("missing target parent")?;
+        fs::create_dir_all(dir)?;
+        let (tmp, _) = Temporary::new(dir)?;
+        let route = format!("/api/v1/blobs/{sha}");
+        let status = self.request("GET", &route, None, &tmp.0, "", &[])?;
+        ensure!(status == 200, "blob download failed (HTTP {status})");
+        ensure!(build::checksum(&tmp.0)? == sha, "blob checksum mismatch");
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+        fs::hard_link(&tmp.0, target)?;
+        Ok(())
+    }
+
+    pub fn append_log(&self, job_id: i64, worker_id: &str, bytes: &[u8]) -> Result<V> {
+        let (tmp, mut file) = Temporary::new(&std::env::temp_dir())?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        self.data(
+            "POST",
+            &format!("/api/v1/jobs/{job_id}/log/append"),
+            Some(&tmp.0),
+            "Content-Type: application/octet-stream",
+            &[("X-Worker-Id", worker_id)],
+        )
+    }
+
+    pub fn upload_artifact(
+        &self,
+        job_id: i64,
+        worker_id: &str,
+        name: &str,
+        file: &Path,
+    ) -> Result<V> {
+        ensure!(
+            file.metadata()?.is_file(),
+            "artifact must be a regular file"
+        );
+        self.data(
+            "POST",
+            &format!("/api/v1/jobs/{job_id}/artifacts/upload/{name}"),
+            Some(file),
+            "Content-Type: application/octet-stream",
+            &[("X-Worker-Id", worker_id)],
+        )
+    }
+
     pub fn file_dependency(&self, file: &Path) -> Result<V> {
+        self.file_dependency_for_kind(file, "arch-pkg")
+    }
+
+    pub fn file_dependency_for_kind(&self, file: &Path, kind: &str) -> Result<V> {
         let name = filename(file)?;
-        ensure!(package_name(name), "invalid package archive {name}");
+        if kind == "arch-pkg" {
+            ensure!(package_name(name), "invalid package archive {name}");
+        } else {
+            ensure!(
+                name.len() <= 255 && valid(name),
+                "invalid dependency filename {name}"
+            );
+        }
         Ok(json!({"name":name,"sha256":self.upload(file)?}))
     }
 
     pub fn upload_recipe_file(&self, root: &Path, name: &str) -> Result<V> {
+        self.upload_input_file(root, name, "arch-pkg")
+    }
+
+    pub fn upload_input_file(&self, root: &Path, name: &str, kind: &str) -> Result<V> {
         use std::os::unix::fs::PermissionsExt;
-        let (path, meta) = recipe_file(root, name)?;
+        let (path, meta) = input_file_for_kind(root, name, kind)?;
         Ok(json!({
             "path":name,
             "sha256":self.upload(&path)?,
@@ -168,6 +280,10 @@ impl Client {
             "invalid PKGBUILD size"
         );
         spec["pkgbuild"] = json!(self.upload(pkgbuild)?);
+        self.submit_spec(spec)
+    }
+
+    pub fn submit_spec(&self, spec: V) -> Result<i64> {
         let accepted = self.post("/api/v1/jobs", &spec)?;
         accepted["id"]
             .as_i64()
@@ -177,6 +293,14 @@ impl Client {
 
     pub fn status(&self, id: i64) -> Result<V> {
         self.get(&format!("/api/v1/jobs/{id}"))
+    }
+
+    pub fn diagnose(&self, id: i64) -> Result<V> {
+        self.get(&format!("/api/v1/jobs/{id}/diagnosis"))
+    }
+
+    pub fn gc(&self, dry_run: bool) -> Result<V> {
+        self.post("/api/v1/gc", &json!({"dry_run": dry_run}))
     }
 
     pub fn cancel(&self, id: i64) -> Result<V> {
@@ -206,9 +330,10 @@ impl Client {
     }
 
     pub fn download(&self, id: i64, artifact: &V, directory: &Path) -> Result<PathBuf> {
+        let kind = artifact["kind"].as_str().unwrap_or("arch-pkg");
         let name = artifact["name"]
             .as_str()
-            .filter(|name| package_name(name))
+            .filter(|name| allowed_artifact_name(name, kind))
             .context("invalid artifact name")?;
         let hash = artifact["sha256"]
             .as_str()
@@ -227,7 +352,7 @@ impl Client {
         }
         let (tmp, _) = Temporary::new(directory)?;
         let route = format!("/api/v1/jobs/{id}/artifacts/{name}");
-        let status = self.request("GET", &route, None, &tmp.0, "")?;
+        let status = self.request("GET", &route, None, &tmp.0, "", &[])?;
         ensure!(status == 200, "artifact download failed (HTTP {status})");
         ensure!(
             tmp.0.metadata()?.len() == length && build::checksum(&tmp.0)? == hash,

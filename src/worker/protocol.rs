@@ -17,16 +17,31 @@ pub(crate) fn read(r: &mut impl Read) -> Result<V> {
     Ok(serde_json::from_slice(&data)?)
 }
 pub(crate) fn send(w: &mut impl Write, dir: &Path, prefix: &str, packages: bool) -> Result<()> {
+    send_kind(
+        w,
+        dir,
+        prefix,
+        if packages { Some("arch-pkg") } else { None },
+    )
+}
+pub(crate) fn send_kind(
+    w: &mut impl Write,
+    dir: &Path,
+    prefix: &str,
+    artifact_kind: Option<&str>,
+) -> Result<()> {
     for p in entries(dir)? {
         let file = filename(&p)?;
-        if packages && !build::package(file) {
+        if let Some(kind) = artifact_kind
+            && !allowed_artifact_name(file, kind)
+        {
             continue;
         }
         let meta = p.symlink_metadata()?;
         ensure!(!meta.is_symlink(), "symlink in worker transfer");
         let path = format!("{prefix}{file}");
-        if meta.is_dir() && !packages {
-            send(w, &p, &format!("{path}/"), false)?;
+        if meta.is_dir() && artifact_kind.is_none() {
+            send_kind(w, &p, &format!("{path}/"), None)?;
             continue;
         }
         ensure!(meta.is_file(), "worker requires regular files");
@@ -42,6 +57,13 @@ pub(crate) fn send(w: &mut impl Write, dir: &Path, prefix: &str, packages: bool)
     Ok(())
 }
 pub(crate) fn receive(r: &mut impl Read, dir: &Path, packages: bool) -> Result<()> {
+    receive_kind(r, dir, if packages { Some("arch-pkg") } else { None })
+}
+pub(crate) fn receive_kind(
+    r: &mut impl Read,
+    dir: &Path,
+    artifact_kind: Option<&str>,
+) -> Result<()> {
     let mut left = LIMIT;
     for _ in 0..100000 {
         let h = read(r)?;
@@ -54,10 +76,10 @@ pub(crate) fn receive(r: &mut impl Read, dir: &Path, packages: bool) -> Result<(
                 .all(|s| !s.is_empty() && s != "." && s != ".."),
             "unsafe path"
         );
-        if packages {
+        if let Some(kind) = artifact_kind {
             ensure!(
-                valid(name) && build::package(name),
-                "unexpected worker output"
+                allowed_artifact_name(name, kind),
+                "unexpected worker output {name} for kind {kind}"
             );
         } else {
             ensure!(
@@ -75,7 +97,7 @@ pub(crate) fn receive(r: &mut impl Read, dir: &Path, packages: bool) -> Result<(
             std::io::copy(&mut r.take(size), &mut file)? == size,
             "incomplete file"
         );
-        if !packages {
+        if artifact_kind.is_none() {
             file.set_permissions(fs::Permissions::from_mode(
                 0o600 | (h["mode"].as_u64().unwrap_or(0) as u32 & 0o111),
             ))?
@@ -99,23 +121,58 @@ fn socket(cfg: &V) -> Result<UnixStream> {
 pub fn uses_devtools(cfg: &V) -> bool {
     matches!(cfg["executor"].as_str(), Some("devtools" | "qemu-user"))
 }
-fn worker_arch(cfg: &V) -> &'static str {
+pub fn worker_arch(cfg: &V) -> String {
+    if let Some(arch) = cfg["arch"].as_str().filter(|a| valid(a)) {
+        return arch.to_owned();
+    }
     if cfg["executor"] == "qemu-user" {
-        "aarch64"
+        "aarch64".to_owned()
     } else {
-        std::env::consts::ARCH
+        std::env::consts::ARCH.to_owned()
     }
 }
-fn worker_sample(cfg: &V) -> V {
+pub fn worker_kinds(cfg: &V) -> Vec<String> {
+    if let Some(kinds) = cfg["kinds"].as_array() {
+        let list: Vec<String> = kinds
+            .iter()
+            .filter_map(V::as_str)
+            .filter(|k| valid(k))
+            .map(str::to_owned)
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    let mut kinds = Vec::new();
+    if cfg["executor"].as_str() != Some("driver") {
+        kinds.push("arch-pkg".to_owned());
+    }
+    if let Some(drivers) = cfg.get("drivers").and_then(V::as_object) {
+        for kind in drivers.keys() {
+            if valid(kind) && !kinds.contains(kind) {
+                kinds.push(kind.clone());
+            }
+        }
+    }
+    if kinds.is_empty() {
+        kinds.push("arch-pkg".to_owned());
+    }
+    kinds
+}
+pub fn worker_sample(cfg: &V) -> V {
     let mut sample = nodes::sample();
     sample["arch"] = json!(worker_arch(cfg));
     sample["executor"] = json!(cfg["executor"].as_str().unwrap_or("sandbox"));
+    sample["kinds"] = json!(worker_kinds(cfg));
+    if let Some(labels) = cfg.get("labels").filter(|v| v.is_array()) {
+        sample["labels"] = labels.clone();
+    }
     sample
 }
 pub fn status(cfg: &V) -> Result<V> {
     if cfg.get("socket").is_none() {
         if cfg["executor"] == "qemu-user" {
-            native::qemu_user_ready()?;
+            native::qemu_user_ready_for(&worker_arch(cfg))?;
         }
         return Ok(worker_sample(cfg));
     }
@@ -175,7 +232,7 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
     let mut v = worker_sample(&cfg);
     let limit = check_load(&cfg, &v).and_then(|()| {
         if cfg["executor"] == "qemu-user" {
-            native::qemu_user_ready()?;
+            native::qemu_user_ready_for(&worker_arch(&cfg))?;
         }
         Ok(())
     });
@@ -198,8 +255,9 @@ fn handle(cfg: V, s: &mut UnixStream, slot: &Mutex<()>) -> Result<()> {
     execute_worker(cfg, s.try_clone()?, s, Some(control))
 }
 pub fn worker(cfg: V) -> Result<()> {
+    config::validate_worker_config(&cfg)?;
     if cfg["executor"] == "qemu-user" {
-        native::qemu_user_ready()?;
+        native::qemu_user_ready_for(&worker_arch(&cfg))?;
     }
     let Some(path) = cfg.get("socket") else {
         return execute_worker(
@@ -269,38 +327,31 @@ fn execute_worker(
     fs::create_dir(&deps)?;
 
     let header = read(&mut input)?;
+    let proto = header["protocol"].as_u64().unwrap_or(0);
+    let target_arch = worker_arch(&cfg);
     ensure!(
-        header["protocol"] == 1 && header["arch"] == worker_arch(&cfg),
+        matches!(proto, 1 | 2) && header["arch"] == target_arch,
         "worker protocol or architecture mismatch"
     );
+    let kind = header["kind"].as_str().unwrap_or("arch-pkg");
+    ensure!(valid(kind), "invalid job kind");
     receive(&mut input, &path, false)?;
-    let target_arch = worker_arch(&cfg);
+    let out_dir = path.join("out");
+    fs::create_dir(&out_dir)?;
     let app = App {
         root: work.clone(),
         source_state: path.clone(),
         state: path,
-        arch: target_arch.into(),
+        arch: target_arch,
         config: cfg,
         token: String::new(),
+        agent: String::new(),
         reader: String::new(),
         name: "worker".into(),
         publish_lock: Default::default(),
         source_locks: Default::default(),
     };
     let native = uses_devtools(&app.config);
-    let default = format!("extra-{}", app.arch);
-    let profile = header["profile"].as_str().unwrap_or(&default);
-    ensure!(
-        profile == default || native && app.allowed("profiles", profile),
-        "worker profile not enabled"
-    );
-    if native {
-        fs::write(app.state.join("profile"), profile)?;
-    }
-    if lilac::options(&recipe(&work)?["yaml"])? {
-        eprintln!("Kiln: GOPROXY for build copy");
-        lilac::apply_proxy(&work)?;
-    }
     let mut cmd = if !native && app.config["light"] == true {
         let mut c = Command::new("/usr/bin/prlimit");
         c.args(["--cpu=15", "--", "/usr/bin/timeout"]);
@@ -318,27 +369,59 @@ fn execute_worker(
             .max(1)
             .to_string(),
     ]);
-    if native {
-        let action = if app.config["executor"] == "qemu-user" {
-            "native-build-aarch64"
-        } else {
-            "native-build"
-        };
-        let helper = app.config["native_helper"]
-            .as_str()
-            .unwrap_or("/usr/local/bin/kiln");
+    let artifact_dir: &Path = if kind == "arch-pkg" {
+        let default = format!("extra-{}", app.arch);
+        let profile = header["profile"].as_str().unwrap_or(&default);
         ensure!(
-            Path::new(helper).is_absolute(),
-            "native_helper must be absolute"
+            profile == default || native && app.allowed("profiles", profile),
+            "worker profile not enabled"
         );
-        cmd.current_dir(&work)
-            .args(["/usr/bin/sudo", "-n", helper, action]);
+        if native {
+            fs::write(app.state.join("profile"), profile)?;
+        }
+        if lilac::options(&recipe(&work)?["yaml"])? {
+            eprintln!("Kiln: GOPROXY for build copy");
+            lilac::apply_proxy(&work)?;
+        }
+        if native {
+            let action = if app.config["executor"] == "qemu-user" {
+                "native-build-aarch64"
+            } else {
+                "native-build"
+            };
+            let helper = app.config["native_helper"]
+                .as_str()
+                .unwrap_or("/usr/local/bin/kiln");
+            ensure!(
+                Path::new(helper).is_absolute(),
+                "native_helper must be absolute"
+            );
+            cmd.current_dir(&work)
+                .args(["/usr/bin/sudo", "-n", helper, action]);
+        } else {
+            let root = app.config["rootfs"].as_str().context("missing rootfs")?;
+            app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
+        }
+        &work
     } else {
-        let root = app.config["rootfs"].as_str().context("missing rootfs")?;
-        app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
-    }
+        prepare_driver_command(
+            &app.config,
+            kind,
+            &app.arch,
+            &header,
+            &work,
+            &deps,
+            &out_dir,
+            &mut cmd,
+        )?;
+        &out_dir
+    };
     let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    eprintln!("kiln-worker v1 {} host={}", app.arch, hostname.trim());
+    eprintln!(
+        "kiln-worker v{proto} kind={kind} {} host={}",
+        app.arch,
+        hostname.trim()
+    );
     cmd.stdin(Stdio::null());
     if let Some(mut control) = control {
         let cancellable = header["cancel"] == true;
@@ -403,8 +486,91 @@ fn execute_worker(
         let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
         ensure!(status.success(), "worker failed {status}");
     }
-    send(output, &work, "", true)?;
+    send_kind(output, artifact_dir, "", Some(kind))?;
     frame(output, V::Null)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_driver_command(
+    cfg: &V,
+    kind: &str,
+    arch: &str,
+    header: &V,
+    work: &Path,
+    deps: &Path,
+    out_dir: &Path,
+    cmd: &mut Command,
+) -> Result<()> {
+    cmd.current_dir(work)
+        .env("KILN_KIND", kind)
+        .env("KILN_ARCH", arch)
+        .env("KILN_WORK_DIR", work)
+        .env("KILN_DEPS_DIR", deps)
+        .env("KILN_OUT_DIR", out_dir);
+    if let Some(args_val) = header.get("args") {
+        cmd.env("KILN_ARGS", args_val.to_string());
+    }
+    if let Some(env_map) = header.get("env").and_then(V::as_object) {
+        for (k, v) in env_map {
+            if !k.is_empty()
+                && k.len() <= 64
+                && k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && !k.starts_with("KILN_")
+                && !matches!(
+                    k.as_str(),
+                    "PATH" | "LD_PRELOAD" | "LD_LIBRARY_PATH" | "HOME"
+                )
+                && let Some(val) = v.as_str()
+                && val.len() <= 4096
+            {
+                cmd.env(k, val);
+            }
+        }
+    }
+    if let Some(driver) = cfg["drivers"][kind].as_str() {
+        ensure!(
+            Path::new(driver).is_absolute() && Path::new(driver).is_file(),
+            "configured driver for kind '{kind}' is missing or not absolute: {driver}"
+        );
+        cmd.arg(driver);
+        if let Some(ep) = header["entrypoint"].as_str() {
+            cmd.env("KILN_ENTRYPOINT", ep);
+        }
+        for arg in header["args"].as_array().into_iter().flatten() {
+            if let Some(s) = arg.as_str() {
+                cmd.arg(s);
+            }
+        }
+        return Ok(());
+    }
+    ensure!(
+        cfg["allow_custom_entrypoint"] == true,
+        "worker has no driver configured for kind '{kind}'"
+    );
+    let ep = header["entrypoint"]
+        .as_str()
+        .context("custom job requires entrypoint when no driver is configured")?;
+    ensure!(
+        !ep.is_empty()
+            && !ep.starts_with('/')
+            && ep
+                .split('/')
+                .all(|part| !part.is_empty() && !matches!(part, "." | ".." | ".git")),
+        "invalid entrypoint path"
+    );
+    let ep_path = work.join(ep);
+    ensure!(
+        ep_path.symlink_metadata()?.is_file(),
+        "entrypoint file not found: {ep}"
+    );
+    cmd.arg(&ep_path);
+    for arg in header["args"].as_array().into_iter().flatten() {
+        if let Some(s) = arg.as_str() {
+            cmd.arg(s);
+        }
+    }
+    Ok(())
 }
 #[derive(Debug)]
 pub struct TransportError;

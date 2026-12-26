@@ -1,6 +1,5 @@
-use super::server::{Service, Worker};
+use super::server::{Service, Worker, worker_matches};
 use super::*;
-use rusqlite::OptionalExtension;
 use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,32 +10,114 @@ fn status(worker: &Worker) -> Result<V> {
     remote::frame(&mut stream, json!("status"))?;
     let status = remote::read(&mut stream)?;
     ensure!(
-        status["protocol"] == 1 && status["arch"] == worker.arch,
+        matches!(status["protocol"].as_u64(), Some(1 | 2)) && status["arch"] == worker.arch,
         "Worker architecture or protocol mismatch"
     );
     Ok(status)
 }
 
+pub(super) fn inspect_arch_package(
+    path: &Path,
+    expected_arch: &str,
+    expected_version: Option<&str>,
+    sha256: &str,
+    size: u64,
+) -> Result<V> {
+    let name = filename(path)?;
+    ensure!(
+        allowed_artifact_name(name, "arch-pkg") && path.symlink_metadata()?.is_file(),
+        "invalid Worker output"
+    );
+    let info = Command::new("bsdtar")
+        .arg("-xOf")
+        .arg(path)
+        .arg(".PKGINFO")
+        .output()?;
+    ensure!(info.status.success(), "invalid Arch package {name}");
+    let data = String::from_utf8(info.stdout)?;
+    let field = |prefix| data.lines().find_map(|line| line.strip_prefix(prefix));
+    let arch = field("arch = ").context("missing package architecture")?;
+    ensure!(
+        arch == "any" || arch == expected_arch,
+        "artifact architecture mismatch"
+    );
+    let pkgname = field("pkgname = ")
+        .filter(|n| valid(n))
+        .context("invalid package name")?;
+    let pkgver = field("pkgver = ").context("missing package version")?;
+    if let Some(expected) = expected_version {
+        ensure!(
+            recipes::pkgbuild::expected_version(expected)
+                == recipes::pkgbuild::expected_version(pkgver),
+            "{pkgname}: expected package version {expected}, built {pkgver}"
+        );
+    }
+    Ok(json!({
+        "name": name,
+        "pkgname": pkgname,
+        "pkgver": pkgver,
+        "arch": arch,
+        "kind": "arch-pkg",
+        "media_type": artifact_media_type(name),
+        "sha256": sha256,
+        "size": size,
+    }))
+}
+
 pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
     let status = status(worker).unwrap_or_else(|e| json!({"online":false,"error":e.to_string()}));
     service.sample(worker, status.clone());
+    if service.is_static_paused(&worker.id) {
+        return Ok(false);
+    }
     if status["online"] != true || status["busy"] == true || !status["blocked"].is_null() {
         return Ok(false);
     }
-    let db = service.db()?;
-    let profiles = json!(worker.profiles).to_string();
-    let job: Option<(i64, String, String)> = db
-        .query_row(
-            "update builder_jobs set status='running',started=unixepoch(),worker=?1
-         where id=(select min(id) from builder_jobs where status='queued' and arch=?2
-         and profile in (select value from json_each(?3))) returning id,profile,spec",
-            params![worker.id, worker.arch, profiles],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((job, profile, spec)) = job else {
+    let mut db = service.db()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let candidates: Vec<(i64, String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "select id, kind, profile, labels, spec from builder_jobs
+             where status='queued' and arch=?1 order by id asc limit 200",
+        )?;
+        let rows = stmt.query_map([&worker.arch], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let chosen = candidates
+        .into_iter()
+        .find(|(_, kind, profile, labels_raw, _)| {
+            let labels: Vec<String> = serde_json::from_str(labels_raw).unwrap_or_default();
+            worker_matches(
+                &worker.arch,
+                profile,
+                kind,
+                &labels,
+                &worker.arch,
+                &worker.profiles,
+                &worker.kinds,
+                &worker.labels,
+            )
+        });
+    let Some((job, kind, profile, _labels_raw, spec)) = chosen else {
         return Ok(false);
     };
+    let changed = tx.execute(
+        "update builder_jobs set status='running', started=unixepoch(), worker=?1
+         where id=?2 and status='queued'",
+        params![worker.id, job],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    tx.commit()?;
     let mut busy = status.clone();
     busy["busy"] = json!(true);
     service.sample(worker, busy);
@@ -45,11 +126,11 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
         fs::create_dir_all(&dir)?;
         let log = fs::File::options()
             .append(true)
-            .create_new(true)
+            .create(true)
             .open(dir.join("build.log"))?;
         writeln!(&log, "==> Worker {} ({})", worker.id, worker.arch)?;
         let spec: V = serde_json::from_str(&spec)?;
-        let result = execute(service, worker, job, &profile, &spec, &log);
+        let result = execute(service, worker, job, &kind, &profile, &spec, &log);
         if let Err(e) = &result {
             writeln!(&log, "==> {e:#}")?;
         }
@@ -62,8 +143,9 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
     db.execute(
         "update builder_jobs set status=case status when 'cancelling' then 'cancelled' else ?1 end,
           error=case status when 'cancelling' then null else ?2 end,
-          artifacts=case status when 'cancelling' then '[]' else ?3 end,finished=unixepoch() where id=?4",
-        params![state,error,artifacts.to_string(),job]
+          artifacts=case status when 'cancelling' then '[]' else ?3 end,
+          finished=unixepoch(), lease_until=null where id=?4",
+        params![state, error, artifacts.to_string(), job],
     )?;
     for path in [dir.join("work"), dir.join("deps"), dir.join("recipe.git")] {
         if path.exists() {
@@ -77,16 +159,18 @@ fn execute(
     service: &Service,
     worker: &Worker,
     id: i64,
+    kind: &str,
     profile: &str,
     spec: &V,
     log: &fs::File,
 ) -> Result<V> {
     ensure!(!service.cancelled(id)?, "build cancelled");
+    writeln!(&*log, "==> [kiln:stage=prepare]")?;
     let dir = service.job_dir(id);
     let work = dir.join("work");
     let deps = dir.join("deps");
-    fs::create_dir(&work)?;
-    fs::create_dir(&deps)?;
+    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&deps)?;
     let mut budget = INPUT_LIMIT;
     if let Some(origin) = spec.get("recipe") {
         writeln!(
@@ -96,13 +180,13 @@ fn execute(
         )?;
         budget -= fetch_recipe(service, origin, &dir, &work)?;
     }
-    let pkgbuild = service.blob(
-        spec["pkgbuild"]
-            .as_str()
-            .context("missing PKGBUILD digest")?,
-    );
-    let pkgbuild_path = work.join("PKGBUILD");
-    budget -= fs::copy(pkgbuild, &pkgbuild_path)?;
+    if let Some(pkgbuild_hash) = spec["pkgbuild"].as_str() {
+        let pkgbuild = service.blob(pkgbuild_hash);
+        let pkgbuild_path = work.join("PKGBUILD");
+        budget -= fs::copy(pkgbuild, &pkgbuild_path)?;
+    } else if kind == "arch-pkg" {
+        bail!("missing PKGBUILD digest");
+    }
     for file in spec["files"].as_array().into_iter().flatten() {
         ensure!(!service.cancelled(id)?, "build cancelled");
         let name = file["path"].as_str().context("missing recipe file path")?;
@@ -126,8 +210,10 @@ fn execute(
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         budget -= size;
     }
-    if let Some(pins) = spec.get("git_sources") {
-        recipes::pkgbuild::apply_pins(&pkgbuild_path, pins)?;
+    if kind == "arch-pkg"
+        && let Some(pins) = spec.get("git_sources")
+    {
+        recipes::pkgbuild::apply_pins(&work.join("PKGBUILD"), pins)?;
         for pin in pins.as_array().into_iter().flatten() {
             writeln!(&*log, "==> Git source {} at {}", pin["ref"], pin["commit"])?;
         }
@@ -167,48 +253,48 @@ fn execute(
     }
     ensure!(!service.cancelled(id)?, "build cancelled");
     let output = dir.join("artifacts");
-    fs::create_dir(&output)?;
+    fs::create_dir_all(&output)?;
     let timeout = spec["timeout_seconds"].as_u64().unwrap_or(3600);
+    writeln!(&*log, "==> [kiln:stage=build]")?;
     transfer(
-        service, worker, id, profile, &work, &deps, &output, timeout, log,
+        service, worker, id, kind, profile, spec, &work, &deps, &output, timeout, log,
     )?;
     let mut artifacts = Vec::new();
     for path in entries(&output)? {
         let name = filename(&path)?;
         ensure!(
-            package_name(name) && path.symlink_metadata()?.is_file(),
+            allowed_artifact_name(name, kind) && path.symlink_metadata()?.is_file(),
             "invalid Worker output"
         );
-        let info = Command::new("bsdtar")
-            .arg("-xOf")
-            .arg(&path)
-            .arg(".PKGINFO")
-            .output()?;
-        ensure!(info.status.success(), "invalid Arch package {name}");
-        let data = String::from_utf8(info.stdout)?;
-        let field = |prefix| data.lines().find_map(|line| line.strip_prefix(prefix));
-        let arch = field("arch = ").context("missing package architecture")?;
-        ensure!(
-            arch == "any" || arch == worker.arch,
-            "artifact architecture mismatch"
-        );
-        let pkgname = field("pkgname = ")
-            .filter(|n| valid(n))
-            .context("invalid package name")?;
-        let pkgver = field("pkgver = ").context("missing package version")?;
-        if let Some(expected) = spec["expected_version"].as_str() {
-            ensure!(
-                recipes::pkgbuild::expected_version(expected)
-                    == recipes::pkgbuild::expected_version(pkgver),
-                "{pkgname}: expected package version {expected}, built {pkgver}"
-            );
+        let sha = build::checksum(&path)?;
+        let size = path.metadata()?.len();
+        if kind == "arch-pkg" {
+            artifacts.push(inspect_arch_package(
+                &path,
+                &worker.arch,
+                spec["expected_version"].as_str(),
+                &sha,
+                size,
+            )?);
+        } else {
+            artifacts.push(json!({
+                "name": name,
+                "arch": worker.arch,
+                "kind": kind,
+                "media_type": artifact_media_type(name),
+                "sha256": sha,
+                "size": size,
+            }));
         }
-        artifacts.push(
-            json!({"name":name,"pkgname":pkgname,"pkgver":pkgver,"arch":arch,
-                              "sha256":build::checksum(&path)?,"size":path.metadata()?.len()}),
-        );
     }
-    ensure!(!artifacts.is_empty(), "Worker returned no packages");
+    ensure!(
+        !artifacts.is_empty(),
+        if kind == "arch-pkg" {
+            "Worker returned no packages"
+        } else {
+            "Worker returned no artifacts"
+        }
+    );
     Ok(json!(artifacts))
 }
 
@@ -265,6 +351,9 @@ fn fetch_dependency(
 
 fn fetch_recipe(service: &Service, origin: &V, job: &Path, work: &Path) -> Result<u64> {
     let repo = job.join("recipe.git");
+    if repo.exists() {
+        let _ = fs::remove_dir_all(&repo);
+    }
     fs::create_dir(&repo)?;
     let git = |args: &[&str]| -> Result<Vec<u8>> {
         let result = Command::new("timeout")
@@ -338,7 +427,9 @@ fn transfer(
     service: &Service,
     worker: &Worker,
     id: i64,
+    kind: &str,
     profile: &str,
+    spec: &V,
     work: &Path,
     deps: &Path,
     output: &Path,
@@ -349,12 +440,25 @@ fn transfer(
     stream.set_read_timeout(Some(Duration::from_secs(timeout + 60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     remote::frame(&mut stream, json!("build"))?;
-    remote::frame(
-        &mut stream,
-        json!({"protocol":1,"arch":worker.arch,"profile":profile,"timeout":timeout,"cancel":true}),
-    )?;
-    remote::send(&mut stream, work, "work/", false)?;
-    remote::send(&mut stream, deps, "deps/", true)?;
+    let mut header = if kind == "arch-pkg" {
+        json!({"protocol":1,"arch":worker.arch,"profile":profile,"timeout":timeout,"cancel":true})
+    } else {
+        json!({"protocol":2,"arch":worker.arch,"kind":kind,"profile":profile,"timeout":timeout,"cancel":true})
+    };
+    if kind != "arch-pkg" {
+        for field in ["entrypoint", "args", "env"] {
+            if let Some(val) = spec.get(field) {
+                header[field] = val.clone();
+            }
+        }
+    }
+    remote::frame(&mut stream, header)?;
+    remote::send_kind(&mut stream, work, "work/", None)?;
+    if kind == "arch-pkg" {
+        remote::send_kind(&mut stream, deps, "deps/", Some("arch-pkg"))?;
+    } else {
+        remote::send_kind(&mut stream, deps, "deps/", None)?;
+    }
     remote::frame(&mut stream, V::Null)?;
     let mut control = stream.try_clone()?;
     let done = AtomicBool::new(false);
@@ -384,7 +488,7 @@ fn transfer(
                     );
                 }
             }
-            remote::receive(&mut stream, output, true)
+            remote::receive_kind(&mut stream, output, Some(kind))
         })();
         done.store(true, Ordering::Relaxed);
         result

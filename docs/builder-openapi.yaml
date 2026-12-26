@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Kiln Builder API
   version: '1.0'
-  description: Authenticated job API for independent Arch package workers.
+  description: Authenticated job API for independent multi-kind build workers and distributed pull agents. Note that the built-in WebUI dashboard is served at GET / (outside /api/v1).
 servers:
   - url: /api/v1
 security:
@@ -25,14 +25,14 @@ paths:
                   features:
                     type: array
                     items: {type: string}
-                    examples: [[recipe_files, git_sources]]
+                    examples: [[recipe_files, git_sources, job_kinds, remote_workers, diagnosis, gc]]
         '401': {$ref: '#/components/responses/Unauthorized'}
   /workers:
     get:
       operationId: listWorkers
       responses:
         '200':
-          description: Configured workers and last samples
+          description: Configured static socket workers and registered remote agents
           content:
             application/json:
               schema:
@@ -42,6 +42,72 @@ paths:
                   workers:
                     type: array
                     items: {$ref: '#/components/schemas/Worker'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /workers/{id}/pause:
+    parameters:
+      - {$ref: '#/components/parameters/WorkerId'}
+    post:
+      operationId: pauseWorker
+      responses:
+        '200':
+          description: Worker paused
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, paused, mode]
+                properties:
+                  id: {type: string}
+                  paused: {const: true}
+                  mode: {enum: [socket, remote]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+  /workers/{id}/resume:
+    parameters:
+      - {$ref: '#/components/parameters/WorkerId'}
+    post:
+      operationId: resumeWorker
+      responses:
+        '200':
+          description: Worker resumed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, paused, mode]
+                properties:
+                  id: {type: string}
+                  paused: {const: false}
+                  mode: {enum: [socket, remote]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+  /gc:
+    post:
+      operationId: runGc
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dry_run: {type: boolean, default: false}
+                keep_jobs: {type: integer, minimum: 0}
+                blobs_days: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Garbage collection report
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dry_run, freed_bytes, removed_jobs, removed_blobs]
+                properties:
+                  dry_run: {type: boolean}
+                  freed_bytes: {type: integer, minimum: 0}
+                  removed_jobs: {type: array, items: {type: integer}}
+                  removed_blobs: {type: array, items: {type: string}}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /blobs:
     post:
@@ -61,10 +127,137 @@ paths:
                 required: [sha256, size]
                 properties:
                   sha256: {$ref: '#/components/schemas/Sha256'}
-                size: {type: integer, minimum: 0}
+                  size: {type: integer, minimum: 0}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '413': {$ref: '#/components/responses/Error'}
+  /blobs/{sha256}:
+    parameters:
+      - name: sha256
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/Sha256'}
+    get:
+      operationId: downloadBlob
+      security:
+        - WorkerKey: []
+      description: Download a content-addressed input blob (authenticated with worker_key or main key).
+      responses:
+        '200':
+          description: Raw blob bytes
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+  /worker/register:
+    post:
+      operationId: registerRemoteWorker
+      security:
+        - WorkerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, arch]
+              properties:
+                id: {type: string, minLength: 1, maxLength: 128}
+                arch: {type: string}
+                profiles: {type: array, items: {type: string}}
+                kinds: {type: array, items: {type: string}, default: [arch-pkg]}
+                labels: {type: array, maxItems: 32, items: {type: string}}
+                weight: {type: integer, minimum: 1, maximum: 10000, default: 100}
+                status: {type: object}
+      responses:
+        '200':
+          description: Remote worker registered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, id, lease_seconds]
+                properties:
+                  ok: {const: true}
+                  id: {type: string}
+                  lease_seconds: {type: integer}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /worker/heartbeat:
+    post:
+      operationId: heartbeatRemoteWorker
+      security:
+        - WorkerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: {type: string}
+                status: {type: object}
+                active_jobs: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/JobId'}}
+      responses:
+        '200':
+          description: Heartbeat acknowledged and leases renewed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, paused, cancel_jobs, lease_seconds]
+                properties:
+                  ok: {const: true}
+                  paused: {type: boolean}
+                  cancel_jobs: {type: array, items: {$ref: '#/components/schemas/JobId'}}
+                  lease_seconds: {type: integer}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /worker/claim:
+    post:
+      operationId: claimRemoteJob
+      security:
+        - WorkerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: {type: string}
+      responses:
+        '200':
+          description: Claimed job payload or null when no matching job is queued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job]
+                properties:
+                  job:
+                    oneOf:
+                      - type: 'null'
+                      - type: object
+                        required: [id, arch, kind, profile, spec, timeout_seconds]
+                        properties:
+                          id: {$ref: '#/components/schemas/JobId'}
+                          arch: {type: string}
+                          kind: {type: string}
+                          profile: {type: string}
+                          spec: {type: object}
+                          timeout_seconds: {type: integer}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
   /jobs:
     post:
       operationId: submitJob
@@ -131,6 +324,26 @@ paths:
         '200': {$ref: '#/components/responses/Job'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/diagnosis:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    get:
+      operationId: diagnoseJob
+      responses:
+        '200':
+          description: Structured root-cause diagnosis for the job
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, analysis, job]
+                properties:
+                  id: {$ref: '#/components/schemas/JobId'}
+                  status: {$ref: '#/components/schemas/JobStatus'}
+                  analysis: {$ref: '#/components/schemas/DiagnosisAnalysis'}
+                  job: {$ref: '#/components/schemas/Job'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
   /jobs/{id}/cancel:
     parameters:
       - {$ref: '#/components/parameters/JobId'}
@@ -170,6 +383,38 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/log/append:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - name: X-Worker-Id
+        in: header
+        required: false
+        schema: {type: string}
+    post:
+      operationId: appendWorkerLog
+      security:
+        - WorkerKey: []
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Log chunk appended (max 1 MiB per request)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, appended]
+                properties:
+                  ok: {const: true}
+                  appended: {type: integer, minimum: 0}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
   /jobs/{id}/artifacts:
     parameters:
       - {$ref: '#/components/parameters/JobId'}
@@ -189,18 +434,90 @@ paths:
                     items: {$ref: '#/components/schemas/Artifact'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/artifacts/upload/{name}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/ArtifactFile'}
+      - name: X-Worker-Id
+        in: header
+        required: false
+        schema: {type: string}
+    post:
+      operationId: uploadWorkerArtifact
+      security:
+        - WorkerKey: []
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '201':
+          description: Artifact uploaded by assigned remote worker
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, sha256, size]
+                properties:
+                  name: {$ref: '#/components/schemas/ArtifactFile'}
+                  sha256: {$ref: '#/components/schemas/Sha256'}
+                  size: {type: integer, minimum: 0}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+  /jobs/{id}/complete:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    post:
+      operationId: completeWorkerJob
+      security:
+        - WorkerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [worker, status]
+              properties:
+                worker: {type: string}
+                status: {enum: [success, failed, cancelled]}
+                error: {type: [string, 'null']}
+                artifacts:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: {$ref: '#/components/schemas/ArtifactFile'}
+                      sha256: {$ref: '#/components/schemas/Sha256'}
+                      size: {type: integer, minimum: 0}
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
   /jobs/{id}/artifacts/{name}:
     parameters:
       - {$ref: '#/components/parameters/JobId'}
       - name: name
         in: path
         required: true
-        schema: {$ref: '#/components/schemas/PackageFile'}
+        schema: {$ref: '#/components/schemas/ArtifactFile'}
     get:
       operationId: downloadArtifact
       responses:
         '200':
-          description: Built Arch package
+          description: Built artifact file
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
@@ -218,7 +535,7 @@ paths:
       - name: name
         in: path
         required: true
-        schema: {$ref: '#/components/schemas/PackageFile'}
+        schema: {$ref: '#/components/schemas/ArtifactFile'}
     get:
       operationId: downloadArtifactFromLink
       security:
@@ -226,7 +543,7 @@ paths:
       description: Download a single artifact using the URL returned in its manifest.
       responses:
         '200':
-          description: Built Arch package
+          description: Built artifact file
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
@@ -244,6 +561,11 @@ components:
       type: http
       scheme: bearer
       bearerFormat: opaque builder key
+    WorkerKey:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque worker or builder key
+      description: Accepts configured worker_key / worker_key_file or falls back to the main builder key.
     ArtifactDownload:
       type: apiKey
       in: query
@@ -255,6 +577,11 @@ components:
       name: id
       required: true
       schema: {$ref: '#/components/schemas/JobId'}
+    WorkerId:
+      in: path
+      name: id
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 128}
   responses:
     Unauthorized:
       description: Missing or invalid builder key
@@ -281,6 +608,11 @@ components:
       type: string
       maxLength: 255
       pattern: '^[A-Za-z0-9_+@][A-Za-z0-9._+@-]*\.pkg\.tar\.(xz|zst)$'
+    ArtifactFile:
+      type: string
+      maxLength: 255
+      description: Allowed artifact filename (.pkg.tar.{zst,xz} for arch-pkg; also .qcow2, .iso, .raw(.zst|.xz), .img(.zst|.xz), .tar.(gz|zst|xz), .efi, .vmlinuz, .sha256, .sig, .json, .bin for non-arch-pkg kinds).
+      pattern: '^[A-Za-z0-9_+@][A-Za-z0-9._+@-]*$'
     JobStatus: {enum: [queued, running, cancelling, success, failed, cancelled, interrupted]}
     Error:
       type: object
@@ -290,29 +622,57 @@ components:
           type: object
           required: [code, message]
           properties:
-            code: {enum: [invalid_request, unauthorized, not_found, too_large, not_cancellable, idempotency_conflict, internal_error]}
+            code: {enum: [invalid_request, unauthorized, not_found, too_large, not_cancellable, idempotency_conflict, remote_workers_disabled, worker_conflict, invalid_state, worker_mismatch, internal_error]}
             message: {type: string}
     Worker:
       type: object
-      required: [id, arch, profiles, status]
+      required: [id, arch, mode, profiles, kinds, labels, weight, paused, online, status]
       properties:
         id: {type: string}
         arch: {type: string}
+        mode: {enum: [socket, remote]}
         profiles: {type: array, items: {type: string}}
+        kinds: {type: array, items: {type: string}, examples: [[arch-pkg, image]]}
+        labels: {type: array, items: {type: string}, examples: [[native, kvm]]}
+        weight: {type: integer, minimum: 1, maximum: 10000}
+        paused: {type: boolean}
+        online: {type: boolean}
+        last_seen: {type: integer, description: Unix seconds (present for remote workers)}
         status:
           type: object
           properties:
             online: {type: boolean}
             busy: {type: boolean}
             cancel: {type: boolean}
+            blocked: {type: string}
             error: {type: string}
+    DiagnosisAnalysis:
+      type: object
+      required: [code, category, stage, summary, missing_dependencies, failed_files, error_excerpt, suggested_actions]
+      properties:
+        code: {type: string}
+        category: {type: string, examples: [DEPENDENCY_MISSING, CHECKSUM_MISMATCH, COMPILE_ERROR, OOM_KILLED, TIMEOUT]}
+        stage: {type: [string, 'null'], examples: [deps, verify, prepare, build, check, package]}
+        summary: {type: string}
+        missing_dependencies: {type: array, items: {type: string}}
+        failed_files: {type: array, items: {type: string}}
+        error_excerpt: {type: string}
+        suggested_actions: {type: array, items: {type: string}}
     JobInput:
       type: object
-      required: [arch, pkgbuild]
+      required: [arch]
       properties:
         arch: {type: string, examples: [x86_64, aarch64]}
-        pkgbuild: {$ref: '#/components/schemas/Sha256'}
+        kind: {type: string, default: arch-pkg, examples: [arch-pkg, image, custom]}
+        pkgbuild: {$ref: '#/components/schemas/Sha256', description: Required for arch-pkg jobs; optional for other kinds.}
         profile: {type: string, examples: [extra-aarch64]}
+        entrypoint: {type: string, minLength: 1, maxLength: 512, description: Relative entrypoint path for non-arch-pkg jobs., examples: [build.sh]}
+        args: {type: array, maxItems: 64, items: {type: string, maxLength: 4096}}
+        env:
+          type: object
+          maxProperties: 64
+          additionalProperties: {type: string, maxLength: 4096}
+        labels: {type: array, maxItems: 32, items: {type: string, maxLength: 64}, examples: [[native, kvm]]}
         timeout_seconds: {type: integer, minimum: 1, maximum: 86400, default: 3600}
         files:
           type: array
@@ -360,31 +720,36 @@ components:
         - required: [sha256]
         - required: [url]
       properties:
-        name: {$ref: '#/components/schemas/PackageFile'}
+        name: {$ref: '#/components/schemas/ArtifactFile'}
         sha256: {$ref: '#/components/schemas/Sha256'}
         url: {type: string, format: uri, pattern: '^https?://'}
     Artifact:
       type: object
-      required: [name, pkgname, pkgver, arch, sha256, size, url]
+      required: [name, arch, sha256, size, url]
       properties:
-        name: {$ref: '#/components/schemas/PackageFile'}
-        pkgname: {type: string}
-        pkgver: {type: string}
+        name: {$ref: '#/components/schemas/ArtifactFile'}
+        pkgname: {type: string, description: Present for arch-pkg artifacts}
+        pkgver: {type: string, description: Present for arch-pkg artifacts}
         arch: {type: string}
+        kind: {type: string, examples: [arch-pkg, image, custom]}
+        media_type: {type: string, examples: [application/vnd.archlinux.package+zstd, application/x-qemu-disk, application/x-iso9660-image]}
         sha256: {$ref: '#/components/schemas/Sha256'}
         size: {type: integer, minimum: 1}
         url: {type: string, format: uri-reference, description: Shareable browser download link}
     Job:
       type: object
-      required: [id, arch, profile, status, created, started, finished, worker, error, artifacts]
+      required: [id, arch, profile, kind, labels, status, created, started, finished, worker, error, retries, artifacts]
       properties:
         id: {$ref: '#/components/schemas/JobId'}
         arch: {type: string}
         profile: {type: string}
+        kind: {type: string, default: arch-pkg}
+        labels: {type: array, items: {type: string}}
         status: {$ref: '#/components/schemas/JobStatus'}
         created: {type: integer, description: Unix seconds}
         started: {type: [integer, 'null']}
         finished: {type: [integer, 'null']}
         worker: {type: [string, 'null']}
         error: {type: [string, 'null']}
+        retries: {type: integer, minimum: 0}
         artifacts: {type: array, items: {$ref: '#/components/schemas/Artifact'}}

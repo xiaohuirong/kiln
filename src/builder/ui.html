@@ -1,0 +1,909 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kiln Builder · Dashboard</title>
+<style>
+:root {
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --border: #dfe5ec;
+  --text: #16212d;
+  --muted: #607083;
+  --accent: #e85d2a;
+  --accent-bg: #fff2ec;
+  --btn-primary: #1d3145;
+  --btn-primary-text: #ffffff;
+  --log-bg: #0f1924;
+  --log-bar: #182738;
+  --log-text: #d7e5f0;
+  --ok-bg: #dcf5e8;
+  --ok-fg: #116d4d;
+  --err-bg: #fde8e5;
+  --err-fg: #b43222;
+  --warn-bg: #fff1d0;
+  --warn-fg: #8c5a00;
+  --info-bg: #e3f0fd;
+  --info-fg: #195d9c;
+  --pill-bg: #ebeff4;
+  --shadow: 0 1px 3px rgba(16,28,42,.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d141d;
+    --surface: #141f2c;
+    --surface-alt: #1a2736;
+    --border: #26384c;
+    --text: #e3ecf5;
+    --muted: #8ea3b8;
+    --accent: #f37648;
+    --accent-bg: #2e1d18;
+    --btn-primary: #2d5073;
+    --btn-primary-text: #f5f9fd;
+    --log-bg: #091018;
+    --log-bar: #121f2e;
+    --log-text: #d7e5f0;
+    --ok-bg: #123629;
+    --ok-fg: #6ee2b2;
+    --err-bg: #3b1917;
+    --err-fg: #ff9486;
+    --warn-bg: #3a2b10;
+    --warn-fg: #ffd275;
+    --info-bg: #142c44;
+    --info-fg: #7ec0ff;
+    --pill-bg: #213244;
+    --shadow: 0 2px 6px rgba(0,0,0,.3);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d141d;
+  --surface: #141f2c;
+  --surface-alt: #1a2736;
+  --border: #26384c;
+  --text: #e3ecf5;
+  --muted: #8ea3b8;
+  --accent: #f37648;
+  --accent-bg: #2e1d18;
+  --btn-primary: #2d5073;
+  --btn-primary-text: #f5f9fd;
+  --log-bg: #091018;
+  --log-bar: #121f2e;
+  --log-text: #d7e5f0;
+  --ok-bg: #123629;
+  --ok-fg: #6ee2b2;
+  --err-bg: #3b1917;
+  --err-fg: #ff9486;
+  --warn-bg: #3a2b10;
+  --warn-fg: #ffd275;
+  --info-bg: #142c44;
+  --info-fg: #7ec0ff;
+  --pill-bg: #213244;
+  --shadow: 0 2px 6px rgba(0,0,0,.3);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.55 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+main { max-width: 1340px; margin: 0 auto; padding: 0 20px 48px; }
+header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 16px 0; border-bottom: 1px solid var(--border);
+}
+.brand { font-size: 20px; font-weight: 700; letter-spacing: -.4px; display: flex; align-items: center; gap: 8px; }
+.brand::before { content: "◩"; color: var(--accent); font-size: 22px; }
+.muted { color: var(--muted); font-size: 13px; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.spacer { margin-left: auto; }
+button, input, select {
+  font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px;
+}
+button { cursor: pointer; transition: border-color .15s, opacity .15s; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--btn-primary); color: var(--btn-primary-text); border-color: transparent; }
+button.danger { color: var(--err-fg); border-color: var(--err-fg); background: transparent; }
+button.small { padding: 4px 9px; font-size: 12px; }
+[hidden] { display: none !important; }
+#banner {
+  margin: 14px 0 0; padding: 10px 14px; border-radius: 9px;
+  background: var(--err-bg); color: var(--err-fg); font-size: 13px;
+}
+#notice {
+  margin: 14px 0 0; padding: 10px 14px; border-radius: 9px;
+  background: var(--info-bg); color: var(--info-fg); font-size: 13px;
+}
+.tabs { display: flex; gap: 8px; margin: 18px 0 14px; flex-wrap: wrap; align-items: center; }
+.tabs button.active { background: var(--btn-primary); color: var(--btn-primary-text); border-color: transparent; }
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 18px; box-shadow: var(--shadow);
+}
+.grid-workers {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px;
+}
+.worker-card { display: flex; flex-direction: column; gap: 10px; }
+.worker-metrics {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  background: var(--surface-alt); padding: 10px; border-radius: 8px; font-size: 13px;
+}
+.worker-metrics strong { display: block; font-size: 15px; }
+.pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 12px; font-weight: 500; background: var(--pill-bg); color: var(--text); white-space: nowrap;
+}
+.pill.ok, .pill.ready, .pill.success { background: var(--ok-bg); color: var(--ok-fg); }
+.pill.failed, .pill.interrupted, .pill.offline, .pill.blocked { background: var(--err-bg); color: var(--err-fg); }
+.pill.running, .pill.busy, .pill.paused, .pill.cancelling { background: var(--warn-bg); color: var(--warn-fg); }
+.pill.queued, .pill.remote { background: var(--info-bg); color: var(--info-fg); }
+.pill.kind { background: var(--accent-bg); color: var(--accent); }
+.jobs-layout { display: grid; grid-template-columns: minmax(380px, 44%) minmax(0, 1fr); gap: 18px; align-items: start; }
+@media (max-width: 980px) { .jobs-layout { grid-template-columns: 1fr; } }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+th, td { padding: 8px 9px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { font-weight: 600; color: var(--muted); white-space: nowrap; }
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover { background: var(--surface-alt); }
+tbody tr.selected { background: var(--accent-bg); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.diag-card {
+  margin: 14px 0; padding: 14px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface-alt);
+}
+.diag-card.is-error { border-color: var(--err-fg); }
+.diag-card h3 { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.diag-card ul { margin: 6px 0 0 18px; padding: 0; }
+.diag-excerpt {
+  margin: 10px 0 0; padding: 10px 12px; border-radius: 8px;
+  background: var(--log-bg); color: var(--log-text);
+  overflow-x: auto; max-height: 220px; font: 12px/1.55 ui-monospace, monospace; white-space: pre-wrap;
+}
+.log-box {
+  margin-top: 14px; border: 1px solid var(--border); border-radius: 10px;
+  overflow: hidden; background: var(--log-bg); color: var(--log-text);
+}
+.log-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px; background: var(--log-bar); font-size: 12px;
+}
+.log-bar input[type="search"] {
+  background: #223548; color: #e8f1f8; border-color: #364e66; padding: 4px 8px; min-width: 140px; flex: 1;
+}
+.log-bar button { background: #223548; color: #e8f1f8; border-color: #364e66; }
+#logPre {
+  margin: 0; padding: 12px 14px; height: 420px; overflow: auto;
+  font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
+}
+#logPre mark { background: #ffe394; color: #16212d; border-radius: 2px; }
+a.dl-link { color: var(--accent); text-decoration: none; font-weight: 500; }
+a.dl-link:hover { text-decoration: underline; }
+.meta-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px; margin: 12px 0; padding: 10px; background: var(--surface-alt); border-radius: 9px; font-size: 13px;
+}
+.meta-grid small { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">Kiln Builder</div>
+    <span id="healthBadge" class="pill" hidden></span>
+    <span id="featuresList" class="muted"></span>
+    <div class="row spacer">
+      <button id="themeBtn" type="button" class="small" title="Toggle light/dark theme">Theme: Auto</button>
+      <form id="authForm" class="row">
+        <input id="keyInput" type="password" placeholder="Builder API key" autocomplete="off" required>
+        <button id="connectBtn" class="primary" type="submit">Connect</button>
+        <button id="disconnectBtn" type="button" hidden>Disconnect</button>
+      </form>
+    </div>
+  </header>
+
+  <div id="banner" role="alert" hidden></div>
+  <div id="notice" role="status" hidden></div>
+
+  <div id="app" hidden>
+    <div class="tabs">
+      <button id="tabJobs" class="active" type="button">Jobs</button>
+      <button id="tabWorkers" type="button">Workers <span id="workerCount" class="pill">0</span></button>
+      <div class="row spacer">
+        <button id="refreshBtn" type="button" class="small">Refresh</button>
+        <button id="gcDryBtn" type="button" class="small">GC Dry Run</button>
+        <button id="gcRunBtn" type="button" class="small">Run GC</button>
+      </div>
+    </div>
+
+    <section id="viewJobs" class="jobs-layout">
+      <div class="card">
+        <div class="row" style="margin-bottom:12px">
+          <input id="jobFilter" type="search" placeholder="Filter ID, kind, arch, worker…" style="flex:1;min-width:140px">
+          <select id="statusFilter" aria-label="Filter by status">
+            <option value="">All statuses</option>
+            <option value="running">running</option>
+            <option value="queued">queued</option>
+            <option value="success">success</option>
+            <option value="failed">failed</option>
+            <option value="cancelled">cancelled</option>
+            <option value="interrupted">interrupted</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>ID</th><th>Kind</th><th>Arch</th><th>Status</th><th>Worker</th><th>Duration</th></tr>
+            </thead>
+            <tbody id="jobsBody"></tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <span id="jobsSummary" class="muted"></span>
+          <button id="olderBtn" type="button" class="small spacer" hidden>Load older</button>
+        </div>
+      </div>
+
+      <div class="card" id="detailCard">
+        <div id="detailEmpty" class="muted">Select a job to inspect live logs, structured diagnosis, and artifacts.</div>
+        <div id="detailBody" hidden>
+          <div class="row">
+            <h2 id="detailTitle" style="margin:0;font-size:18px"></h2>
+            <span id="detailStatus" class="pill"></span>
+            <span id="detailKind" class="pill kind"></span>
+            <div class="row spacer">
+              <button id="diagBtn" type="button" class="small">Diagnose</button>
+              <button id="cancelBtn" type="button" class="small danger" hidden>Cancel Job</button>
+            </div>
+          </div>
+          <div id="detailMeta" class="meta-grid"></div>
+          <div id="detailError" class="diag-card is-error" hidden></div>
+          <div id="diagCard" class="diag-card" hidden></div>
+
+          <div id="artifactsWrap" style="margin-top:14px" hidden>
+            <h3 style="margin:0 0 8px;font-size:15px">Artifacts</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>File</th><th>Size</th><th>SHA-256</th><th>Action</th></tr></thead>
+                <tbody id="artifactsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="log-box">
+            <div class="log-bar">
+              <strong>Build Log</strong>
+              <span id="logBytes" class="muted">0 B</span>
+              <input id="logSearch" type="search" placeholder="Highlight text…">
+              <label style="display:flex;align-items:center;gap:4px">
+                <input id="logFollow" type="checkbox" checked> Follow
+              </label>
+              <button id="logDownloadBtn" type="button" class="small">Download .log</button>
+            </div>
+            <pre id="logPre">Waiting for log output…</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="viewWorkers" hidden>
+      <div id="workersGrid" class="grid-workers"></div>
+    </section>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  const STORAGE_KEY = 'kilnd_builder_key';
+  const THEME_KEY = 'kilnd_theme';
+  const ANSI_COLORS = [
+    '#17212e','#f47777','#8fdb9a','#e9c775','#82b9ff','#d49aeb','#83dad9','#dbe4ed',
+    '#8a9aab','#ffaaaa','#b1f3b6','#ffe5a1','#abcfff','#ebbaed','#acf4f4','#ffffff'
+  ];
+
+  const state = {
+    key: sessionStorage.getItem(STORAGE_KEY) || '',
+    tab: 'jobs',
+    jobs: [],
+    nextBefore: null,
+    workers: [],
+    selectedId: null,
+    selectedJob: null,
+    logOffset: 0,
+    logRaw: '',
+    logTimer: null,
+    pollTimer: null,
+    diagLoadedFor: null
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, props, children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else if (k === 'onclick') node.addEventListener('click', v);
+        else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      }
+    }
+    if (children) {
+      for (const child of children) {
+        if (child !== null && child !== undefined) {
+          node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+        }
+      }
+    }
+    return node;
+  }
+
+  function fmtBytes(n) {
+    if (typeof n !== 'number' || !isFinite(n)) return '-';
+    if (n < 1024) return n + ' B';
+    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+    let v = n / 1024, i = 0;
+    while (v >= 1024 && i + 1 < units.length) { v /= 1024; i++; }
+    return v.toFixed(1) + ' ' + units[i];
+  }
+
+  function fmtDuration(sec) {
+    if (typeof sec !== 'number' || sec < 0) return '-';
+    sec = Math.floor(sec);
+    if (sec < 60) return sec + 's';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
+    return Math.floor(sec / 3600) + 'h ' + Math.floor((sec % 3600) / 60) + 'm';
+  }
+
+  function fmtTime(epoch) {
+    if (!epoch) return '-';
+    return new Date(epoch * 1000).toLocaleString();
+  }
+
+  function isTerminal(status) {
+    return status === 'success' || status === 'failed' || status === 'cancelled' || status === 'interrupted';
+  }
+
+  function showError(msg) {
+    const b = $('banner');
+    if (!msg) { b.hidden = true; b.textContent = ''; return; }
+    b.textContent = msg;
+    b.hidden = false;
+  }
+
+  function showNotice(msg) {
+    const n = $('notice');
+    if (!msg) { n.hidden = true; n.textContent = ''; return; }
+    n.textContent = msg;
+    n.hidden = false;
+  }
+
+  async function api(path, opts) {
+    const headers = Object.assign({}, (opts && opts.headers) || {});
+    if (state.key) headers['Authorization'] = 'Bearer ' + state.key;
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = (data && data.error && data.error.message) || ('HTTP ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function applyTheme(mode) {
+    if (mode === 'dark' || mode === 'light') {
+      document.documentElement.setAttribute('data-theme', mode);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+      mode = 'auto';
+    }
+    localStorage.setItem(THEME_KEY, mode);
+    $('themeBtn').textContent = 'Theme: ' + mode[0].toUpperCase() + mode.slice(1);
+  }
+
+  function ansiColor(n) {
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    if (n < 16) return ANSI_COLORS[n];
+    if (n >= 232) {
+      const g = 8 + (n - 232) * 10;
+      return 'rgb(' + g + ',' + g + ',' + g + ')';
+    }
+    const lv = [0, 95, 135, 175, 215, 255], idx = n - 16;
+    return 'rgb(' + lv[Math.floor(idx / 36)] + ',' + lv[Math.floor(idx / 6) % 6] + ',' + lv[idx % 6] + ')';
+  }
+
+  function renderLog() {
+    const pre = $('logPre');
+    const raw = state.logRaw;
+    const query = $('logSearch').value.trim().toLowerCase();
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = '';
+    if (!raw) {
+      pre.textContent = 'Waiting for log output…';
+      return;
+    }
+    const esc = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$))/g;
+    let cursor = 0;
+    let style = {};
+    const frag = document.createDocumentFragment();
+
+    function appendSegment(text) {
+      const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+      if (!clean) return;
+      const css = Object.entries(style).map(([k, v]) => k + ':' + v).join(';');
+      if (!query) {
+        if (!css) { frag.appendChild(document.createTextNode(clean)); return; }
+        const span = document.createElement('span');
+        span.setAttribute('style', css);
+        span.textContent = clean;
+        frag.appendChild(span);
+        return;
+      }
+      const lower = clean.toLowerCase();
+      let pos = 0;
+      while (pos < clean.length) {
+        const idx = lower.indexOf(query, pos);
+        if (idx === -1) {
+          const tail = clean.slice(pos);
+          if (css) { const s = document.createElement('span'); s.setAttribute('style', css); s.textContent = tail; frag.appendChild(s); }
+          else frag.appendChild(document.createTextNode(tail));
+          break;
+        }
+        if (idx > pos) {
+          const before = clean.slice(pos, idx);
+          if (css) { const s = document.createElement('span'); s.setAttribute('style', css); s.textContent = before; frag.appendChild(s); }
+          else frag.appendChild(document.createTextNode(before));
+        }
+        const m = document.createElement('mark');
+        m.textContent = clean.slice(idx, idx + query.length);
+        frag.appendChild(m);
+        pos = idx + query.length;
+      }
+    }
+
+    for (const match of raw.matchAll(esc)) {
+      appendSegment(raw.slice(cursor, match.index));
+      cursor = match.index + match[0].length;
+      if (!/^\x1b\[[\d;]*m$/.test(match[0])) continue;
+      const codes = match[0].slice(2, -1).split(';').map((s) => (s === '' ? 0 : Number(s)));
+      for (let i = 0; i < codes.length; i++) {
+        const c = codes[i];
+        if (c === 0) style = {};
+        else if (c === 1) style['font-weight'] = 'bold';
+        else if (c === 2) style.opacity = '.7';
+        else if (c === 22) { delete style['font-weight']; delete style.opacity; }
+        else if (c >= 30 && c <= 37) style.color = ANSI_COLORS[c - 30];
+        else if (c >= 90 && c <= 97) style.color = ANSI_COLORS[c - 82];
+        else if (c === 39) delete style.color;
+        else if (c === 38 && codes[i + 1] === 5 && i + 2 < codes.length) {
+          const col = ansiColor(codes[i + 2]);
+          if (col) style.color = col;
+          i += 2;
+        }
+      }
+    }
+    appendSegment(raw.slice(cursor));
+    pre.appendChild(frag);
+    $('logBytes').textContent = fmtBytes(new TextEncoder().encode(raw).length);
+    if ($('logFollow').checked && (atBottom || state.logOffset > 0)) {
+      pre.scrollTop = pre.scrollHeight;
+    }
+  }
+
+  function renderWorkers() {
+    const grid = $('workersGrid');
+    grid.textContent = '';
+    $('workerCount').textContent = String(state.workers.length);
+    if (!state.workers.length) {
+      grid.appendChild(el('div', { className: 'card muted', text: 'No workers registered or configured.' }));
+      return;
+    }
+    for (const w of state.workers) {
+      const st = w.status || {};
+      const online = st.online === true || w.online === true;
+      let label = 'ready';
+      if (!online) label = 'offline';
+      else if (w.paused) label = 'paused';
+      else if (st.blocked) label = 'blocked';
+      else if (st.busy) label = 'busy';
+
+      const mode = w.mode || 'socket';
+      const kinds = Array.isArray(w.kinds) && w.kinds.length ? w.kinds : ['arch-pkg'];
+      const labels = Array.isArray(w.labels) ? w.labels : [];
+      const profiles = Array.isArray(w.profiles) ? w.profiles : [];
+      const load = typeof st.load === 'number' ? st.load.toFixed(2) : '-';
+      const mem = typeof st.available === 'number' ? fmtBytes(st.available * 1024 * 1024) : '-';
+
+      const toggleBtn = el('button', {
+        type: 'button',
+        className: 'small',
+        text: w.paused ? 'Resume' : 'Pause',
+        onclick: async () => {
+          try {
+            const action = w.paused ? 'resume' : 'pause';
+            await api('/api/v1/workers/' + encodeURIComponent(w.id) + '/' + action, { method: 'POST' });
+            showNotice('Worker ' + w.id + ' ' + (w.paused ? 'resumed' : 'paused') + '.');
+            await loadWorkers();
+          } catch (e) { showError(e.message); }
+        }
+      });
+
+      const header = el('div', { className: 'row' }, [
+        el('strong', { text: w.id }),
+        el('span', { className: 'pill ' + mode, text: mode }),
+        el('span', { className: 'pill ' + label, text: label }),
+        el('div', { className: 'spacer' }, [toggleBtn])
+      ]);
+
+      const metrics = el('div', { className: 'worker-metrics' }, [
+        el('div', null, [el('span', { className: 'muted', text: 'Arch' }), el('strong', { text: w.arch || '-' })]),
+        el('div', null, [el('span', { className: 'muted', text: 'Load' }), el('strong', { text: load })]),
+        el('div', null, [el('span', { className: 'muted', text: 'Free Mem' }), el('strong', { text: mem })])
+      ]);
+
+      const tags = el('div', { className: 'row' });
+      for (const k of kinds) tags.appendChild(el('span', { className: 'pill kind', text: 'kind:' + k }));
+      for (const l of labels) tags.appendChild(el('span', { className: 'pill', text: l }));
+
+      const card = el('div', { className: 'card worker-card' }, [
+        header,
+        metrics,
+        tags,
+        el('div', { className: 'muted', text: 'Profiles: ' + (profiles.join(', ') || '-') })
+      ]);
+      if (st.blocked || st.error) {
+        card.appendChild(el('div', { className: 'muted', style: 'color:var(--err-fg)', text: String(st.blocked || st.error) }));
+      }
+      grid.appendChild(card);
+    }
+  }
+
+  function renderJobs() {
+    const tbody = $('jobsBody');
+    tbody.textContent = '';
+    const q = $('jobFilter').value.trim().toLowerCase();
+    const stFilter = $('statusFilter').value;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const filtered = state.jobs.filter((j) => {
+      if (stFilter && j.status !== stFilter) return false;
+      if (!q) return true;
+      const hay = [j.id, j.kind || 'arch-pkg', j.arch, j.status, j.worker || '', (j.labels || []).join(' ')].join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+    for (const j of filtered) {
+      const dur = j.started ? fmtDuration((j.finished || nowSec) - j.started) : '-';
+      const tr = el('tr', {
+        className: 'clickable' + (j.id === state.selectedId ? ' selected' : ''),
+        onclick: () => selectJob(j.id)
+      }, [
+        el('td', { className: 'mono', text: '#' + j.id }),
+        el('td', null, [el('span', { className: 'pill kind', text: j.kind || 'arch-pkg' })]),
+        el('td', { text: j.arch || '-' }),
+        el('td', null, [el('span', { className: 'pill ' + j.status, text: j.status })]),
+        el('td', { text: j.worker || '-' }),
+        el('td', { text: dur })
+      ]);
+      tbody.appendChild(tr);
+    }
+    $('jobsSummary').textContent = filtered.length + ' of ' + state.jobs.length + ' loaded jobs';
+    $('olderBtn').hidden = !state.nextBefore;
+  }
+
+  function renderDetail(job) {
+    state.selectedJob = job;
+    $('detailEmpty').hidden = true;
+    $('detailBody').hidden = false;
+    $('detailTitle').textContent = 'Job #' + job.id;
+    $('detailStatus').className = 'pill ' + job.status;
+    $('detailStatus').textContent = job.status;
+    $('detailKind').textContent = job.kind || 'arch-pkg';
+    $('cancelBtn').hidden = isTerminal(job.status) || job.status === 'cancelling';
+
+    const meta = $('detailMeta');
+    meta.textContent = '';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const items = [
+      ['Arch', job.arch || '-'],
+      ['Profile', job.profile || '-'],
+      ['Worker', job.worker || '-'],
+      ['Created', fmtTime(job.created)],
+      ['Duration', job.started ? fmtDuration((job.finished || nowSec) - job.started) : '-'],
+      ['Labels', (job.labels && job.labels.length) ? job.labels.join(', ') : '-']
+    ];
+    if (job.retries > 0) items.push(['Retries', String(job.retries)]);
+    for (const [k, v] of items) {
+      meta.appendChild(el('div', null, [el('small', { text: k }), document.createTextNode(v)]));
+    }
+
+    const errBox = $('detailError');
+    if (job.error) {
+      errBox.textContent = 'Error: ' + job.error;
+      errBox.hidden = false;
+    } else {
+      errBox.hidden = true;
+    }
+
+    const arts = Array.isArray(job.artifacts) ? job.artifacts : [];
+    const wrap = $('artifactsWrap');
+    const tbody = $('artifactsBody');
+    tbody.textContent = '';
+    if (arts.length) {
+      wrap.hidden = false;
+      for (const a of arts) {
+        const shareUrl = a.url ? new URL(a.url, window.location.origin).href : '';
+        const copyBtn = el('button', {
+          type: 'button',
+          className: 'small',
+          text: 'Copy Link',
+          onclick: async () => {
+            try {
+              await navigator.clipboard.writeText(shareUrl);
+              showNotice('Copied signed download URL for ' + a.name);
+            } catch (_) {
+              showNotice(shareUrl);
+            }
+          }
+        });
+        tbody.appendChild(el('tr', null, [
+          el('td', null, [
+            el('div', { text: a.name }),
+            el('div', { className: 'muted', text: a.media_type || '' })
+          ]),
+          el('td', { text: fmtBytes(a.size) }),
+          el('td', { className: 'mono', title: a.sha256 || '', text: (a.sha256 || '').slice(0, 14) + '…' }),
+          el('td', null, [
+            el('div', { className: 'row' }, [
+              el('a', { className: 'dl-link', href: shareUrl, text: 'Download' }),
+              copyBtn
+            ])
+          ])
+        ]));
+      }
+    } else {
+      wrap.hidden = true;
+    }
+  }
+
+  function renderDiagnosis(diag) {
+    const card = $('diagCard');
+    card.textContent = '';
+    if (!diag || !diag.analysis) { card.hidden = true; return; }
+    const a = diag.analysis;
+    card.hidden = false;
+    card.className = 'diag-card' + (a.category && a.category !== 'NONE' ? ' is-error' : '');
+    const title = el('h3', null, [
+      document.createTextNode('Diagnosis'),
+      el('span', { className: 'pill ' + (a.category === 'NONE' ? 'ok' : 'failed'), text: a.category || 'NONE' })
+    ]);
+    if (a.stage) title.appendChild(el('span', { className: 'pill', text: 'stage:' + a.stage }));
+    card.appendChild(title);
+    card.appendChild(el('div', { text: a.summary || '' }));
+
+    if (Array.isArray(a.missing_dependencies) && a.missing_dependencies.length) {
+      card.appendChild(el('div', { className: 'muted', style: 'margin-top:6px', text: 'Missing dependencies: ' + a.missing_dependencies.join(', ') }));
+    }
+    if (Array.isArray(a.failed_files) && a.failed_files.length) {
+      card.appendChild(el('div', { className: 'muted', style: 'margin-top:4px', text: 'Failed files: ' + a.failed_files.join(', ') }));
+    }
+    if (Array.isArray(a.suggested_actions) && a.suggested_actions.length) {
+      const ul = el('ul');
+      for (const act of a.suggested_actions) ul.appendChild(el('li', { text: act }));
+      card.appendChild(ul);
+    }
+    if (a.error_excerpt) {
+      card.appendChild(el('pre', { className: 'diag-excerpt', text: a.error_excerpt }));
+    }
+  }
+
+  async function loadDiagnosis(id) {
+    try {
+      const diag = await api('/api/v1/jobs/' + id + '/diagnosis');
+      if (state.selectedId === id) {
+        state.diagLoadedFor = id;
+        renderDiagnosis(diag);
+      }
+    } catch (e) { showError(e.message); }
+  }
+
+  async function pollLog(id) {
+    if (state.selectedId !== id) return;
+    try {
+      const page = await api('/api/v1/jobs/' + id + '/log?offset=' + state.logOffset + '&limit=131072');
+      if (state.selectedId !== id) return;
+      if (page.text) {
+        state.logRaw += page.text;
+        state.logOffset = page.next_offset;
+        renderLog();
+      }
+      if (!state.selectedJob || state.selectedJob.status !== page.status) {
+        const fresh = await api('/api/v1/jobs/' + id);
+        if (state.selectedId === id) {
+          renderDetail(fresh);
+          if ((fresh.status === 'failed' || fresh.status === 'interrupted') && state.diagLoadedFor !== id) {
+            loadDiagnosis(id);
+          }
+        }
+      }
+      if (!isTerminal(page.status) || page.text) {
+        state.logTimer = setTimeout(() => pollLog(id), page.text ? 200 : 1200);
+      }
+    } catch (e) {
+      showError(e.message);
+    }
+  }
+
+  async function selectJob(id) {
+    if (state.logTimer) { clearTimeout(state.logTimer); state.logTimer = null; }
+    state.selectedId = id;
+    state.logOffset = 0;
+    state.logRaw = '';
+    state.diagLoadedFor = null;
+    $('diagCard').hidden = true;
+    renderJobs();
+    renderLog();
+    try {
+      const job = await api('/api/v1/jobs/' + id);
+      if (state.selectedId !== id) return;
+      renderDetail(job);
+      if (job.status === 'failed' || job.status === 'interrupted') {
+        loadDiagnosis(id);
+      }
+      pollLog(id);
+    } catch (e) {
+      showError(e.message);
+    }
+  }
+
+  async function loadWorkers() {
+    const data = await api('/api/v1/workers');
+    state.workers = data.workers || [];
+    renderWorkers();
+  }
+
+  async function loadJobs(append) {
+    const route = append && state.nextBefore
+      ? '/api/v1/jobs?limit=50&before=' + state.nextBefore
+      : '/api/v1/jobs?limit=50';
+    const data = await api(route);
+    const list = data.jobs || [];
+    if (append) {
+      const seen = new Set(state.jobs.map((j) => j.id));
+      for (const j of list) if (!seen.has(j.id)) state.jobs.push(j);
+    } else {
+      state.jobs = list;
+    }
+    state.nextBefore = data.next_before || null;
+    renderJobs();
+  }
+
+  async function connect() {
+    showError('');
+    showNotice('');
+    try {
+      const health = await api('/api/v1/health');
+      sessionStorage.setItem(STORAGE_KEY, state.key);
+      $('healthBadge').textContent = 'API v' + health.api_version + ' · ' + health.status;
+      $('healthBadge').className = 'pill ok';
+      $('healthBadge').hidden = false;
+      $('featuresList').textContent = Array.isArray(health.features) ? health.features.join(' · ') : '';
+      $('keyInput').hidden = true;
+      $('connectBtn').hidden = true;
+      $('disconnectBtn').hidden = false;
+      $('app').hidden = false;
+      await Promise.all([loadWorkers(), loadJobs(false)]);
+      if (state.pollTimer) clearInterval(state.pollTimer);
+      state.pollTimer = setInterval(() => {
+        loadWorkers().catch(() => {});
+        loadJobs(false).catch(() => {});
+      }, 5000);
+    } catch (e) {
+      showError('Connection failed: ' + e.message);
+      $('app').hidden = true;
+    }
+  }
+
+  function disconnect() {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    if (state.logTimer) { clearTimeout(state.logTimer); state.logTimer = null; }
+    state.key = '';
+    sessionStorage.removeItem(STORAGE_KEY);
+    $('keyInput').value = '';
+    $('keyInput').hidden = false;
+    $('connectBtn').hidden = false;
+    $('disconnectBtn').hidden = true;
+    $('healthBadge').hidden = true;
+    $('featuresList').textContent = '';
+    $('app').hidden = true;
+    showError('');
+    showNotice('');
+  }
+
+  function setTab(tab) {
+    state.tab = tab;
+    $('tabJobs').classList.toggle('active', tab === 'jobs');
+    $('tabWorkers').classList.toggle('active', tab === 'workers');
+    $('viewJobs').hidden = tab !== 'jobs';
+    $('viewWorkers').hidden = tab !== 'workers';
+  }
+
+  $('authForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    state.key = $('keyInput').value.trim();
+    if (state.key) connect();
+  });
+  $('disconnectBtn').addEventListener('click', disconnect);
+  $('tabJobs').addEventListener('click', () => setTab('jobs'));
+  $('tabWorkers').addEventListener('click', () => setTab('workers'));
+  $('refreshBtn').addEventListener('click', () => {
+    Promise.all([loadWorkers(), loadJobs(false)]).catch((e) => showError(e.message));
+  });
+  $('olderBtn').addEventListener('click', () => loadJobs(true).catch((e) => showError(e.message)));
+  $('jobFilter').addEventListener('input', renderJobs);
+  $('statusFilter').addEventListener('change', renderJobs);
+  $('logSearch').addEventListener('input', renderLog);
+  $('diagBtn').addEventListener('click', () => {
+    if (state.selectedId) loadDiagnosis(state.selectedId);
+  });
+  $('cancelBtn').addEventListener('click', async () => {
+    if (!state.selectedId) return;
+    try {
+      const updated = await api('/api/v1/jobs/' + state.selectedId + '/cancel', { method: 'POST', body: '{}' });
+      renderDetail(updated);
+      await loadJobs(false);
+    } catch (e) { showError(e.message); }
+  });
+  $('logDownloadBtn').addEventListener('click', () => {
+    if (!state.selectedId) return;
+    const blob = new Blob([state.logRaw], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'kiln-job-' + state.selectedId + '.log';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  async function runGc(dryRun) {
+    try {
+      const report = await api('/api/v1/gc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: dryRun })
+      });
+      const rj = (report.removed_jobs || []).length;
+      const rb = (report.removed_blobs || []).length;
+      showNotice(
+        (dryRun ? 'GC dry run: ' : 'GC completed: ') +
+        fmtBytes(report.freed_bytes || 0) + ' ' +
+        (dryRun ? 'reclaimable' : 'freed') +
+        ' (' + rj + ' jobs, ' + rb + ' blobs).'
+      );
+      if (!dryRun) await loadJobs(false);
+    } catch (e) { showError(e.message); }
+  }
+  $('gcDryBtn').addEventListener('click', () => runGc(true));
+  $('gcRunBtn').addEventListener('click', () => runGc(false));
+
+  const themes = ['auto', 'light', 'dark'];
+  applyTheme(localStorage.getItem(THEME_KEY) || 'auto');
+  $('themeBtn').addEventListener('click', () => {
+    const cur = localStorage.getItem(THEME_KEY) || 'auto';
+    applyTheme(themes[(themes.indexOf(cur) + 1) % themes.length]);
+  });
+
+  if (state.key) {
+    $('keyInput').value = state.key;
+    connect();
+  }
+})();
+</script>
+</body>
+</html>

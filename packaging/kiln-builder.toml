@@ -2,17 +2,36 @@ listen = "127.0.0.1:8790"
 storage = "/var/lib/kiln-builder"
 key_file = "/etc/kiln-builder/key"
 # Or replace key_file with key = "..."
+# Separate Bearer key for distributed pull workers (`kilnd agent`); falls back to key_file if omitted:
+# worker_key_file = "/etc/kiln-builder/worker.key"
+# Or replace worker_key_file with worker_key = "..."
 # public_url = "https://build.example.org/builder"
 # database = "/var/lib/kiln-builder/builder.db"
 # max_upload_bytes = 2147483648
+# Enable distributed outbound pull-based workers (`kilnd agent -c worker.toml`):
+# allow_remote_workers = true
+# Worker lease duration in seconds (15-3600, default: 90):
+# lease_seconds = 90
+# Automatic requeue attempts when a worker lease expires (0-5, default: 1):
+# max_retries = 1
+
+# [retention]
+# jobs_per_package = 100
+# blobs_days = 14
+# interval_hours = 24
 
 [workers.native]
 arch = "x86_64"
 socket = "/run/kiln-native/worker.sock"
+# kinds = ["arch-pkg", "image"]
+# labels = ["native", "fast"]
+# weight = 100
 
 [workers.qemu-static]
 arch = "aarch64"
 socket = "/run/kiln-qemu-user/worker.sock"
+# kinds = ["arch-pkg"]
+# labels = ["emulated"]
 
 # [recipe_sources]
 # demorepo = "https://github.com/xiaohuirong/demorepo.git"

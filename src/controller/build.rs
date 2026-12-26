@@ -108,7 +108,7 @@ impl App {
             }
             writeln!(
                 &*log,
-                "==> {n} / {} / {}",
+                "==> {n} / {} / {}\n==> [kiln:stage=prepare]",
                 self.arch, self.config["builder"]
             )?;
             if self.allowed("compat", n) {
@@ -205,6 +205,7 @@ impl App {
             if (external || node.is_some()) && self.allowed("compat", n) && !prepared {
                 self.hook_stage(id, &work, &deps, log, "pre_build")?;
             }
+            writeln!(&*log, "==> [kiln:stage=build]")?;
             if external {
                 self.service_build(
                     id,

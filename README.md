@@ -1,6 +1,6 @@
 # Kiln
 
-用 Rust 编写的 Arch Linux 构建服务。`kiln` 提供配方同步、构建管理、Web 控制台、只读 MCP 和 pacman 仓库发布。`kilnd` 提供独立构建服务，`kilnc` 是它的命令行客户端。
+用 Rust 编写的 Arch Linux 构建服务。`kiln` 提供配方同步、构建管理、Web 控制台、三角色权限控制、MCP 工具服务、磁盘保留 GC 和 pacman 仓库发布。`kilnd` 提供支持多任务类型、分布式拉取 Worker 和内置 Web 看板的独立构建服务，`kilnc` 是它的命令行客户端。
 
 - [独立构建服务 kilnd、客户端 kilnc 与 HTTP API](docs/builder.md)
 - [模块设计与数据模型](docs/architecture.md)
@@ -15,7 +15,7 @@ cargo build --locked --release
 ./target/release/kiln serve demo.toml
 ```
 
-访问 http://127.0.0.1:8787 ，从另一个终端用 `cat state/demo/token` 获取管理令牌。只读令牌位于 `state/demo/reader-token`。选择 hello，调度器会先归档 base-demo。演示模式只生成 tar.gz。所有相对路径从进程工作目录解析。
+访问 http://127.0.0.1:8787 ，从另一个终端用 `cat state/demo/token` 获取管理令牌。AI 协作令牌（草稿编辑、试构建、检查上游）位于 `state/demo/agent-token`，只读令牌位于 `state/demo/reader-token`。选择 hello，调度器会先归档 base-demo。演示模式只生成 tar.gz。所有相对路径从进程工作目录解析。
 
 [配方示例仓库](https://github.com/xiaohuirong/demorepo) 的 packages 目录包含实际 PKGBUILD 和 lilac.yaml。安装其中的 kiln 包后可编辑 /etc/kiln/server.toml 并启动 kiln.service。默认示例使用 127.0.0.1:8787，令牌在 /var/lib/kiln/demo 下。服务不会在安装时自动启动。
 
@@ -40,11 +40,33 @@ mirror_dir = "/srv/mirrors/archlinux"
 - 可选 `git_url`、`git_path` 和 `interval`（秒）用于定时同步 main 分支。首次同步建立基线，之后 `build_changes = true` 会处理变更目录。定时任务检查 `watch` 指定的包，省略 `watch` 时检查仓库里的受管包。用 `check_updates = false` 关闭定时 nvchecker 检查，用 `update_threads` 配置并行更新数。
 - arch 模式使用管理员准备的 Arch rootfs、bubblewrap 和 makepkg。mirror_dir 指向本地官方镜像，需有 core、extra、pool 目录。仅提供构建所需的系统文件、公开密钥环和 pacman 数据库，切勿向构建环境提供私钥。默认隔离网络，加入 network 的包共享宿主网络。未设置 rootfs 时调用对应的 devtools 构建命令。
 - 在主配置的 `compat` 列表开启 Lilac Python 更新钩子，需要本地 `rootfs`、`mirror_dir`、Python 和 updpkgsums。管理器在隔离工作区更新 PKGBUILD、本地文件和 VCS 版本。配置 `git_url` 时，服务账号用已有 Git 凭证将配方变更提交并推送到 main，再排队构建。可用 `git_author`、`git_email` 指定提交者。配方上游冲突记录在更新日志中。钩子自身的 AUR 写回仅记录日志。插件模式 `builder = "plugin"` 以服务账号执行受信的绝对路径 `plugin`，依次传入包名、架构和输出目录。
-- 管理员可发布构建产物。Arch 发布需 GnuPG、repo-add、bsdtar 和 signing_key。验证成功后切换镜像快照，可在控制台重新激活历史版本。公开路径为 /mirror/仓库名/架构/。日志、源码和快照需要自行规划磁盘清理。
+- 管理员可发布构建产物。Arch 发布需 GnuPG、repo-add、bsdtar 和 signing_key。验证成功后切换镜像快照，可在控制台重新激活历史版本。公开路径为 /mirror/仓库名/架构/。
+- 配置加载执行严格 Schema 校验，未知配置项会报错并给出拼写相近的键名提示。可用 `[retention]` 配置保留策略（`jobs_per_package`、`releases`、`sources`、`blobs_days`、`interval_hours`），开启定时或在控制台 / API / CLI 中手动执行磁盘垃圾回收（GC）。
+- 原生 Clean Chroot 构建器支持根用户只读策略文件 `/etc/kiln/native-policy.toml`（root 拥有且不可组/全局写），可自定义 `chroots_dir`、`jobs_dir`、`qemu_tools_dir`、`runner_user`、`build_user`、各架构 `[arches.<arch>]`（`pacman_conf`/`makepkg_conf`）及 `[profiles]` 命令映射。
+
+## 运维命令
+
+```sh
+kiln config-check server.toml                # 严格校验配置 Schema（含拼写建议）
+kiln doctor server.toml [--json]             # 检查配置、依赖工具、rootfs、签名与 nvchecker
+kiln gc server.toml [REPO] [--dry-run]       # 清理过期任务、历史快照、旧源码与未引用缓存
+kiln init-worker ./worker-dir                # 生成 worker.toml 模板与 qemu-user 辅助脚本
+kilnd doctor [-c FILE] [--worker] [--json]   # 检查独立构建服务端或 Worker 环境
+kilnd gc [-c FILE] [--dry-run] [--keep-jobs N] [--blobs-days N]
+kilnd agent -c worker.toml                   # 启动分布式出站拉取式构建代理
+```
+
+## Web 控制台与独立构建器
+
+Kiln 控制台提供「总览队列」（跨架构队列统计、活跃/失败/未发布筛选与软件包 × 架构状态矩阵）、「构建记录」（含结构化失败诊断卡片与「构建输入与溯源」折叠面板）、「配方仓库」、「构建节点」、「批次与日志」（批次详情与 `manager`/`scheduler`/`publish` 服务日志）和「Lilac 兼容性」视图，并支持 `#arch=...&page=...&pkg=...&job=...` URL 深度链接。
+
+`kilnd` 内置 Web 看板（访问 `GET /`），提供任务队列、实时日志、结构化诊断、Worker 暂停/恢复和存储 GC 操作。独立构建器支持多任务类型（`arch-pkg`、`.qcow2`/`.iso` 等 `image` 构建、`custom` 自定义驱动），既可连接本地 Unix 套接字 Worker，也可通过 `kilnd agent -c worker.toml` 接入跨网段的分布式出站拉取 Worker。详见 [独立构建器文档](docs/builder.md)。
 
 ## 接口与远程执行
 
-HTTP API 位于 /api/v1，使用 Bearer 令牌。GET /jobs、/jobs/ID/log、/jobs/ID/diagnosis、/plans/包名 可用于查询。POST /jobs 接受 `{"package":"hello"}`。发布、取消、重试均需管理令牌。运行 `kiln mcp server.toml` 可通过标准输入输出提供只读工具，使用回环地址和 reader-token。
+HTTP API 位于 /api/v1，使用 Bearer 令牌并划分三类角色：`token`（`admin`，完整管理权限）、`agent-token`（`agent`，仅允许读取状态、保存/丢弃配方草稿、发起不可发布的试构建及检查上游版本）、`reader-token`（`reader`，严格只读）。常用查询接口包括 `GET /overview`、`GET /jobs`、`GET /jobs/ID/log`、`GET /jobs/ID/diagnosis`、`GET /plans/包名`，以及 `POST /gc` 触发清理。`POST /jobs` 接受 `{"package":"hello"}`。发布、取消、重试、节点控制与 GC 均需管理员令牌。
+
+运行 `kiln mcp CONFIG [REPOSITORY]` 可通过标准输入输出提供 19 个只读 MCP 工具（连接本地回环服务，使用 `reader-token` 或 `reader_file`）。添加 `--allow-trial`（或在配置中设 `mcp_allow_trial = true`）后，MCP 自动改用 `agent-token`（或 `agent_file`），额外开放 `save_draft`、`discard_draft`、`trial_build`、`check_upstream` 四个安全协作工具，让 AI Agent 在不触碰 Git `main` 和不发布产物的前提下完成诊断与试构建验证。
 
 远端安装同架构的 Kiln 和 /etc/kiln/worker.toml，参考 deploy/worker.toml。调度端设置 node 为已验证 SSH 主机名。用户级安装可用 `python deploy/send-worker.py user@host`，需设置 user_worker=true。该脚本上传 target/release/kiln，目标主机必须能执行该二进制。使用独立低权限账号和受限 SSH 密钥。远端没有动态节点发现或自动故障迁移。
 
@@ -57,6 +79,7 @@ cargo build --locked
 python tests/git.py
 python tests/ui.py
 python tests/smoke.py
+python tests/platform_upgrades.py
 ```
 
 测试需要 Python、Git、Node.js、nvchecker、GnuPG、tar、bsdtar 和 repo-add。tests/production.py 需要预先准备的 rootfs 和本地镜像。tests/live.py 会访问真实外部系统，SSH 模式通过 KILN_SSH_NODE 指定主机。
@@ -67,7 +90,7 @@ python tests/smoke.py
 
 登录后进入「配方仓库」，搜索包名并选择文件。支持包目录第一层、文件名符合 Kiln 命名规则的 UTF-8 普通文本，单文件上限 128 KiB。反向代理的请求体上限建议设为 1 MiB，以容纳 JSON 转义。
 
-管理员可以保存共享草稿、预览差异和试构建。草稿在 SQLite 中持久化，保存不会修改 Git 快照或触发构建。试构建仅将当前文件的草稿加入任务快照，其他文件与依赖取自当前仓库。试构建不能发布，日志对只读账号可见。配方会执行代码，只允许受信任的管理员操作。
+管理员和 AI 协作者（`agent-token`）可以保存共享草稿、预览差异和试构建。草稿在 SQLite 中持久化，保存不会修改 Git 快照或触发构建。试构建仅将当前文件的草稿加入任务快照，其他文件与依赖取自当前仓库。试构建不能发布，日志对只读账号可见。配方会执行代码，只允许受信任的管理员或受控代理操作。
 
 对于配置了 HTTPS GitHub 源并已同步的实例，可通过安全上下文中的「提交到 GitHub」写入 main。浏览器使用临时输入的仓库 Contents 读写令牌直接请求 GitHub，提交时检查远端文件版本。成功后请求 Kiln 同步，由 build_changes 决定是否启动正式构建。同步失败时请先核对远端记录。若出现冲突，先复制草稿，再丢弃并基于最新版本重新编辑。
 

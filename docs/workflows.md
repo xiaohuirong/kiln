@@ -27,7 +27,7 @@ arch = "x86_64"
 publish = "manual"
 ~~~
 
-仓库的状态目录默认是 `state/<仓库>`，也可单独指定。默认仓库提供原有的 `/api/v1/` 路由。具体仓库的控制台位于 `/repositories/<仓库>/`。该仓库的 API 以同一路径为前缀，附加架构再加 `targets/<架构>/`。镜像统一通过 `/mirror/<仓库>/<架构>/` 访问。管理员和只读请求分别使用对应仓库的 `token` 和 `reader-token`。`kiln scan CONFIG REPOSITORY`、`kiln audit CONFIG REPOSITORY` 和 `kiln mcp CONFIG REPOSITORY` 可选择仓库。
+仓库的状态目录默认是 `state/<仓库>`，也可单独指定。默认仓库提供原有的 `/api/v1/` 路由。具体仓库的控制台位于 `/repositories/<仓库>/`。该仓库的 API 以同一路径为前缀，附加架构再加 `targets/<架构>/`。镜像统一通过 `/mirror/<仓库>/<架构>/` 访问。管理员、AI 协作者和只读请求分别使用对应仓库的 `token`、`agent-token` 和 `reader-token`。`kiln scan CONFIG REPOSITORY`、`kiln audit CONFIG REPOSITORY`、`kiln gc CONFIG REPOSITORY [--dry-run]` 和 `kiln mcp CONFIG REPOSITORY [--allow-trial]` 可选择仓库。启动前可用 `kiln config-check CONFIG` 与 `kiln doctor CONFIG [--json]` 校验配置和宿主环境。
 
 ## 定时构建与 Git 变更
 
@@ -81,18 +81,44 @@ Content-Type: application/json
 
 编辑器的试构建使用草稿副本执行，结果供检查，控制台不会提供发布操作。正式构建使用已同步的配方或准备后的版本。
 
-## 调度、日志与重试
+## AI Agent 安全试构建工作流
+
+Kiln 通过独立角色 `agent-token` 和 MCP `--allow-trial` 将 AI 代理严格限制在「诊断 → 草稿修改 → 隔离试构建」闭环内，不触碰 Git `main`，也无法触发正式构建或发布产物：
+
+1. 默认 `kiln mcp CONFIG [REPOSITORY]` 读取 `reader-token`（或 `reader_file`），仅提供 19 个只读工具（`health`、`overview`、`nodes`、`jobs`、`diagnose`、`log`、`plan`、`history`、`list_recipes`、`recipe_files`、`read_recipe`、`batches`、`batch_detail`、`update_log`、`job_inputs`、`job_artifacts`、`package_builds`、`recipe_versions`、`service_logs`）。
+2. 启动 `kiln mcp CONFIG [REPOSITORY] --allow-trial`（或在配置中设 `mcp_allow_trial = true`）后，MCP 自动读取 `agent-token`（或 `agent_file`），额外开放 4 个协作工具：`save_draft`、`discard_draft`、`trial_build`、`check_upstream`。
+3. 典型修复流程：AI 先通过 `overview` / `diagnose` 定位失败任务的结构化根因，再用 `read_recipe` 读取文件与 `etag`，调用 `save_draft` 保存草稿到 SQLite，最后调用 `trial_build` 在目标架构执行不可发布的隔离试构建，并通过 `diagnose` / `log` 验证修复结果。管理员确认无误后在控制台预览差异并提交到 Git。
+
+## 调度、诊断、日志与存储清理
 
 | 查什么 | 接口 |
 | --- | --- |
+| 跨架构总览、活跃队列与包 × 架构矩阵 | `GET /api/v1/overview` |
 | 最近批次、单个批次 | `GET /api/v1/batches`、`GET /api/v1/batches/<批次>` |
 | 一次配方更新的日志 | `GET /api/v1/batches/<批次>/logs/<包>` |
 | 配方版本历史 | `GET /api/v1/recipe-versions/<包>` |
 | 架构的 Worker、采样和暂停状态 | `GET /api/v1/nodes` |
-| 构建状态、依赖阻塞和发布异常 | `GET /api/v1/jobs/<任务>`、`GET /api/v1/jobs/<任务>/diagnosis` |
+| 构建状态与结构化失败诊断 | `GET /api/v1/jobs/<任务>`、`GET /api/v1/jobs/<任务>/diagnosis` |
 | 构建实时日志 | `GET /api/v1/jobs/<任务>/log` 和 `GET /api/v1/jobs/<任务>/log/raw/<字节偏移>` |
 | 配方和产物摘要 | `GET /api/v1/jobs/<任务>/inputs`、`GET /api/v1/jobs/<任务>/artifacts` |
 | 主管理器、调度器和发布器的日志 | `GET /api/v1/logs/manager`、`GET /api/v1/logs/scheduler`、`GET /api/v1/logs/publish` |
+| 触发磁盘保留策略 GC（管理员） | `POST /api/v1/gc`（可选 `{"dry_run": true}`） |
+
+`GET /api/v1/overview` 汇总所有架构的 `summary`（活跃、排队、近期失败、包总数、在线 Worker 数）、各架构近期任务 `targets`、按优先状态排序的 `matrix`（软件包 × 架构最新状态）及 `recent_batches`，驱动控制台的「总览队列」视图。
+
+`GET /api/v1/jobs/<任务>/diagnosis` 保留兼容字段 `code` 与 `job`，并新增结构化 `analysis` 对象，自动剥离 ANSI 转义序列并解析阶段标记，返回 `category`（如 `DEPENDENCY_MISSING`、`CHECKSUM_MISMATCH`、`COMPILE_ERROR`、`OOM_KILLED`、`TIMEOUT`、`PATCH_FAILED` 等）、`stage`、`summary`、`missing_dependencies`、`failed_files`、`error_excerpt` 和 `suggested_actions`。
+
+可在顶层、仓库级或 `[targets.<架构>]` 中配置 `[retention]` 控制磁盘保留策略：
+
+~~~toml
+[retention]
+jobs_per_package = 20   # 每包保留最近任务目录数（默认 20；活跃/已发布/最新成功及被引用依赖始终保留）
+releases = 5            # 每架构保留镜像世代数（默认 5；mirror/current 始终保留）
+sources = 10            # 保留历史 Git 快照数（默认 10；当前修订始终保留）
+interval_hours = 24     # 后台定时 GC 周期（小时）；0 或省略表示仅手动触发
+~~~
+
+管理员可随时调用 `POST /api/v1/gc`（传入 `{"dry_run": true}` 可仅统计待释放空间）或在宿主机运行 `kiln gc CONFIG [REPOSITORY] [--dry-run]` 执行清理。
 
 用任务 ID 依次核对配方提交、实际 Worker、依赖产物及构建日志。编译失败后，管理员可修复配方，再手动强制构建。资源不足时任务保留排队。暂停架构的 Worker 池会停止新的派发，已运行的任务继续。用调度日志中的 Worker 估计、候选排除原因和实测耗时调整 `scheduler` 和 `worker_pool`。
 

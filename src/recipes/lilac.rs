@@ -250,13 +250,18 @@ pub fn profile(config: &V, y: &V, arch: &str) -> Result<String> {
         .get(configured)
         .and_then(V::as_str)
         .unwrap_or(configured);
+    let explicitly_allowed = config["profiles"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|v| v == prefix));
     ensure!(
-        prefix == default
-            || arch == "x86_64"
-                && matches!(
-                    prefix,
-                    "multilib" | "archlinuxcn-x86_64" | "archoream-x86_64"
-                ),
+        valid(prefix)
+            && (prefix == default
+                || explicitly_allowed
+                || (arch == "x86_64"
+                    && matches!(
+                        prefix,
+                        "multilib" | "archlinuxcn-x86_64" | "archoream-x86_64"
+                    ))),
         "unsupported build prefix {prefix}"
     );
     Ok(prefix.to_owned())

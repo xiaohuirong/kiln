@@ -1,7 +1,156 @@
 use crate::*;
+use std::collections::BTreeMap;
 use tiny_http::{Header, Request, Response, ResponseBox, Server};
 fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
+}
+fn read_log_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let offset = meta.len().saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+fn overview(apps: &[Arc<App>]) -> Result<V> {
+    let primary = &apps[0];
+    let architectures: Vec<&String> = apps.iter().map(|t| &t.arch).collect();
+    let mut matrix_map: BTreeMap<String, BTreeMap<String, V>> = BTreeMap::new();
+    if let Ok(V::Array(items)) = primary.inventory() {
+        for item in items {
+            if let Some(name) = item["name"].as_str() {
+                matrix_map.entry(name.to_owned()).or_default();
+            }
+        }
+    }
+    let mut total_active = 0usize;
+    let mut total_queued = 0i64;
+    let mut failed_recent = 0usize;
+    let mut online_workers = 0usize;
+    let mut targets_out = Vec::with_capacity(apps.len());
+    for target in apps {
+        let info = target.node_info()?;
+        let active_count = info["active"].as_array().map_or(0, Vec::len);
+        let queued_count = info["queued"].as_i64().unwrap_or(0);
+        let paused = info["paused"].as_bool().unwrap_or(false);
+        let slots = info["slots"].as_u64().unwrap_or(0);
+        total_active += active_count;
+        total_queued += queued_count;
+        if let Some(workers) = info["workers"].as_array().filter(|w| !w.is_empty()) {
+            online_workers += workers
+                .iter()
+                .filter(|w| w["sample"]["online"] == true)
+                .count();
+        } else if info["sample"]["online"] == true {
+            online_workers += 1;
+        }
+        let db = target.db()?;
+        let mut q = db.prepare(
+            "select j.id,j.name,j.status,j.created,j.finished,r.worker,j.published,exists(select 1 from trials where job=j.id)
+             from jobs j left join build_runs r on j.id=r.job
+             order by j.id desc limit 15",
+        )?;
+        let recent_jobs = q
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "status": r.get::<_, String>(2)?,
+                    "created": r.get::<_, i64>(3)?,
+                    "finished": r.get::<_, Option<i64>>(4)?,
+                    "worker": r.get::<_, Option<String>>(5)?,
+                    "published": r.get::<_, bool>(6)?,
+                    "trial": r.get::<_, bool>(7)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        failed_recent += recent_jobs
+            .iter()
+            .filter(|j| matches!(j["status"].as_str(), Some("failed" | "interrupted")))
+            .count();
+        let mut mq = db.prepare(
+            "select j.name,j.id,j.status,j.published,exists(select 1 from trials where job=j.id)
+             from (select name,max(id) latest from jobs group by name) s
+             join jobs j on j.id=s.latest",
+        )?;
+        let mut mrows = mq.query([])?;
+        while let Some(r) = mrows.next()? {
+            let name: String = r.get(0)?;
+            let entry = json!({
+                "id": r.get::<_, i64>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "published": r.get::<_, bool>(3)?,
+                "trial": r.get::<_, bool>(4)?,
+            });
+            matrix_map
+                .entry(name)
+                .or_default()
+                .insert(target.arch.clone(), entry);
+        }
+        targets_out.push(json!({
+            "arch": target.arch,
+            "active": active_count,
+            "queued": queued_count,
+            "paused": paused,
+            "slots": slots,
+            "recent_jobs": recent_jobs,
+        }));
+    }
+    let mut matrix: Vec<(u8, String, V)> = matrix_map
+        .into_iter()
+        .map(|(package, statuses)| {
+            let mut rank = 2u8;
+            for st in statuses.values() {
+                match st["status"].as_str() {
+                    Some("running" | "queued" | "cancelling") => {
+                        rank = 0;
+                        break;
+                    }
+                    Some("failed" | "interrupted" | "skipped") if rank > 1 => {
+                        rank = 1;
+                    }
+                    _ => {}
+                }
+            }
+            let row = json!({
+                "package": package,
+                "statuses": statuses,
+            });
+            (rank, package, row)
+        })
+        .collect();
+    matrix.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total_packages = matrix.len();
+    let matrix: Vec<V> = matrix.into_iter().map(|(_, _, row)| row).collect();
+    let recent_batches = match primary.batches(None)? {
+        V::Array(mut items) => {
+            items.truncate(10);
+            items
+        }
+        _ => Vec::new(),
+    };
+    Ok(json!({
+        "repo": primary.name,
+        "revision": primary.revision(),
+        "architectures": architectures,
+        "summary": {
+            "active": total_active,
+            "queued": total_queued,
+            "failed_recent": failed_recent,
+            "total_packages": total_packages,
+            "online_workers": online_workers,
+        },
+        "targets": targets_out,
+        "matrix": matrix,
+        "recent_batches": recent_batches,
+    }))
 }
 fn data(v: V, code: u16) -> ResponseBox {
     Response::from_string(v.to_string())
@@ -117,18 +266,69 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
     }
     let authorized = |token: &str| {
         r.headers().iter().any(|h| {
-            h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {token}")
+            h.field.equiv("Authorization")
+                && h.value
+                    .as_str()
+                    .strip_prefix("Bearer ")
+                    .is_some_and(|presented| ct_eq(presented, token))
         })
     };
     let admin = authorized(&a.token);
-    if !(admin || method == "GET" && authorized(&a.reader)) {
+    let agent = !admin && authorized(&a.agent);
+    let reader = !admin && !agent && authorized(&a.reader);
+    if !(admin || agent || reader) {
         return Ok(data(json!({"error":"authorization required"}), 401));
     }
+    if method != "GET" {
+        if admin {
+            // full access
+        } else if agent {
+            let allowed = matches!(
+                parts.as_slice(),
+                ["", "api", "v1", "recipes", _, _] | ["", "api", "v1", "check", _]
+            );
+            if !allowed {
+                return Ok(data(json!({"error":"admin role required"}), 403));
+            }
+        } else {
+            return Ok(data(json!({"error":"authorization required"}), 401));
+        }
+    }
     if let ["", "api", "v1", "recipes", pkg, tail @ ..] = parts.as_slice() {
-        let (v, status) = recipes::handle(&apps[0], a, pkg, tail, admin, &method, r.as_reader())?;
+        let (v, status) = recipes::handle(
+            &apps[0],
+            a,
+            pkg,
+            tail,
+            admin || agent,
+            &method,
+            r.as_reader(),
+        )?;
         return Ok(data(v, status));
     }
     let v = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["", "api", "v1", "overview"]) => overview(apps)?,
+        ("POST", ["", "api", "v1", "gc"]) => {
+            let mut body = String::new();
+            r.as_reader().take(4097).read_to_string(&mut body)?;
+            ensure!(body.len() <= 4096, "body too large");
+            let dry_run = if body.trim().is_empty() {
+                false
+            } else {
+                let input: V = serde_json::from_str(&body)?;
+                input
+                    .get("dry_run")
+                    .map(|v| v.as_bool().context("dry_run must be a boolean"))
+                    .transpose()?
+                    .unwrap_or(false)
+            };
+            let results = apps
+                .iter()
+                .enumerate()
+                .map(|(idx, target)| target.gc(idx == 0, dry_run))
+                .collect::<Result<Vec<_>>>()?;
+            json!({"results": results})
+        }
         ("GET", ["", "api", "v1", "lilac"]) => apps[0].report()?,
         ("GET", ["", "api", "v1", "nodes"]) => V::Array(
             apps.iter()
@@ -157,7 +357,7 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
         ("GET", ["", "api", "v1", "health"]) => {
             a.db()?
                 .query_row("select count(*) from jobs", [], |r| r.get::<_, i64>(0))?;
-            json!({"repo":a.name,"target_note":a.config["target_note"],"architectures":apps.iter().map(|a|&a.arch).collect::<Vec<_>>(),"arch":a.arch,"status":"ok","role":if admin{"admin"}else{"reader"},"workers":a.worker_capacity(),"node":a.config["node"],"revision":a.revision(),"version":env!("CARGO_PKG_VERSION")})
+            json!({"repo":a.name,"target_note":a.config["target_note"],"architectures":apps.iter().map(|a|&a.arch).collect::<Vec<_>>(),"arch":a.arch,"status":"ok","role":if admin{"admin"}else if agent{"agent"}else{"reader"},"workers":a.worker_capacity(),"node":a.config["node"],"revision":a.revision(),"version":env!("CARGO_PKG_VERSION")})
         }
         ("POST", ["", "api", "v1", "jobs", id, "cancel"]) => a.cancel(num(id)?)?,
         ("POST", ["", "api", "v1", "jobs", id, "retry"]) => {
@@ -201,17 +401,15 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
             json!({"sha256":hash,"input":serde_json::from_str::<V>(&manifest)?})
         }
         ("GET", ["", "api", "v1", "jobs", id, "diagnosis"]) => {
-            let j = a.jobs(num(id)?)?;
-            let code = match j["status"].as_str() {
-                Some("failed") if j["error"].as_str().unwrap_or("").contains("hooks") => {
-                    "HOOK_UNSUPPORTED"
-                }
-                Some("failed") => "BUILD_FAILED",
-                Some("interrupted") => "SERVER_RESTART",
-                Some("skipped") => "DEPENDENCY_FAILED",
-                _ => "NONE",
-            };
-            json!({"code":code,"job":j,"log":format!("jobs/{id}/log")})
+            let job_id = num(id)?;
+            let j = a.jobs(job_id)?;
+            let log_tail = read_log_tail(&a.job(job_id).join("log"), 128 * 1024);
+            let analysis = diagnosis::analyze(
+                j["status"].as_str().unwrap_or(""),
+                j["error"].as_str().unwrap_or(""),
+                &log_tail,
+            );
+            json!({"code":analysis["code"],"analysis":analysis,"job":j,"log":format!("jobs/{id}/log")})
         }
         ("GET", ["", "api", "v1", "packages"]) => apps[0].inventory()?,
         ("GET", ["", "api", "v1", "jobs"]) => {
@@ -340,7 +538,7 @@ pub fn serve(repositories: Vec<Vec<Arc<App>>>) -> Result<()> {
         }
     }
     thread::scope(|scope| {
-        for _ in 0..6 {
+        for _ in 0..24 {
             scope.spawn(|| {
                 for mut r in server.incoming_requests() {
                     let res = route(&repositories, &mut r)
