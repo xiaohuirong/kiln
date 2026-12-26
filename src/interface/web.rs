@@ -353,6 +353,18 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
         ("GET", ["", "api", "v1", "recipe-versions", package]) => {
             apps[0].recipe_versions(package)?
         }
+        ("GET", ["", "api", "v1", "recipe-history", package]) => apps[0].recipe_history(package)?,
+        ("GET", ["", "api", "v1", "recipe-history", package, rev]) => {
+            apps[0].recipe_at_revision(package, rev, None)?
+        }
+        ("GET", ["", "api", "v1", "recipe-history", package, rev, tail @ ..])
+            if !tail.is_empty() =>
+        {
+            apps[0].recipe_at_revision(package, rev, Some(&tail.join("/")))?
+        }
+        ("GET", ["", "api", "v1", "recipe-diff", package, from, to]) => {
+            apps[0].recipe_diff(package, from, to)?
+        }
         ("POST", ["", "api", "v1", "releases", id, "activate"]) => a.activate(num(id)?)?,
         ("GET", ["", "api", "v1", "health"]) => {
             a.db()?

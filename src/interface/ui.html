@@ -402,16 +402,70 @@ td button{padding:4px 10px;font-size:12.5px;font-family:var(--mono)}
 }
 .matrix-btn:hover{border-color:var(--accent)}
 
-/* Recipe Editor */
-#tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 10px;padding-bottom:10px;border-bottom:1px solid var(--border)}
-#tabs button{padding:5px 11px;font-size:12.5px;font-family:var(--mono);border-radius:7px;background:var(--surface-2)}
-#tabs button.chosen{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600}
-#code,#diff{
-  display:block;width:100%;height:54vh;padding:15px 16px;margin:12px 0;resize:vertical;
-  background:var(--term-bg);color:var(--term-text);border:1px solid var(--term-border);border-radius:10px;
-  font:13px/1.65 var(--mono);tab-size:4;overflow:auto;white-space:pre;
+/* Recipe Editor & Syntax Highlighting */
+#tabs,#snapTabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 10px;padding-bottom:10px;border-bottom:1px solid var(--border)}
+#tabs button,#snapTabs button{padding:5px 11px;font-size:12.5px;font-family:var(--mono);border-radius:7px;background:var(--surface-2)}
+#tabs button.chosen,#snapTabs button.chosen{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600}
+.code-wrap{
+  position:relative;display:grid;grid-template-columns:46px minmax(0,1fr);
+  height:54vh;min-height:240px;margin:12px 0;
+  background:var(--term-bg);border:1px solid var(--term-border);border-radius:10px;overflow:hidden;
 }
-#diff{white-space:pre-wrap;overflow-wrap:anywhere}
+.code-wrap:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.code-gutter{
+  margin:0;padding:15px 8px 15px 4px;text-align:right;user-select:none;overflow:hidden;
+  background:var(--term-bar);border-right:1px solid var(--term-border);color:var(--term-muted);
+  font:13px/1.65 var(--mono);
+}
+.code-stage{position:relative;min-width:0;height:100%;overflow:hidden}
+#codeHighlight,#code{
+  position:absolute;inset:0;margin:0;width:100%;height:100%;padding:15px 16px;border:none;
+  font:13px/1.65 var(--mono);tab-size:4;white-space:pre;overflow:auto;word-wrap:normal;letter-spacing:0;
+}
+#codeHighlight{pointer-events:none;color:var(--term-text);background:transparent}
+#code{
+  background:transparent;color:transparent;-webkit-text-fill-color:transparent;
+  caret-color:#f97316;resize:none;outline:none;box-shadow:none;
+}
+#code::selection{background:rgba(96,165,250,.32)}
+.hl-com{color:#7d8590;font-style:italic}
+.hl-kw{color:#ff7b72;font-weight:600}
+.hl-pkg{color:#79c0ff;font-weight:600}
+.hl-fn{color:#d2a8ff;font-weight:600}
+.hl-var{color:#ffa657}
+.hl-str{color:#a5d6ff}
+.hl-num{color:#79c0ff}
+.hl-flag{color:#7ee787}
+.hl-key{color:#7ee787;font-weight:600}
+.hl-add{color:#86efac}
+.hl-del{color:#fca5a5}
+.hl-hunk{color:#93c5fd;font-weight:600}
+#diff,#historyDiff,#snapshotCode{
+  display:block;width:100%;max-height:58vh;min-height:180px;padding:14px 16px;margin:12px 0;
+  background:var(--term-bg);color:var(--term-text);border:1px solid var(--term-border);border-radius:10px;
+  font:12.5px/1.65 var(--mono);tab-size:4;overflow:auto;white-space:pre;
+}
+.diff-line{display:block;padding:0 8px;margin:0 -8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.diff-line.add{background:rgba(34,197,94,.14);color:#86efac}
+.diff-line.del{background:rgba(239,68,68,.15);color:#fca5a5}
+.diff-line.hunk{background:rgba(59,130,246,.16);color:#93c5fd;margin-top:6px;padding-block:2px;font-weight:600}
+.diff-line.hdr{color:#e2e8f0;font-weight:700;margin-top:8px;padding-block:3px;border-top:1px solid rgba(255,255,255,.08)}
+.diff-bar{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;margin:12px 0;
+  background:var(--surface-2);border:1px solid var(--border);border-radius:10px;
+}
+.diff-bar select{flex:1;min-width:190px;max-width:340px;font-size:12.5px;font-family:var(--mono);padding:6px 10px}
+.commit-list{display:grid;gap:8px;margin:10px 0 14px;max-height:280px;overflow-y:auto;padding-right:2px}
+.commit-card{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:10px 13px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);
+}
+.commit-card.active{border-color:var(--accent);background:var(--accent-soft)}
+.commit-main{min-width:0;flex:1}
+.commit-subj{font-weight:600;font-size:13.5px;overflow-wrap:anywhere}
+.commit-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;font-size:12px;color:var(--text-3)}
+.commit-files{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
+.commit-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 #actions{padding-top:8px;border-top:1px solid var(--border)}
 
 /* Node Cards */
@@ -689,23 +743,62 @@ dialog .row{margin-top:16px;justify-content:flex-end}
           <div class="row">
             <h2 id="recipeName">选择软件包</h2>
             <span class="pill mono" id="rev"></span>
+            <div class="filter-group" id="repoModeSwitch" hidden>
+              <button id="repoModeEdit" class="chosen" type="button">源码编辑</button>
+              <button id="repoModeHistory" type="button">提交历史 &amp; Diff</button>
+            </div>
             <button id="reload" class="sm spacer" type="button">重新加载</button>
           </div>
-          <div id="tabs"></div>
-          <div id="editor" hidden>
-            <div class="row">
-              <small id="notice" role="status" style="font-weight:600"></small>
-              <button id="compare" class="sm spacer" type="button">查看差异</button>
+          <div id="repoEditPane">
+            <div id="tabs"></div>
+            <div id="editor" hidden>
+              <div class="row">
+                <small id="notice" role="status" style="font-weight:600"></small>
+                <span class="pill mono" id="langBadge"></span>
+                <button id="compare" class="sm spacer" type="button">查看差异</button>
+              </div>
+              <div class="code-wrap" id="codeWrap">
+                <pre class="code-gutter" id="codeGutter" aria-hidden="true">1</pre>
+                <div class="code-stage">
+                  <pre id="codeHighlight" aria-hidden="true"></pre>
+                  <textarea id="code" wrap="off" spellcheck="false" autocapitalize="off" aria-label="配方源码"></textarea>
+                </div>
+              </div>
+              <pre id="diff" hidden></pre>
+              <div id="actions" class="row">
+                <button id="save" type="button">保存草稿</button>
+                <label class="row" style="gap:6px;font-size:13px">构建目标 <select id="trialArch"></select></label>
+                <button id="trial" type="button">试构建</button>
+                <button id="commit" type="button">提交到 GitHub</button>
+                <button id="discard" class="danger" type="button">丢弃草稿</button>
+                <small style="width:100%">所有架构共用此配方与草稿。试构建和提交仅使用当前文件已保存草稿，试构建产物不可发布。</small>
+              </div>
             </div>
-            <textarea id="code" wrap="off" spellcheck="false" autocapitalize="off" aria-label="配方源码"></textarea>
-            <pre id="diff" hidden></pre>
-            <div id="actions" class="row">
-              <button id="save" type="button">保存草稿</button>
-              <label class="row" style="gap:6px;font-size:13px">构建目标 <select id="trialArch"></select></label>
-              <button id="trial" type="button">试构建</button>
-              <button id="commit" type="button">提交到 GitHub</button>
-              <button id="discard" class="danger" type="button">丢弃草稿</button>
-              <small style="width:100%">所有架构共用此配方与草稿。试构建和提交仅使用当前文件已保存草稿，试构建产物不可发布。</small>
+          </div>
+          <div id="repoHistoryPane" hidden>
+            <div class="diff-bar">
+              <small style="font-weight:600">任意两版 Diff</small>
+              <select id="diffFrom" aria-label="基准版本"></select>
+              <span style="color:var(--text-3)">→</span>
+              <select id="diffTo" aria-label="目标版本"></select>
+              <button id="swapDiff" class="sm" type="button" title="交换对比方向">⇄</button>
+              <button id="runDiff" class="sm primary" type="button">对比差异</button>
+              <span id="diffStats" class="row spacer"></span>
+            </div>
+            <div id="historyNotice" class="empty-state" hidden></div>
+            <div class="commit-list" id="historyCommits"></div>
+            <div class="row" id="historyViewBar" hidden>
+              <div class="filter-group">
+                <button id="histTabDiff" class="chosen" type="button">Diff 差异</button>
+                <button id="histTabSnap" type="button">历史快照源码</button>
+              </div>
+              <small id="historyViewMeta" class="mono"></small>
+              <button id="loadSnapToDraft" class="sm spacer" type="button" hidden>载入此版本到编辑器</button>
+            </div>
+            <pre id="historyDiff" hidden></pre>
+            <div id="snapshotWrap" hidden>
+              <div id="snapTabs"></div>
+              <pre id="snapshotCode"></pre>
             </div>
           </div>
         </article>
@@ -871,6 +964,194 @@ function parseHash(){
 }
 function storageKey(){return 'kiln:token:'+location.pathname}
 
+const PKGBUILD_VARS=new Set(['pkgname','pkgbase','pkgver','pkgrel','epoch','pkgdesc','arch','url','license','groups','depends','makedepends','checkdepends','optdepends','provides','conflicts','replaces','backup','options','install','changelog','source','noextract','validpgpkeys','md5sums','sha1sums','sha224sums','sha256sums','sha384sums','sha512sums','b2sums','source_x86_64','source_aarch64','sha256sums_x86_64','sha256sums_aarch64','b2sums_x86_64','b2sums_aarch64'])
+const SH_KW=new Set(['if','then','else','elif','fi','for','in','do','done','while','until','case','esac','function','local','export','readonly','unset','return','exit','shift','break','continue','set','shopt'])
+const PY_KW=new Set(['def','class','import','from','as','if','elif','else','for','in','while','return','yield','with','try','except','finally','raise','pass','break','continue','and','or','not','is','lambda','True','False','None','global','nonlocal','assert','del'])
+
+function detectLang(name){
+  const n=(name||'').toLowerCase()
+  if(n==='pkgbuild'||n.endsWith('.sh')||n.endsWith('.bash')||n.endsWith('.install'))return 'pkgbuild'
+  if(n.endsWith('.yaml')||n.endsWith('.yml'))return 'yaml'
+  if(n.endsWith('.py'))return 'python'
+  if(n.endsWith('.toml')||n.endsWith('.conf')||n.endsWith('.service')||n.endsWith('.desktop'))return 'ini'
+  if(n.endsWith('.json'))return 'json'
+  if(n.endsWith('.patch')||n.endsWith('.diff'))return 'diff'
+  return 'text'
+}
+
+function appendTok(parent,text,cls){
+  if(!text)return
+  if(!cls){parent.append(text);return}
+  const s=document.createElement('span');s.className=cls;s.textContent=text;parent.append(s)
+}
+
+function highlightLine(parent,line,lang){
+  if(lang==='diff'){
+    if(line.startsWith('+++')||line.startsWith('---')||line.startsWith('diff '))return appendTok(parent,line,'hl-pkg')
+    if(line.startsWith('@@'))return appendTok(parent,line,'hl-hunk')
+    if(line.startsWith('+'))return appendTok(parent,line,'hl-add')
+    if(line.startsWith('-'))return appendTok(parent,line,'hl-del')
+    return appendTok(parent,line,'')
+  }
+  if(lang==='yaml'||lang==='ini'){
+    const cm=line.match(/^(\s*#.*)$/)
+    if(cm)return appendTok(parent,line,'hl-com')
+    const sec=lang==='ini'&&line.match(/^(\s*\[[^\]]+\]\s*)$/)
+    if(sec)return appendTok(parent,line,'hl-fn')
+    const kv=line.match(lang==='yaml'?/^(\s*-?\s*)([A-Za-z0-9_.-]+)(\s*:\s*)(.*)$/:/^(\s*)([A-Za-z0-9_.-]+)(\s*=\s*)(.*)$/)
+    if(kv){
+      appendTok(parent,kv[1],'')
+      appendTok(parent,kv[2],'hl-key')
+      appendTok(parent,kv[3],'')
+      const rest=kv[4]
+      const cIdx=rest.indexOf(' #')
+      const val=cIdx>=0?rest.slice(0,cIdx):rest
+      const cmt=cIdx>=0?rest.slice(cIdx):''
+      if(/^(true|false|null|yes|no|on|off)$/i.test(val.trim()))appendTok(parent,val,'hl-kw')
+      else if(/^-?\d+(\.\d+)?$/.test(val.trim()))appendTok(parent,val,'hl-num')
+      else if(/^['"].*['"]$/.test(val.trim()))appendTok(parent,val,'hl-str')
+      else appendTok(parent,val,'hl-str')
+      if(cmt)appendTok(parent,cmt,'hl-com')
+      return
+    }
+    const li=line.match(/^(\s*-\s+)(.*)$/)
+    if(li){
+      appendTok(parent,li[1],'hl-kw')
+      appendTok(parent,li[2],'hl-str')
+      return
+    }
+    return appendTok(parent,line,'')
+  }
+  if(lang==='json'){
+    const re=/"(?:\\.|[^"\\])*"(?=\s*:)|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?/g
+    let last=0
+    for(const m of line.matchAll(re)){
+      appendTok(parent,line.slice(last,m.index),'')
+      const tok=m[0]
+      let cls='hl-num'
+      if(tok.startsWith('"'))cls=line[m.index+tok.length]===':'?'hl-key':'hl-str'
+      else if(/^(true|false|null)$/.test(tok))cls='hl-kw'
+      appendTok(parent,tok,cls)
+      last=m.index+tok.length
+    }
+    appendTok(parent,line.slice(last),'')
+    return
+  }
+  if(lang==='python'){
+    const re=/#.*$|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|@[A-Za-z_]\w*|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b/g
+    let last=0
+    for(const m of line.matchAll(re)){
+      appendTok(parent,line.slice(last,m.index),'')
+      const tok=m[0]
+      let cls=''
+      if(tok.startsWith('#'))cls='hl-com'
+      else if(tok.startsWith("'")||tok.startsWith('"'))cls='hl-str'
+      else if(tok.startsWith('@'))cls='hl-fn'
+      else if(/^\d/.test(tok))cls='hl-num'
+      else if(PY_KW.has(tok))cls='hl-kw'
+      else if(line[m.index+tok.length]==='(')cls='hl-fn'
+      appendTok(parent,tok,cls)
+      last=m.index+tok.length
+    }
+    appendTok(parent,line.slice(last),'')
+    return
+  }
+  if(lang==='pkgbuild'){
+    const fnDecl=line.match(/^(\s*)([A-Za-z_][A-Za-z0-9_.-]*)(\s*\(\)\s*\{?)(.*)$/)
+    if(fnDecl){
+      appendTok(parent,fnDecl[1],'')
+      appendTok(parent,fnDecl[2],'hl-fn')
+      appendTok(parent,fnDecl[3],'hl-kw')
+      if(fnDecl[4])highlightLine(parent,fnDecl[4],lang)
+      return
+    }
+    const re=/(?:^|\s)#.*$|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\$\{[^}]+\}|\$[A-Za-z0-9_@*#?]+|\b[A-Za-z_][A-Za-z0-9_]*(?=\+?=)|--?[A-Za-z0-9][A-Za-z0-9_-]*|\b[A-Za-z_][A-Za-z0-9_]*\b/g
+    let last=0
+    for(const m of line.matchAll(re)){
+      appendTok(parent,line.slice(last,m.index),'')
+      const tok=m[0]
+      let cls=''
+      if(tok.trimStart().startsWith('#'))cls='hl-com'
+      else if(tok.startsWith("'")||tok.startsWith('"'))cls='hl-str'
+      else if(tok.startsWith('$'))cls='hl-var'
+      else if(tok.startsWith('-'))cls='hl-flag'
+      else if(PKGBUILD_VARS.has(tok)&&line[m.index+tok.length]==='=')cls='hl-pkg'
+      else if(line[m.index+tok.length]==='='||line.slice(m.index+tok.length,m.index+tok.length+2)==='+=')cls='hl-var'
+      else if(SH_KW.has(tok))cls='hl-kw'
+      appendTok(parent,tok,cls)
+      last=m.index+tok.length
+    }
+    appendTok(parent,line.slice(last),'')
+    return
+  }
+  appendTok(parent,line,'')
+}
+
+function renderHighlighted(target,text,filename){
+  const lang=detectLang(filename)
+  const frag=document.createDocumentFragment()
+  const lines=(text||'').replace(/\r\n?/g,'\n').split('\n')
+  for(let i=0;i<lines.length;i++){
+    highlightLine(frag,lines[i],lang)
+    if(i+1<lines.length)frag.append('\n')
+  }
+  if(text.endsWith('\n'))frag.append(' ')
+  target.replaceChildren(frag)
+  return lang
+}
+
+function renderUnifiedDiff(container,diffText){
+  const frag=document.createDocumentFragment()
+  if(!diffText||!diffText.trim()){
+    const s=document.createElement('span');s.className='hl-com';s.textContent='两个版本在此包目录下没有文件差异。'
+    frag.append(s);container.replaceChildren(frag);return
+  }
+  for(const line of diffText.replace(/\r\n?/g,'\n').split('\n')){
+    const span=document.createElement('span')
+    let cls='diff-line'
+    if(line.startsWith('diff --git ')||line.startsWith('--- ')||line.startsWith('+++ ')||line.startsWith('index ')||line.startsWith('new file')||line.startsWith('deleted file'))cls+=' hdr'
+    else if(line.startsWith('@@'))cls+=' hunk'
+    else if(line.startsWith('+'))cls+=' add'
+    else if(line.startsWith('-'))cls+=' del'
+    span.className=cls
+    span.textContent=line===''?' ':line
+    frag.append(span)
+  }
+  container.replaceChildren(frag)
+}
+
+function computeLineDiff(aText,bText){
+  const a=aText.replace(/\r\n?/g,'\n').split('\n'),b=bText.replace(/\r\n?/g,'\n').split('\n')
+  if(a.length===b.length&&a.every((v,i)=>v===b[i]))return ''
+  let p=0,sa=a.length,sb=b.length
+  while(p<sa&&p<sb&&a[p]===b[p])p++
+  while(sa>p&&sb>p&&a[sa-1]===b[sb-1]){sa--;sb--}
+  const ma=a.slice(p,sa),mb=b.slice(p,sb)
+  let ops=[]
+  if(ma.length*mb.length<=400000){
+    const n=ma.length,m=mb.length
+    const dp=Array.from({length:n+1},()=>new Uint32Array(m+1))
+    for(let i=n-1;i>=0;i--)for(let j=m-1;j>=0;j--){
+      dp[i][j]=ma[i]===mb[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1])
+    }
+    let i=0,j=0
+    while(i<n&&j<m){
+      if(ma[i]===mb[j]){ops.push([' ',ma[i++]]);j++}
+      else if(dp[i+1][j]>=dp[i][j+1])ops.push(['-',ma[i++]])
+      else ops.push(['+',mb[j++]])
+    }
+    while(i<n)ops.push(['-',ma[i++]])
+    while(j<m)ops.push(['+',mb[j++]])
+  }else{
+    for(const l of ma)ops.push(['-',l])
+    for(const l of mb)ops.push(['+',l])
+  }
+  const ctxPre=a.slice(Math.max(0,p-3),p).map(l=>' '+l)
+  const ctxPost=a.slice(sa,Math.min(a.length,sa+3)).map(l=>' '+l)
+  const header='@@ -'+(Math.max(1,p-2))+','+(ctxPre.length+ma.length+ctxPost.length)+' +'+(Math.max(1,p-2))+','+(ctxPre.length+mb.length+ctxPost.length)+' @@'
+  return [header,...ctxPre,...ops.map(([s,l])=>s+l),...ctxPost].join('\n')
+}
+
 function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initialPage='tasks',initialArch=''){
   const $=id=>main.querySelector('#'+id), show=(id,t)=>{const el=$(id);if(el)el.textContent=t}
   const mirrorRoot=/\/repositories\/[^/]+\/$/.test(location.pathname)?'../../':''
@@ -922,7 +1203,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   async function api(path,body,scope){
     if(scope===undefined){
-      scope=(path.startsWith('recipes/')||path==='packages'||path==='sync'||path==='overview'||path==='batches'||path.startsWith('batches/')||path==='lilac'||path==='nodes'||path.startsWith('nodes/'))?'':prefix
+      scope=(path.startsWith('recipes/')||path.startsWith('recipe-history/')||path.startsWith('recipe-diff/')||path==='packages'||path==='sync'||path==='overview'||path==='batches'||path.startsWith('batches/')||path==='lilac'||path==='nodes'||path.startsWith('nodes/'))?'':prefix
     }
     const hasBody=body!==undefined&&body!==null
     const headers={Authorization:'Bearer '+token}
@@ -1730,13 +2011,38 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     else if(activePage==='tasks')refresh().catch(e=>show('err',e.message))
   },2500)
 
-  // Recipe Editor
-  const code=$('code')
-  let pkg='',file='',doc=null,original='',names=[],working=false
+  // Recipe Editor, Syntax Highlighting & Git History / Diff
+  const code=$('code'),codeHighlight=$('codeHighlight'),codeGutter=$('codeGutter')
+  let pkg='',file='',doc=null,original='',names=[],working=false,repoMode='edit'
+  let historyState={pkg:'',commits:[],selectedRev:'',snapFile:'',snapText:''}
   const dirty=()=>doc&&code.value!==original
   const leave=()=>!dirty()||confirm('放弃未保存的编辑？')
   const endpoint=()=>'recipes/'+pkg+'/'+file
   window.onbeforeunload=e=>{if(dirty()){e.preventDefault();e.returnValue=''}}
+  function syncCodeOverlay(){
+    const text=code.value
+    const lang=renderHighlighted(codeHighlight,text,file)
+    show('langBadge',lang==='text'?'PLAIN':lang.toUpperCase())
+    const count=Math.max(1,text.split('\n').length)
+    let nums=''
+    for(let i=1;i<=count;i++)nums+=i+(i<count?'\n':'')
+    codeGutter.textContent=nums
+    codeHighlight.scrollTop=code.scrollTop
+    codeHighlight.scrollLeft=code.scrollLeft
+    codeGutter.scrollTop=code.scrollTop
+  }
+  code.onscroll=()=>{
+    codeHighlight.scrollTop=code.scrollTop
+    codeHighlight.scrollLeft=code.scrollLeft
+    codeGutter.scrollTop=code.scrollTop
+  }
+  function setRepoMode(mode){
+    repoMode=mode
+    $('repoEditPane').hidden=mode!=='edit'
+    $('repoHistoryPane').hidden=mode!=='history'
+    $('repoModeEdit').classList.toggle('chosen',mode==='edit')
+    $('repoModeHistory').classList.toggle('chosen',mode==='history')
+  }
   function run(fn){
     return guard(async()=>{
       if(working)return
@@ -1765,16 +2071,19 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     if(!next)throw Error('没有可查看的文本文件')
     const data=await api('recipes/'+name+'/'+next)
     pkg=name;file=next;filterPackages();show('recipeName',pkg)
+    $('repoModeSwitch').hidden=false
     buttons('tabs',list.files,file,f=>openRecipe(pkg,f))
     render(data)
+    if(repoMode==='history')await loadRecipeHistory(pkg)
     syncHash()
   }
   function render(data){
     doc=data;code.value=doc.draft??doc.text;original=code.value
     code.readOnly=!canEdit||doc.conflict
     $('editor').hidden=false;$('actions').hidden=!canEdit
-    $('diff').hidden=true;code.hidden=false;show('compare','查看差异')
+    $('diff').hidden=true;$('codeWrap').hidden=false;show('compare','查看差异')
     show('rev',doc.revision?'main · '+doc.revision.slice(0,10):'本地快照')
+    syncCodeOverlay()
     updateEditor()
   }
   function updateEditor(){
@@ -1786,23 +2095,150 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('commit').hidden=!admin||!doc.github||!doc.revision||!isSecureContext
     $('trial').disabled=$('commit').disabled=!saved||dirty()||doc.conflict||doc.text===doc.draft
   }
-  code.oninput=updateEditor
+  code.oninput=()=>{syncCodeOverlay();updateEditor()}
   $('compare').onclick=()=>{
     const preview=$('diff').hidden
-    $('diff').hidden=!preview;code.hidden=preview;show('compare',preview?'返回编辑':'查看差异')
+    $('diff').hidden=!preview;$('codeWrap').hidden=preview;show('compare',preview?'返回编辑':'查看差异')
     if(!preview)return
-    const a=doc.text.replace(/\r\n?/g,'\n').split('\n'),b=code.value.split('\n')
-    let i=0,x=a.length,y=b.length
-    while(i<x&&i<y&&a[i]===b[i])i++
-    while(x>i&&y>i&&a[x-1]===b[y-1]){x--;y--}
-    show('diff',x===i&&y===i?'没有差异':'@@ 第 '+(i+1)+' 行 @@\n')
-    for(const [lines,sign,color] of [[a.slice(i,x),'− ','#fca5a5'],[b.slice(i,y),'+ ','#86efac']]){
-      if(!lines.length)continue
-      const span=document.createElement('span');span.style.color=color
-      span.textContent=lines.map(line=>sign+line+'\n').join('')
-      $('diff').append(span)
-    }
+    const unified=computeLineDiff(doc.text,code.value)
+    if(!unified){show('diff','没有差异');return}
+    renderUnifiedDiff($('diff'),unified)
   }
+
+  // Package Git History & Two-Commit Diff
+  function setHistoryView(view){
+    $('histTabDiff').classList.toggle('chosen',view==='diff')
+    $('histTabSnap').classList.toggle('chosen',view==='snap')
+    $('historyDiff').hidden=view!=='diff'
+    $('snapshotWrap').hidden=view!=='snap'
+    $('loadSnapToDraft').hidden=view!=='snap'||!canEdit||!historyState.snapFile
+  }
+  $('histTabDiff').onclick=()=>setHistoryView('diff')
+  $('histTabSnap').onclick=()=>setHistoryView('snap')
+
+  async function runCommitDiff(from,to){
+    if(!pkg||!from||!to)return
+    const data=await api('recipe-diff/'+encodeURIComponent(pkg)+'/'+encodeURIComponent(from)+'/'+encodeURIComponent(to),undefined,'')
+    $('historyViewBar').hidden=false
+    setHistoryView('diff')
+    const short=v=>v==='empty'?'初始空目录':v==='current'?'当前最新':v.slice(0,10)
+    show('historyViewMeta',short(from)+' → '+short(to))
+    const stats=$('diffStats');stats.replaceChildren()
+    const a=document.createElement('span');a.className='pill ok mono';a.textContent='+'+data.additions
+    const d=document.createElement('span');d.className='pill bad mono';d.textContent='-'+data.deletions
+    stats.append(a,d)
+    renderUnifiedDiff($('historyDiff'),data.diff)
+  }
+
+  async function openSnapshot(rev,preferredFile){
+    historyState.selectedRev=rev
+    for(const c of $('historyCommits').children)c.classList.toggle('active',c.dataset.sha===rev)
+    const listing=await api('recipe-history/'+encodeURIComponent(pkg)+'/'+encodeURIComponent(rev),undefined,'')
+    const files=listing.files||[]
+    const target=files.includes(preferredFile)?preferredFile:files[0]
+    $('historyViewBar').hidden=false
+    show('historyViewMeta','快照 '+rev.slice(0,10)+(target?' · '+target:''))
+    $('snapTabs').replaceChildren()
+    for(const f of files){
+      const b=document.createElement('button');b.type='button';b.textContent=f
+      b.classList.toggle('chosen',f===target)
+      b.onclick=guard(()=>openSnapshot(rev,f))
+      $('snapTabs').append(b)
+    }
+    if(!target){
+      historyState.snapFile='';historyState.snapText=''
+      show('snapshotCode','此提交中该包目录没有可预览的文本文件。')
+      setHistoryView('snap')
+      return
+    }
+    const content=await api('recipe-history/'+encodeURIComponent(pkg)+'/'+encodeURIComponent(rev)+'/'+target.split('/').map(encodeURIComponent).join('/'),undefined,'')
+    historyState.snapFile=target;historyState.snapText=content.text||''
+    renderHighlighted($('snapshotCode'),historyState.snapText,target)
+    setHistoryView('snap')
+  }
+
+  $('loadSnapToDraft').onclick=run(async()=>{
+    if(!historyState.snapFile||!canEdit)return
+    if(!confirm('将历史版本 '+historyState.selectedRev.slice(0,10)+' 的 '+historyState.snapFile+' 内容载入编辑器？（不会自动保存，需确认后点保存草稿）'))return
+    setRepoMode('edit')
+    if(file!==historyState.snapFile){
+      await openRecipe(pkg,historyState.snapFile)
+    }
+    code.value=historyState.snapText
+    syncCodeOverlay();updateEditor()
+  })
+
+  async function loadRecipeHistory(name){
+    if(!name)return
+    const data=await api('recipe-history/'+encodeURIComponent(name),undefined,'')
+    historyState={pkg:name,commits:data.commits||[],selectedRev:'',snapFile:'',snapText:''}
+    const commits=historyState.commits
+    $('historyCommits').replaceChildren()
+    $('diffStats').replaceChildren()
+    $('historyViewBar').hidden=true;$('historyDiff').hidden=true;$('snapshotWrap').hidden=true
+    if(!data.git){
+      $('historyNotice').hidden=false
+      show('historyNotice','当前仓库为本地目录模式（未配置 git_url 同步），暂无 Git 提交历史。')
+      $('diffFrom').replaceChildren();$('diffTo').replaceChildren()
+      return
+    }
+    if(!commits.length){
+      $('historyNotice').hidden=false
+      show('historyNotice','此软件包在已同步的 Git 历史中暂无提交记录。')
+      $('diffFrom').replaceChildren();$('diffTo').replaceChildren()
+      return
+    }
+    $('historyNotice').hidden=true
+    const opts=commits.map((c,idx)=>new Option((idx===0?'[最新] ':'')+c.short+' · '+c.subject.slice(0,40),c.sha))
+    $('diffFrom').replaceChildren(...opts.map(o=>o.cloneNode(true)),new Option('初始空目录 (empty)','empty'))
+    $('diffTo').replaceChildren(...opts.map(o=>o.cloneNode(true)))
+    $('diffTo').value=commits[0].sha
+    $('diffFrom').value=commits.length>1?commits[1].sha:'empty'
+
+    for(let idx=0;idx<commits.length;idx++){
+      const c=commits[idx],parentSha=commits[idx+1]?.sha||'empty'
+      const card=document.createElement('div');card.className='commit-card';card.dataset.sha=c.sha
+      const mainDiv=document.createElement('div');mainDiv.className='commit-main'
+      const subj=document.createElement('div');subj.className='commit-subj';subj.textContent=c.subject
+      const meta=document.createElement('div');meta.className='commit-meta'
+      const sha=document.createElement('span');sha.className='pill info mono';sha.textContent=c.short
+      const auth=document.createElement('span');auth.textContent=c.author
+      const tm=document.createElement('time');tm.textContent=c.time?new Date(c.time*1000).toLocaleString():'—'
+      meta.append(sha,auth,tm)
+      mainDiv.append(subj,meta)
+      if(c.files?.length){
+        const fl=document.createElement('div');fl.className='commit-files'
+        for(const f of c.files){
+          const p=document.createElement('span')
+          p.className='pill mono '+(f.status==='A'?'ok':f.status==='D'?'bad':'')
+          p.textContent=f.status+' '+f.path
+          fl.append(p)
+        }
+        mainDiv.append(fl)
+      }
+      const acts=document.createElement('div');acts.className='commit-actions'
+      const bSnap=document.createElement('button');bSnap.type='button';bSnap.className='sm';bSnap.textContent='查看快照'
+      bSnap.onclick=guard(()=>openSnapshot(c.sha,file))
+      const bDiff=document.createElement('button');bDiff.type='button';bDiff.className='sm';bDiff.textContent='对比上一版'
+      bDiff.onclick=guard(()=>{
+        $('diffFrom').value=parentSha;$('diffTo').value=c.sha
+        return runCommitDiff(parentSha,c.sha)
+      })
+      acts.append(bSnap,bDiff)
+      card.append(mainDiv,acts)
+      $('historyCommits').append(card)
+    }
+    await runCommitDiff($('diffFrom').value,$('diffTo').value)
+  }
+  $('repoModeEdit').onclick=()=>setRepoMode('edit')
+  $('repoModeHistory').onclick=guard(async()=>{setRepoMode('history');await loadRecipeHistory(pkg)})
+  $('runDiff').onclick=guard(()=>runCommitDiff($('diffFrom').value,$('diffTo').value))
+  $('swapDiff').onclick=guard(()=>{
+    const f=$('diffFrom').value,t=$('diffTo').value
+    if(f==='empty')return
+    $('diffFrom').value=t;$('diffTo').value=f
+    return runCommitDiff(t,f)
+  })
 
   // Build Nodes
   let managing=false

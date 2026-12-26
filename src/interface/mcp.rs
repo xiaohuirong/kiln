@@ -107,6 +107,24 @@ fn list(allow_trial: bool) -> V {
             &["package", "file"],
         ),
         tool_def(
+            "recipe_history",
+            "List Git commit history for one package recipe",
+            true,
+            json!({"package": pkg_prop}),
+            &["package"],
+        ),
+        tool_def(
+            "recipe_diff",
+            "Compare a package recipe between two Git commit revisions (from may be 'empty', to may be 'current')",
+            true,
+            json!({
+                "package": pkg_prop,
+                "from": {"type": "string", "description": "Base full commit hash or 'empty'"},
+                "to": {"type": "string", "description": "Target full commit hash or 'current'"}
+            }),
+            &["package", "from", "to"],
+        ),
+        tool_def(
             "batches",
             "List recent update and build batches",
             true,
@@ -344,6 +362,26 @@ fn call(
             format!("{prefix}/api/v1/recipes/{}/{}", pkg()?, file()?),
             None,
         ),
+        Some("recipe_history") => (
+            "GET",
+            format!("{prefix}/api/v1/recipe-history/{}", pkg()?),
+            None,
+        ),
+        Some("recipe_diff") => {
+            let from = args["from"]
+                .as_str()
+                .filter(|s| *s == "empty" || recipes::pkgbuild::full_commit(s))
+                .context("invalid from revision")?;
+            let to = args["to"]
+                .as_str()
+                .filter(|s| *s == "current" || recipes::pkgbuild::full_commit(s))
+                .context("invalid to revision")?;
+            (
+                "GET",
+                format!("{prefix}/api/v1/recipe-diff/{}/{from}/{to}", pkg()?),
+                None,
+            )
+        }
         Some("batches") => ("GET", format!("{prefix}/api/v1/batches"), None),
         Some("batch_detail") => (
             "GET",

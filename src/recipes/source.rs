@@ -7,9 +7,9 @@ pub struct Locks {
     git: Mutex<()>,
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<String> {
+fn git_raw(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("timeout")
-        .args(["180", "git", "-c", "core.hooksPath=/dev/null"])
+        .args(["180", "git", "--no-pager", "-c", "core.hooksPath=/dev/null"])
         .current_dir(path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
@@ -20,7 +20,11 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
         args[0],
         output.status
     );
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    Ok(output.stdout)
+}
+
+fn git(path: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_raw(path, args)?)?.trim().to_string())
 }
 impl App {
     pub fn sources(&self) -> PathBuf {
@@ -252,6 +256,218 @@ impl App {
         let _ = fs::remove_dir_all(original_dir);
         result
     }
+
+    fn git_recipe_context(&self, pkg: &str) -> Result<Option<(PathBuf, String, String)>> {
+        ensure!(valid(pkg), "invalid package name");
+        let repo = self.source_state.join("sources.git");
+        let Some(folder) = self.config["git_path"].as_str().filter(|f| valid(f)) else {
+            return Ok(None);
+        };
+        if !repo.is_dir() {
+            return Ok(None);
+        }
+        let head = match self.revision() {
+            Some(rev) => rev,
+            None => match git(&repo, &["rev-parse", "--verify", "FETCH_HEAD"]) {
+                Ok(rev) => rev,
+                Err(_) => return Ok(None),
+            },
+        };
+        Ok(Some((repo, format!("{folder}/{pkg}"), head)))
+    }
+
+    pub fn recipe_history(&self, pkg: &str) -> Result<V> {
+        let Some((repo, rel, head)) = self.git_recipe_context(pkg)? else {
+            return Ok(json!({"git": false, "package": pkg, "commits": []}));
+        };
+        let raw = git_raw(
+            &repo,
+            &[
+                "log",
+                "-n",
+                "50",
+                "--format=%x1e%H%x1f%h%x1f%at%x1f%an%x1f%s",
+                "--name-status",
+                &head,
+                "--",
+                &rel,
+            ],
+        )?;
+        let text = String::from_utf8_lossy(&raw);
+        let prefix = format!("{rel}/");
+        let mut commits = Vec::new();
+        for chunk in text.split('\x1e') {
+            let chunk = chunk.trim();
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut lines = chunk.lines();
+            let Some(header) = lines.next() else {
+                continue;
+            };
+            let parts: Vec<&str> = header.split('\x1f').collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let mut files = Vec::new();
+            for line in lines {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 2 {
+                    let status = cols[0];
+                    let path = cols.last().copied().unwrap_or("");
+                    let clean = path.strip_prefix(&prefix).unwrap_or(path);
+                    files.push(json!({"status": status, "path": clean}));
+                }
+            }
+            commits.push(json!({
+                "sha": parts[0],
+                "short": parts[1],
+                "time": parts[2].parse::<i64>().unwrap_or(0),
+                "author": parts[3],
+                "subject": parts[4],
+                "files": files,
+            }));
+        }
+        Ok(json!({
+            "git": true,
+            "package": pkg,
+            "current": head,
+            "commits": commits,
+        }))
+    }
+
+    pub fn recipe_at_revision(&self, pkg: &str, rev: &str, file: Option<&str>) -> Result<V> {
+        let (repo, rel, _) = self
+            .git_recipe_context(pkg)?
+            .context("Git recipe history unavailable")?;
+        ensure!(
+            recipes::pkgbuild::full_commit(rev),
+            "invalid commit revision"
+        );
+        git(
+            &repo,
+            &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+        )?;
+        if let Some(file) = file {
+            ensure!(
+                !file.is_empty()
+                    && file.len() <= 512
+                    && file
+                        .split('/')
+                        .all(|part| valid(part) && !matches!(part, "pkg" | "src" | "__pycache__"))
+                    && !file.contains(".pkg.tar.")
+                    && !file.ends_with(".log"),
+                "unsupported recipe file path"
+            );
+            let spec = format!("{rev}:{rel}/{file}");
+            let size: u64 = git(&repo, &["cat-file", "-s", &spec])?.parse()?;
+            ensure!(size <= 128 * 1024, "file larger than 128 KiB");
+            let bytes = git_raw(&repo, &["cat-file", "blob", &spec])?;
+            let text = String::from_utf8(bytes).context("binary file")?;
+            ensure!(!text.contains('\0'), "binary file");
+            return Ok(json!({
+                "package": pkg,
+                "revision": rev,
+                "file": file,
+                "text": text,
+            }));
+        }
+        let tree = git(&repo, &["ls-tree", "-r", "--name-only", rev, "--", &rel])?;
+        let prefix = format!("{rel}/");
+        let mut files: Vec<String> = tree
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .filter(|f| {
+                !f.is_empty()
+                    && f.split('/')
+                        .all(|part| valid(part) && !matches!(part, "pkg" | "src" | "__pycache__"))
+                    && !f.contains(".pkg.tar.")
+                    && !f.ends_with(".log")
+            })
+            .map(str::to_owned)
+            .collect();
+        files.sort_by_key(|s| s != "PKGBUILD");
+        Ok(json!({
+            "package": pkg,
+            "revision": rev,
+            "files": files,
+        }))
+    }
+
+    pub fn recipe_diff(&self, pkg: &str, from: &str, to: &str) -> Result<V> {
+        const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let (repo, rel, head) = self
+            .git_recipe_context(pkg)?
+            .context("Git recipe history unavailable")?;
+        let from_ref = if from == "empty" {
+            EMPTY_TREE.to_owned()
+        } else {
+            ensure!(
+                recipes::pkgbuild::full_commit(from),
+                "invalid base commit revision"
+            );
+            git(
+                &repo,
+                &["rev-parse", "--verify", &format!("{from}^{{commit}}")],
+            )?
+        };
+        let to_ref = if to == "current" {
+            head
+        } else {
+            ensure!(
+                recipes::pkgbuild::full_commit(to),
+                "invalid target commit revision"
+            );
+            git(
+                &repo,
+                &["rev-parse", "--verify", &format!("{to}^{{commit}}")],
+            )?
+        };
+        let raw = git_raw(
+            &repo,
+            &[
+                "diff",
+                "--no-color",
+                "-U3",
+                "--find-renames",
+                &from_ref,
+                &to_ref,
+                "--",
+                &rel,
+            ],
+        )?;
+        let truncated = raw.len() > 512 * 1024;
+        let slice = if truncated {
+            &raw[..512 * 1024]
+        } else {
+            &raw[..]
+        };
+        let diff = String::from_utf8_lossy(slice).into_owned();
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        for line in diff.lines() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                additions += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                deletions += 1;
+            }
+        }
+        Ok(json!({
+            "package": pkg,
+            "from": from,
+            "to": to,
+            "from_sha": from_ref,
+            "to_sha": to_ref,
+            "additions": additions,
+            "deletions": deletions,
+            "truncated": truncated,
+            "diff": diff,
+        }))
+    }
 }
 
 fn files_in(root: &Path) -> Result<std::collections::BTreeMap<String, (u32, String)>> {
@@ -360,6 +576,27 @@ mod tests {
             app.push_recipe(&base, "example", &original, &prepared)
                 .is_err()
         );
+        app.sync()?;
+        let hist = app.recipe_history("example")?;
+        assert_eq!(hist["git"], true);
+        let commits = hist["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0]["sha"], revision);
+        assert_eq!(commits[1]["sha"], base);
+        let snap = app.recipe_at_revision("example", &base, Some("PKGBUILD"))?;
+        assert_eq!(snap["text"], "pkgver=1\n");
+        let files = app.recipe_at_revision("example", &revision, None)?;
+        assert!(
+            files["files"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("new.patch"))
+        );
+        let diff = app.recipe_diff("example", &base, &revision)?;
+        assert!(diff["additions"].as_u64().unwrap() >= 2);
+        assert!(diff["diff"].as_str().unwrap().contains("+pkgver=2"));
+        let init_diff = app.recipe_diff("example", "empty", &base)?;
+        assert!(init_diff["diff"].as_str().unwrap().contains("+pkgver=1"));
         Ok(())
     }
 }
