@@ -233,10 +233,16 @@ fn job(out: &mut impl Write, job: &V) -> Result<()> {
     {
         let files = artifacts
             .iter()
-            .map(|file| [cell(&file["name"]), size(file["size"].as_u64())])
+            .map(|file| {
+                [
+                    cell(&file["name"]),
+                    size(file["size"].as_u64()),
+                    cell(&file["url"]),
+                ]
+            })
             .collect::<Vec<_>>();
         writeln!(out)?;
-        table(out, ["ARTIFACT", "SIZE"], &files)?;
+        table(out, ["ARTIFACT", "SIZE", "DOWNLOAD URL"], &files)?;
     }
     Ok(())
 }

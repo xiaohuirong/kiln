@@ -212,12 +212,43 @@ paths:
         '200': {description: Artifact headers without a response body}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
+  /downloads/{id}/{name}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/PackageFile'}
+    get:
+      operationId: downloadArtifactFromLink
+      security:
+        - ArtifactDownload: []
+      description: Download a single artifact using the URL returned in its manifest.
+      responses:
+        '200':
+          description: Built Arch package
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '404': {$ref: '#/components/responses/Error'}
+    head:
+      operationId: getLinkedArtifactHeaders
+      security:
+        - ArtifactDownload: []
+      responses:
+        '200': {description: Artifact headers without a response body}
+        '404': {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     BuilderKey:
       type: http
       scheme: bearer
       bearerFormat: opaque builder key
+    ArtifactDownload:
+      type: apiKey
+      in: query
+      name: token
+      description: Signature scoped to the artifact URL. Use the full URL returned in the artifact manifest.
   parameters:
     JobId:
       in: path
@@ -342,7 +373,7 @@ components:
         arch: {type: string}
         sha256: {$ref: '#/components/schemas/Sha256'}
         size: {type: integer, minimum: 1}
-        url: {type: string, format: uri-reference}
+        url: {type: string, format: uri-reference, description: Shareable browser download link}
     Job:
       type: object
       required: [id, arch, profile, status, created, started, finished, worker, error, artifacts]

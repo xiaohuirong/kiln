@@ -286,8 +286,29 @@ key_file="{root / 'key'}"
         cli("download", job, "--output", "downloads")
         artifact = result["artifacts"][0]
         details = cli("status", job)
-        assert details.startswith("FIELD") and "ARTIFACT" in details and artifact["name"] in details
+        assert details.startswith("FIELD") and "DOWNLOAD URL" in details and artifact["url"] in details
         assert hashlib.sha256((root / "downloads" / artifact["name"]).read_bytes()).hexdigest() == artifact["sha256"]
+        url = artifact["url"]
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.headers["Content-Disposition"] == f'attachment; filename="{artifact["name"]}"'
+            assert response.headers["Referrer-Policy"] == "no-referrer"
+            assert hashlib.sha256(response.read()).hexdigest() == artifact["sha256"]
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=5) as response:
+            assert int(response.headers["Content-Length"]) == artifact["size"] and not response.read()
+
+        def inaccessible(url, code):
+            try:
+                urllib.request.urlopen(url, timeout=5).close()
+            except urllib.error.HTTPError as error:
+                assert error.code == code
+            else:
+                raise AssertionError("resource was accessible without the required credential")
+
+        path, token_query = url.split("?", 1)
+        inaccessible(path, 404)
+        inaccessible(url[:-1] + ("0" if url[-1] != "0" else "1"), 404)
+        inaccessible(f"http://{service_address}/api/v1/jobs/{job}/artifacts/{artifact['name']}", 401)
+        inaccessible(f"http://{service_address}/api/v1/jobs/{job}/log?{token_query}", 401)
         assert (root / "storage/jobs" / job / "build.log").is_file()
 
         slow = cli("submit", "--pkgbuild", "slow", "--arch", "x86_64").strip()
@@ -335,6 +356,8 @@ key="{key}"
         service_job=job_info["builder_jobs"]["demo"]
         assert cli_json("status",str(service_job))["status"]=="success"
         assert calls[-1][1]["work/hook.patch"] == b"updated recipe input"
+        other_path = cli_json("status", str(service_job))["artifacts"][0]["url"].split("?", 1)[0]
+        inaccessible(f"{other_path}?{token_query}", 404)
 
         payload={"arch":"x86_64","pkgbuild":hashlib.sha256((root/"PKGBUILD").read_bytes()).hexdigest()}
         headers={"Idempotency-Key":"fixture"}

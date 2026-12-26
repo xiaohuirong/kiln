@@ -1,4 +1,5 @@
 use super::*;
+use hmac::{Hmac, Mac};
 use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
@@ -237,6 +238,7 @@ pub fn serve(config: V) -> Result<()> {
                     let _ = request.respond(
                         result
                             .with_header(header("Cache-Control", "no-store"))
+                            .with_header(header("Referrer-Policy", "no-referrer"))
                             .with_header(header("X-Content-Type-Options", "nosniff")),
                     );
                 }
@@ -291,6 +293,29 @@ impl Service {
     }
 
     fn route(&self, request: &mut Request) -> ApiResult<ResponseBox> {
+        let method = request.method().as_str().to_owned();
+        let url = request.url().to_owned();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let parts = path.split('/').collect::<Vec<_>>();
+        let id = |value: &str| -> ApiResult<i64> {
+            value
+                .parse()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| ApiError::new(400, "invalid_request", "invalid job id"))
+        };
+        if let ("GET" | "HEAD", ["", "api", "v1", "downloads", job, name]) =
+            (method.as_str(), parts.as_slice())
+        {
+            let mut token = [0; 32];
+            let supplied = query
+                .split('&')
+                .find_map(|part| part.strip_prefix("token="))
+                .ok_or_else(|| ApiError::missing("artifact"))?;
+            hex::decode_to_slice(supplied, &mut token)
+                .map_err(|_| ApiError::missing("artifact"))?;
+            return self.download_artifact(id(job)?, name, Some(&token));
+        }
         if !self.authenticate(request) {
             return Ok(json_response(
                 401,
@@ -298,10 +323,6 @@ impl Service {
             )
             .with_header(header("WWW-Authenticate", "Bearer")));
         }
-        let method = request.method().as_str().to_owned();
-        let url = request.url().to_owned();
-        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let parts = path.split('/').collect::<Vec<_>>();
         let params = query
             .split('&')
             .filter_map(|part| part.split_once('='))
@@ -314,13 +335,6 @@ impl Service {
                     .filter(|v| *v >= 0)
                     .ok_or_else(|| ApiError::new(400, "invalid_request", format!("invalid {name}")))
             })
-        };
-        let id = |value: &str| -> ApiResult<i64> {
-            value
-                .parse()
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| ApiError::new(400, "invalid_request", "invalid job id"))
         };
         let res = match (method.as_str(), parts.as_slice()) {
             ("GET", ["", "api", "v1", "health"]) => json_response(
@@ -462,38 +476,7 @@ impl Service {
                 )
             }
             ("GET" | "HEAD", ["", "api", "v1", "jobs", job, "artifacts", name]) => {
-                let id = id(job)?;
-                if !package_name(name) {
-                    return Err(ApiError::missing("artifact"));
-                }
-                let info = self.job(id)?;
-                let Some(artifact) = info["artifacts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|v| v["name"] == *name)
-                    .filter(|_| info["status"] == "success")
-                else {
-                    return Err(ApiError::missing("artifact"));
-                };
-                let file = self.job_dir(id).join("artifacts").join(name);
-                if !file
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && Some(m.len()) == artifact["size"].as_u64())
-                {
-                    return Err(ApiError::missing("artifact file"));
-                }
-                let sha = artifact["sha256"]
-                    .as_str()
-                    .context("artifact SHA-256 missing")?;
-                Response::from_file(fs::File::open(file).context("open artifact")?)
-                    .with_header(header("ETag", &format!("\"{sha}\"")))
-                    .with_header(header("Content-Type", "application/octet-stream"))
-                    .with_header(header(
-                        "Content-Disposition",
-                        &format!("attachment; filename=\"{name}\""),
-                    ))
-                    .boxed()
+                self.download_artifact(id(job)?, name, None)?
             }
             ("GET", ["", "api", "v1", "jobs", job, "artifacts"]) => {
                 let info = self.job(id(job)?)?;
@@ -502,6 +485,68 @@ impl Service {
             _ => return Err(ApiError::missing("endpoint")),
         };
         Ok(res)
+    }
+
+    fn download_mac(&self, id: i64, name: &str, sha: &str) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.access_key).expect("valid HMAC key");
+        mac.update(b"kiln-builder/artifact-download/v1\0");
+        mac.update(&id.to_be_bytes());
+        mac.update(name.as_bytes());
+        mac.update(b"\0");
+        mac.update(sha.as_bytes());
+        mac
+    }
+
+    fn download_artifact(
+        &self,
+        id: i64,
+        name: &str,
+        token: Option<&[u8; 32]>,
+    ) -> ApiResult<ResponseBox> {
+        if !package_name(name) {
+            return Err(ApiError::missing("artifact"));
+        }
+        let manifest = self
+            .db()?
+            .query_row(
+                "select artifacts from builder_jobs where id=? and status='success'",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::missing("artifact"))?;
+        let artifacts: V = serde_json::from_str(&manifest).context("invalid artifact manifest")?;
+        let artifact = artifacts
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|value| value["name"] == name)
+            .ok_or_else(|| ApiError::missing("artifact"))?;
+        let sha = artifact["sha256"]
+            .as_str()
+            .context("artifact SHA-256 missing")?;
+        if let Some(token) = token {
+            self.download_mac(id, name, sha)
+                .verify_slice(token)
+                .map_err(|_| ApiError::missing("artifact"))?;
+        }
+        let file = self.job_dir(id).join("artifacts").join(name);
+        if !file
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && Some(meta.len()) == artifact["size"].as_u64())
+        {
+            return Err(ApiError::missing("artifact file"));
+        }
+        Ok(
+            Response::from_file(fs::File::open(file).context("open artifact")?)
+                .with_header(header("ETag", &format!("\"{sha}\"")))
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .with_header(header(
+                    "Content-Disposition",
+                    &format!("attachment; filename=\"{name}\""),
+                ))
+                .boxed(),
+        )
     }
 
     fn submit(&self, spec: &V, key: Option<&str>) -> ApiResult<(i64, String)> {
@@ -559,8 +604,10 @@ impl Service {
         let mut artifacts: V = serde_json::from_str(&row.8).context("invalid artifact manifest")?;
         for a in artifacts.as_array_mut().context("invalid artifact list")? {
             let name = a["name"].as_str().context("missing name")?;
+            let sha = a["sha256"].as_str().context("artifact SHA-256 missing")?;
+            let token = hex::encode(self.download_mac(id, name, sha).finalize().into_bytes());
             a["url"] = json!(format!(
-                "{}/api/v1/jobs/{id}/artifacts/{name}",
+                "{}/api/v1/downloads/{id}/{name}?token={token}",
                 self.base_url
             ));
         }

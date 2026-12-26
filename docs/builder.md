@@ -46,6 +46,8 @@ kilnc download 17 --output ./out
 
 `list`、`status`、`cancel`、`workers` 和 `health` 默认显示表格。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
 
+成功任务的 `kilnc status ID` 显示产物下载链接。可直接用浏览器打开，也可以发给需要下载该产物的人。
+
 `submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地包文件、URL，或者 `包文件名=URL`。可用 `--profile` 指定构建配置，用 `--timeout` 指定超时秒数。`list --before ID` 继续分页，`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个分包，CLI 在写入目标之前检查服务提供的 SHA-256。
 
 `submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
@@ -60,7 +62,7 @@ kilnc download 17 --output ./out
 
 ## 接口与状态
 
-所有接口以 `/api/v1` 开头，发送 `Authorization: Bearer <key>`。以 Blob API 上传 PKGBUILD 和本地依赖，使用返回的 SHA-256 来提交任务。多个任务可以引用同一已上传 Blob。可直接传入 HTTP/HTTPS 依赖 URL，可选提供预期 SHA-256。创建任务可带 Idempotency-Key，同一个键和请求体会返回原任务 ID，键已用于其他请求时返回 409。
+接口以 `/api/v1` 开头。任务、日志和上传等接口使用 `Authorization: Bearer <key>`，直接下载链接使用 URL 中的产物签名。以 Blob API 上传 PKGBUILD 和本地依赖，使用返回的 SHA-256 来提交任务。多个任务可以引用同一已上传 Blob。可直接传入 HTTP/HTTPS 依赖 URL，可选提供预期 SHA-256。创建任务可带 Idempotency-Key，同一个键和请求体会返回原任务 ID，键已用于其他请求时返回 409。
 
 | 操作 | 方法与路径 |
 | --- | --- |
@@ -71,6 +73,7 @@ kilnc download 17 --output ./out
 | 取消 | `POST /jobs/{id}/cancel` |
 | 日志 | `GET /jobs/{id}/log?offset=0&limit=65536` |
 | 产物清单、下载 | `GET /jobs/{id}/artifacts`、`GET /jobs/{id}/artifacts/{name}` |
+| 浏览器直接下载 | `GET /downloads/{id}/{name}?token=<签名>` |
 
 日志响应包含起始字节偏移、下一偏移和任务状态。客户端从返回的 `next_offset` 继续读。等待构建时，无新内容的日志请求会返回空文本。终态下读到空文本即可关闭跟随。API 错误提供 HTTP 状态码和 `error.code`、`error.message`。任务不存在或产物文件缺失返回 404，终态任务不可取消时返回 409。
 
@@ -78,7 +81,7 @@ kilnc download 17 --output ./out
 
 API 先用 Blob 接口上传本地配方文件，再通过 `files` 提交文件在配方目录中的相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。新版 `GET /health` 会在 `features` 中列出 `recipe_files` 和 `git_sources`，客户端在使用新字段前检查对应能力。
 
-产物 URL 需要携带同一密钥。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
+产物清单的 `url` 包含单个产物的下载签名。持有完整链接即可下载该文件，无需登录或添加 HTTP 认证头。更换服务端密钥后，已有链接失效，可查询任务取得新链接。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
 
 ## 目录与 Kiln 接入
 
@@ -105,3 +108,5 @@ key_file = "/etc/kiln-builder/key"
 ~~~
 
 Kiln 上传准备好的 PKGBUILD 和已锁定的仓库包，可选提交配方 Git 来源。Builder 自己取源码并构建。Kiln 代理日志，转发取消，校验并取回包文件。Kiln 的任务详情把包名和 Builder 任务 ID 记录在 `builder_jobs`。测试可运行 `cargo build --locked && python tests/builder.py`。
+
+附加架构会继承主仓库的 `[builder_service]`，也可配置各自的地址。对于同机的 systemd 服务，可为 `kiln.service` 添加 `LoadCredential=builder-key:/etc/kiln-builder/key`，并将客户端的 `key_file` 指向 `/run/credentials/kiln.service/builder-key`。构建产物由 Builder 保存，Kiln 取回后执行仓库产物校验、签名和发布。
