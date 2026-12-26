@@ -1,0 +1,5 @@
+id = "qemu-1"
+executor = "qemu-user"
+socket = "/run/kiln-qemu-user/worker.sock"
+group_socket = true
+timeout = 1800

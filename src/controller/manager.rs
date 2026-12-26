@@ -336,7 +336,10 @@ fn prepare_batch<'a>(
     }
     let mut revisions = BTreeMap::new();
     for (name, update) in &prepared {
-        if update.digest == update.original || !app.config["git_url"].is_string() {
+        if update.digest == update.original
+            || !app.config["git_url"].is_string()
+            || app.config["git_push"] != true
+        {
             revisions.insert(name.clone(), revision.clone());
         } else {
             let pushed = (|| -> Result<String> {

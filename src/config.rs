@@ -36,6 +36,7 @@ const REPO_KEYS: &[&str] = &[
     "target_note",
     "git_url",
     "git_path",
+    "git_push",
     "git_author",
     "git_email",
     "interval",

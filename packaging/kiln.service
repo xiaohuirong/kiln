@@ -12,6 +12,7 @@ Environment=HOME=/var/lib/kiln
 Environment=GNUPGHOME=/var/lib/kiln/gnupg
 ExecStart=/usr/bin/kiln serve /etc/kiln/server.toml
 Restart=on-failure
+RestartForceExitStatus=75
 RestartSec=5
 TimeoutStopSec=45
 UMask=0077
@@ -19,6 +20,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
+ReadWritePaths=/etc/kiln/server.toml
 ProtectHome=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

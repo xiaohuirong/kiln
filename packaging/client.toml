@@ -1,0 +1,6 @@
+# Kiln standalone builder CLI (`kilnc`) configuration
+# User-level override: ~/.config/kiln-builder/client.toml
+url = "http://127.0.0.1:8790"
+# key_file = "/etc/kiln-builder/key"
+# Or inline key:
+# key = ""

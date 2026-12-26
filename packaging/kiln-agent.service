@@ -1,0 +1,17 @@
+[Unit]
+Description=Kiln distributed pull-based build agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kilnrunner
+Group=kiln
+Environment=TMPDIR=/var/lib/kiln-jobs
+ExecStart=/usr/bin/kilnd agent -c /etc/kiln/agent.toml
+Restart=on-failure
+RestartSec=10
+LimitCORE=0
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

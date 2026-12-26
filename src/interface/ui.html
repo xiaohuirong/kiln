@@ -1014,6 +1014,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
                 <label class="cfg-check"><input id="cfgSnapHooks" type="checkbox">允许本地快照运行钩子</label>
                 <label class="cfg-check"><input id="cfgMcpTrial" type="checkbox">允许 MCP 试构建</label>
                 <label class="cfg-check"><input id="cfgNetIsolation" type="checkbox">启用沙箱断网隔离</label>
+                <label class="cfg-check"><input id="cfgGitPush" type="checkbox">配方更新自动写回 Git</label>
               </div>
             </div>
 
@@ -2866,6 +2867,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('cfgSnapHooks').checked=rc.allow_snapshot_hooks===true
     $('cfgMcpTrial').checked=rc.mcp_allow_trial===true
     $('cfgNetIsolation').checked=rc.network_isolation===true
+    $('cfgGitPush').checked=rc.git_push===true
     $('cfgGitUrl').value=rc.git_url||''
     $('cfgGitPath').value=rc.git_path||''
     $('cfgGitAuthor').value=rc.git_author||''
@@ -2926,6 +2928,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       allow_snapshot_hooks:$('cfgSnapHooks').checked,
       mcp_allow_trial:$('cfgMcpTrial').checked,
       network_isolation:$('cfgNetIsolation').checked,
+      git_push:$('cfgGitPush').checked,
       git_url:$('cfgGitUrl').value.trim()||null,
       git_path:$('cfgGitPath').value.trim()||null,
       git_author:$('cfgGitAuthor').value.trim()||null,

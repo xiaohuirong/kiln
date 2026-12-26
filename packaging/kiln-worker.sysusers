@@ -1,0 +1,4 @@
+g kiln -
+u kilnrunner - "Kiln build worker runner" /var/lib/kiln-jobs
+u kilnbuild - "Kiln clean chroot builder" /var/lib/kilnbuild
+m kilnrunner kiln

@@ -1,0 +1,6 @@
+d /etc/kiln 0755 root root -
+d /var/lib/kilnbuild 0755 root root -
+d /var/lib/kiln-jobs 0711 kilnrunner kiln -
+d /var/lib/kiln-chroots 0755 root root -
+d /var/cache/kiln 0755 root root -
+d /var/cache/kiln/aarch64 0755 root root -

@@ -513,15 +513,9 @@ fn execute_remote_job(
                 } else {
                     "native-build"
                 };
-                let helper = app.config["native_helper"]
-                    .as_str()
-                    .unwrap_or("/usr/local/bin/kiln");
-                ensure!(
-                    Path::new(helper).is_absolute(),
-                    "native_helper must be absolute"
-                );
+                let helper = remote::resolve_native_helper(&app.config)?;
                 cmd.current_dir(&work)
-                    .args(["/usr/bin/sudo", "-n", helper, action]);
+                    .args(["/usr/bin/sudo", "-n", &helper, action]);
             } else {
                 let rootfs = app.config["rootfs"].as_str().context("missing rootfs")?;
                 app.sandbox(&mut cmd, Path::new(rootfs), &work, &deps)?;

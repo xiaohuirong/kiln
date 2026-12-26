@@ -1,0 +1,16 @@
+# Distributed outbound pull worker (`systemctl enable --now kiln-agent`)
+# Connects to a remote `kilnd` server over HTTP/HTTPS (no inbound ports needed).
+id = "worker-1"
+arch = "x86_64"
+executor = "devtools"
+# server = "https://builder.example.org"
+# key_file = "/etc/kiln/worker.key"
+kinds = ["arch-pkg"]
+labels = ["native"]
+poll_seconds = 3
+heartbeat_seconds = 15
+timeout = 1800
+
+# Optional VM image / custom build drivers:
+# [drivers]
+# image = "/usr/local/bin/kiln-image-driver"

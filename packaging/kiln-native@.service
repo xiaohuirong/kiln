@@ -1,0 +1,18 @@
+[Unit]
+Description=Kiln native clean-chroot worker slot %i
+After=network.target
+
+[Service]
+User=kilnrunner
+Group=kiln
+RuntimeDirectory=kiln-native-%i
+RuntimeDirectoryMode=0750
+Environment=TMPDIR=/var/lib/kiln-jobs
+ExecStart=/usr/bin/kilnd worker /etc/kiln/native-%i.toml
+Restart=on-failure
+RestartSec=10
+LimitCORE=0
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

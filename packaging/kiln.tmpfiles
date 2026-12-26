@@ -1,0 +1,2 @@
+d /etc/kiln 0755 root root -
+z /etc/kiln/server.toml 0660 root kiln -

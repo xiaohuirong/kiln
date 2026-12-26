@@ -118,6 +118,28 @@ fn socket(cfg: &V) -> Result<UnixStream> {
         cfg["socket"].as_str().context("missing socket")?,
     )?)
 }
+pub(crate) fn resolve_native_helper(cfg: &V) -> Result<String> {
+    if let Some(helper) = cfg["native_helper"].as_str() {
+        ensure!(
+            Path::new(helper).is_absolute(),
+            "native_helper must be absolute"
+        );
+        return Ok(helper.to_owned());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(canon) = fs::canonicalize(&exe)
+        && canon.is_absolute()
+    {
+        return Ok(canon.to_string_lossy().into_owned());
+    }
+    for candidate in ["/usr/bin/kiln", "/usr/local/bin/kiln"] {
+        if Path::new(candidate).is_file() {
+            return Ok(candidate.to_owned());
+        }
+    }
+    Ok("/usr/bin/kiln".to_owned())
+}
+
 pub fn uses_devtools(cfg: &V) -> bool {
     matches!(cfg["executor"].as_str(), Some("devtools" | "qemu-user"))
 }
@@ -393,15 +415,9 @@ fn execute_worker(
             } else {
                 "native-build"
             };
-            let helper = app.config["native_helper"]
-                .as_str()
-                .unwrap_or("/usr/local/bin/kiln");
-            ensure!(
-                Path::new(helper).is_absolute(),
-                "native_helper must be absolute"
-            );
+            let helper = resolve_native_helper(&app.config)?;
             cmd.current_dir(&work)
-                .args(["/usr/bin/sudo", "-n", helper, action]);
+                .args(["/usr/bin/sudo", "-n", &helper, action]);
         } else {
             let root = app.config["rootfs"].as_str().context("missing rootfs")?;
             app.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
