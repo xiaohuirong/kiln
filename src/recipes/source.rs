@@ -7,13 +7,82 @@ pub struct Locks {
     git: Mutex<()>,
 }
 
-fn git_raw(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("timeout")
-        .args(["180", "git", "--no-pager", "-c", "core.hooksPath=/dev/null"])
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn git_auth_env(cfg: &V) -> Result<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    if let Some(key_path) = cfg["git_ssh_key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            Path::new(key_path).is_absolute()
+                && Path::new(key_path).is_file()
+                && !key_path.contains(['\'', '"', '\n', '\r']),
+            "invalid git_ssh_key path"
+        );
+        env.push((
+            "GIT_SSH_COMMAND".into(),
+            format!(
+                "ssh -i '{key_path}' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+            ),
+        ));
+    } else if let Some(tok_path) = cfg["git_token_file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            Path::new(tok_path).is_absolute(),
+            "git_token_file must be an absolute path"
+        );
+        let token = fs::read_to_string(tok_path)
+            .with_context(|| format!("reading git_token_file {tok_path}"))?;
+        let token = token.trim();
+        ensure!(!token.is_empty(), "git_token_file is empty");
+        let b64 = base64_encode(format!("x-access-token:{token}").as_bytes());
+        env.push(("GIT_CONFIG_COUNT".into(), "1".into()));
+        env.push(("GIT_CONFIG_KEY_0".into(), "http.extraheader".into()));
+        env.push((
+            "GIT_CONFIG_VALUE_0".into(),
+            format!("Authorization: Basic {b64}"),
+        ));
+    }
+    Ok(env)
+}
+
+fn git_raw_env(path: &Path, args: &[&str], extra_env: &[(String, String)]) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("timeout");
+    cmd.args(["180", "git", "--no-pager", "-c", "core.hooksPath=/dev/null"])
         .current_dir(path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.args(args).output()?;
     ensure!(
         output.status.success(),
         "git {} failed ({})",
@@ -23,8 +92,18 @@ fn git_raw(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+fn git_raw(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    git_raw_env(path, args, &[])
+}
+
+fn git_env(path: &Path, args: &[&str], extra_env: &[(String, String)]) -> Result<String> {
+    Ok(String::from_utf8(git_raw_env(path, args, extra_env)?)?
+        .trim()
+        .to_string())
+}
+
 fn git(path: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(git_raw(path, args)?)?.trim().to_string())
+    git_env(path, args, &[])
 }
 impl App {
     pub fn sources(&self) -> PathBuf {
@@ -36,6 +115,31 @@ impl App {
             .ok()
             .and_then(|p| p.parent()?.file_name()?.to_str().map(String::from))
     }
+    pub fn server_git_push_ready(&self) -> bool {
+        let Some(url) = self.config["git_url"].as_str() else {
+            return false;
+        };
+        if url.starts_with('/') || url.starts_with("ssh://") || url.starts_with("git@") {
+            return true;
+        }
+        if let Some(p) = self.config["git_token_file"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && Path::new(p).is_file()
+        {
+            return true;
+        }
+        if let Some(p) = self.config["git_ssh_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && Path::new(p).is_file()
+        {
+            return true;
+        }
+        false
+    }
     pub fn sync(&self) -> Result<V> {
         let _guard = self
             .source_locks
@@ -46,9 +150,13 @@ impl App {
             .as_str()
             .context("git_url not configured")?;
         ensure!(
-            url.starts_with("https://") || url.starts_with('/'),
-            "only HTTPS and absolute local Git repositories supported"
+            url.starts_with("https://")
+                || url.starts_with("ssh://")
+                || url.starts_with("git@")
+                || url.starts_with('/'),
+            "only HTTPS, SSH, and absolute local Git repositories supported"
         );
+        let auth_env = git_auth_env(&self.config)?;
         let folder = self.config["git_path"]
             .as_str()
             .context("missing git_path")?;
@@ -57,9 +165,10 @@ impl App {
         if !repo.is_dir() {
             git(&self.state, &["init", "--bare", "sources.git"])?;
         }
-        git(
+        git_env(
             &repo,
             &["fetch", "--depth=64", "--no-tags", url, "refs/heads/main"],
+            &auth_env,
         )?;
         let rev = git(&repo, &["rev-parse", "FETCH_HEAD"])?;
         let old = self.revision();
@@ -158,6 +267,17 @@ impl App {
         original: &Path,
         prepared: &Path,
     ) -> Result<String> {
+        self.push_recipe_with_message(base, name, original, prepared, None)
+    }
+
+    pub fn push_recipe_with_message(
+        &self,
+        base: &str,
+        name: &str,
+        original: &Path,
+        prepared: &Path,
+        message: Option<&str>,
+    ) -> Result<String> {
         let _guard = self
             .source_locks
             .git
@@ -168,10 +288,12 @@ impl App {
             .as_str()
             .context("missing git_path")?;
         ensure!(valid(folder) && valid(name), "invalid recipe path");
+        let auth_env = git_auth_env(&self.config)?;
         let repo = self.state.join("sources.git");
-        git(
+        git_env(
             &repo,
             &["fetch", "--depth=64", "--no-tags", url, "refs/heads/main"],
+            &auth_env,
         )?;
         let head = git(&repo, &["rev-parse", "FETCH_HEAD"])?;
         let relative = format!("{folder}/{name}");
@@ -192,8 +314,8 @@ impl App {
         let previous = files_in(&original_dir)?;
         let next = files_in(&package)?;
         let command = |args: &[&str]| -> Result<String> {
-            let out = Command::new("timeout")
-                .args(["180", "git", "-c", "core.hooksPath=/dev/null"])
+            let mut cmd = Command::new("timeout");
+            cmd.args(["180", "git", "-c", "core.hooksPath=/dev/null"])
                 .arg("--git-dir")
                 .arg(&repo)
                 .arg("--work-tree")
@@ -219,9 +341,11 @@ impl App {
                     self.config["git_email"]
                         .as_str()
                         .unwrap_or("kiln@localhost"),
-                )
-                .args(args)
-                .output()?;
+                );
+            for (k, v) in &auth_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.args(args).output()?;
             ensure!(
                 out.status.success(),
                 "git {} failed ({})",
@@ -230,6 +354,11 @@ impl App {
             );
             Ok(String::from_utf8(out.stdout)?.trim().to_owned())
         };
+        let commit_msg = message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{name}: update recipe"));
         let result = (|| -> Result<String> {
             command(&["read-tree", &head])?;
             for (path, value) in &next {
@@ -251,14 +380,7 @@ impl App {
                 return Ok(head);
             }
             let tree = command(&["write-tree"])?;
-            let commit = command(&[
-                "commit-tree",
-                &tree,
-                "-p",
-                &head,
-                "-m",
-                &format!("{name}: update recipe"),
-            ])?;
+            let commit = command(&["commit-tree", &tree, "-p", &head, "-m", &commit_msg])?;
             command(&["push", url, &format!("{commit}:refs/heads/main")])?;
             Ok(commit)
         })();
@@ -317,11 +439,13 @@ impl App {
             .as_str()
             .context("missing git_path")?;
         ensure!(valid(folder), "invalid git_path");
+        let auth_env = git_auth_env(&self.config)?;
         let repo = self.state.join("sources.git");
         ensure!(repo.is_dir(), "synchronized git repository not found");
-        git(
+        git_env(
             &repo,
             &["fetch", "--depth=64", "--no-tags", url, "refs/heads/main"],
+            &auth_env,
         )?;
         let head = git(&repo, &["rev-parse", "FETCH_HEAD"])?;
         let relative = format!("{folder}/{name}");
@@ -335,8 +459,8 @@ impl App {
         let work = self.state.join(format!(".delete-work-{stamp}"));
         fs::create_dir_all(&work)?;
         let command = |args: &[&str]| -> Result<String> {
-            let out = Command::new("timeout")
-                .args(["180", "git", "-c", "core.hooksPath=/dev/null"])
+            let mut cmd = Command::new("timeout");
+            cmd.args(["180", "git", "-c", "core.hooksPath=/dev/null"])
                 .arg("--git-dir")
                 .arg(&repo)
                 .arg("--work-tree")
@@ -362,9 +486,11 @@ impl App {
                     self.config["git_email"]
                         .as_str()
                         .unwrap_or("kiln@localhost"),
-                )
-                .args(args)
-                .output()?;
+                );
+            for (k, v) in &auth_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.args(args).output()?;
             ensure!(
                 out.status.success(),
                 "git {} failed ({}): {}",

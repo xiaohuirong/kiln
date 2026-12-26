@@ -1024,8 +1024,10 @@ dialog .row{margin-top:16px;justify-content:flex-end}
             <div class="panel">
               <h2 style="margin-bottom:12px">Git 同步与身份</h2>
               <div class="cfg-fields">
-                <div class="cfg-field" style="grid-column:1/-1"><label for="cfgGitUrl">配方仓库地址 (git_url)</label><input id="cfgGitUrl" type="text" class="mono" placeholder="本地目录模式可留空"></div>
-                <div class="cfg-field"><label for="cfgGitPath">仓库子目录 (git_path)</label><input id="cfgGitPath" type="text" class="mono" placeholder="例如 archlinuxcn"></div>
+                <div class="cfg-field" style="grid-column:1/-1"><label for="cfgGitUrl">配方仓库地址 (git_url)</label><input id="cfgGitUrl" type="text" class="mono" placeholder="支持 https:// / git@ / ssh:// / 本地路径"></div>
+                <div class="cfg-field"><label for="cfgGitPath">仓库子目录 (git_path)</label><input id="cfgGitPath" type="text" class="mono" placeholder="例如 packages"></div>
+                <div class="cfg-field"><label for="cfgGitSshKey">SSH 密钥文件 (git_ssh_key)</label><input id="cfgGitSshKey" type="text" class="mono" placeholder="如 /var/lib/kiln/.ssh/demorepo-deploy"></div>
+                <div class="cfg-field"><label for="cfgGitTokenFile">HTTPS Token 文件 (git_token_file)</label><input id="cfgGitTokenFile" type="text" class="mono" placeholder="如 /var/lib/kiln/git-token"></div>
                 <div class="cfg-field"><label for="cfgGitAuthor">提交作者 (git_author)</label><input id="cfgGitAuthor" type="text"></div>
                 <div class="cfg-field"><label for="cfgGitEmail">提交邮箱 (git_email)</label><input id="cfgGitEmail" type="text" class="mono"></div>
               </div>
@@ -2675,7 +2677,8 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('save').disabled=!dirty()||doc.conflict
     $('discard').disabled=!saved
     $('compare').hidden=!canEdit
-    $('commit').hidden=!admin||!doc.github||!doc.revision||!isSecureContext
+    $('commit').hidden=!admin||!(doc.server_push||(doc.github&&doc.revision&&isSecureContext))
+    show('commit',doc.server_push?'提交到仓库':'提交到 GitHub')
     $('trial').disabled=$('commit').disabled=!saved||dirty()||doc.conflict||doc.text===doc.draft
   }
   code.oninput=()=>{syncCodeOverlay();updateEditor()}
@@ -3010,6 +3013,8 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('cfgGitPush').checked=rc.git_push===true
     $('cfgGitUrl').value=rc.git_url||''
     $('cfgGitPath').value=rc.git_path||''
+    $('cfgGitSshKey').value=rc.git_ssh_key||''
+    $('cfgGitTokenFile').value=rc.git_token_file||''
     $('cfgGitAuthor').value=rc.git_author||''
     $('cfgGitEmail').value=rc.git_email||''
     setNum('cfgRetJobs',ret.jobs_per_package)
@@ -3071,6 +3076,8 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       git_push:$('cfgGitPush').checked,
       git_url:$('cfgGitUrl').value.trim()||null,
       git_path:$('cfgGitPath').value.trim()||null,
+      git_ssh_key:$('cfgGitSshKey').value.trim()||null,
+      git_token_file:$('cfgGitTokenFile').value.trim()||null,
       git_author:$('cfgGitAuthor').value.trim()||null,
       git_email:$('cfgGitEmail').value.trim()||null,
       compat:getList('cfgCompat'),
@@ -3337,12 +3344,15 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   $('deleteRecipe').onclick=()=>{
     if(!admin||!pkg)return
     const targetPkg=pkg,ghRepo=doc?.github||'',ghFolder=doc?.folder||''
-    const useGithub=Boolean(ghRepo&&isSecureContext)
+    const serverPush=Boolean(doc?.server_push)
+    const useGithub=Boolean(ghRepo&&!serverPush&&isSecureContext)
     openDeleteConfirm({
       title:'从配方仓库删除软件包',
-      desc:useGithub
-        ?('将向 GitHub 仓库 '+ghRepo+' 的 main 分支提交删除，移除 '+[ghFolder,targetPkg].filter(Boolean).join('/')+' 目录并立即同步。')
-        :('将从配方仓库永久删除「'+targetPkg+'」目录及其全部配方文件。'),
+      desc:serverPush
+        ?('将由服务端提交删除到仓库 main 分支，移除 '+[ghFolder,targetPkg].filter(Boolean).join('/')+' 目录并立即同步。')
+        :useGithub
+          ?('将向 GitHub 仓库 '+ghRepo+' 的 main 分支提交删除，移除 '+[ghFolder,targetPkg].filter(Boolean).join('/')+' 目录并立即同步。')
+          :('将从配方仓库永久删除「'+targetPkg+'」目录及其全部配方文件。'),
       target:targetPkg,
       needsGithub:useGithub,
       defaultMsg:'Delete '+targetPkg,
@@ -3378,9 +3388,10 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     for(const byte of new TextEncoder().encode(text))bytes+=String.fromCharCode(byte)
     return btoa(bytes)
   }
-  const gitFile=()=>[doc.folder,pkg,file].join('/')
+  const gitFile=()=>[doc.folder,pkg,file].filter(Boolean).join('/')
   $('commit').onclick=()=>{
-    show('target',doc.github+' / '+gitFile())
+    show('target',(doc.github||'Git main')+' / '+gitFile())
+    $('pat').hidden=Boolean(doc.server_push)
     $('message').value='Update '+pkg+'/'+file;$('push').showModal()
   }
   $('closePush').onclick=()=>$('push').close()
@@ -3388,7 +3399,15 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   $('send').onclick=run(async()=>{
     const key=$('pat').value.trim(),message=$('message').value.trim()
     $('pat').value='';$('push').close()
-    if(!key||!message)throw Error('请填写令牌和提交说明')
+    if(!message)throw Error('请填写提交说明')
+    if(doc.server_push){
+      show('notice','正在由服务端提交到仓库…')
+      const fresh=await api(endpoint(),{action:'commit',etag:doc.etag,message})
+      render(fresh)
+      show('notice','已提交并同步')
+      return
+    }
+    if(!key)throw Error('请填写令牌和提交说明')
     if((await api(endpoint())).etag!==doc.etag)throw Error('草稿已变化，请重新加载')
     const url='https://api.github.com/repos/'+doc.github+'/contents/'+gitFile()
     const opts={redirect:'error',credentials:'omit',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'}}

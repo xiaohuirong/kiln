@@ -513,6 +513,7 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
             pkg,
             tail,
             admin || agent,
+            admin,
             &method,
             r.as_reader(),
         )?;

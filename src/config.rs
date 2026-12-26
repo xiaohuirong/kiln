@@ -37,6 +37,8 @@ const REPO_KEYS: &[&str] = &[
     "git_url",
     "git_path",
     "git_push",
+    "git_token_file",
+    "git_ssh_key",
     "git_author",
     "git_email",
     "interval",

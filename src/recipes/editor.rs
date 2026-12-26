@@ -67,18 +67,20 @@ pub fn migrate(repo: &App, target: &App) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle(
     a: &App,
     target: &App,
     pkg: &str,
     tail: &[&str],
-    admin: bool,
+    can_edit: bool,
+    is_admin: bool,
     method: &str,
     input: &mut dyn Read,
 ) -> Result<(V, u16)> {
     let req: V = match method {
         "GET" => V::Null,
-        "POST" if admin => {
+        "POST" if can_edit => {
             let mut buf = Vec::new();
             input.take(1048577).read_to_end(&mut buf)?;
             ensure!(buf.len() <= 1048576, "request too large");
@@ -89,7 +91,7 @@ pub fn handle(
     let _edit = EDIT
         .lock()
         .map_err(|_| anyhow::anyhow!("editor unavailable"))?;
-    let _source = a
+    let source_guard = a
         .source_locks
         .snapshot
         .read()
@@ -117,11 +119,12 @@ pub fn handle(
     };
     let text = read(&dir, file)?;
     let view = json!({"text":text,"revision":rev});
-    if !admin {
+    if !can_edit {
         return Ok((view, 200));
     }
     let db = a.db()?;
-    let load = || -> Result<V> {
+    let load = |cur_dir: &Path, cur_rev: &Option<String>, cur_text: &str| -> Result<V> {
+        let _ = cur_dir;
         let row: Option<(String, String)> = db
             .query_row(
                 "select base,body from drafts where pkg=? and file=?",
@@ -129,18 +132,19 @@ pub fn handle(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let mut v = view.clone();
+        let mut v = json!({"text":cur_text,"revision":cur_rev});
         v["etag"] = json!(format!(
             "{:x}",
-            Sha256::digest(json!([pkg, file, rev, text, row]).to_string())
+            Sha256::digest(json!([pkg, file, cur_rev, cur_text, row]).to_string())
         ));
         v["draft"] = json!(row.as_ref().map(|r| &r.1));
-        v["conflict"] = json!(row.is_some_and(|(base, body)| base != text && body != text));
+        v["conflict"] = json!(row.is_some_and(|(base, body)| base != cur_text && body != cur_text));
         v["github"] = json!(github(a));
         v["folder"] = a.config["git_path"].clone();
+        v["server_push"] = json!(a.server_git_push_ready());
         Ok(v)
     };
-    let current = load()?;
+    let current = load(&dir, &rev, &text)?;
     if method == "GET" {
         return Ok((current, 200));
     }
@@ -181,6 +185,65 @@ pub fn handle(
                 params![pkg, file],
             )?;
         }
+        "commit" => {
+            if !is_admin {
+                return Ok((json!({"error": "admin role required"}), 403));
+            }
+            let draft = current["draft"].as_str().context("save draft first")?;
+            let message = req.get("message").and_then(V::as_str);
+            if a.config["git_url"].is_string() {
+                let base = rev.as_deref().context("missing synchronized revision")?;
+                let stage = a.state.join("commit-stage");
+                if stage.exists() {
+                    fs::remove_dir_all(&stage)?;
+                }
+                let dst = stage.join(pkg);
+                let pushed = (|| -> Result<String> {
+                    copy_tree(&dir, Some(&dst), &mut Sha256::new())?;
+                    fs::write(dst.join(file), draft)?;
+                    a.push_recipe_with_message(base, pkg, &dir, &dst, message)
+                })();
+                let _ = fs::remove_dir_all(&stage);
+                pushed?;
+                drop(source_guard);
+                a.sync()?;
+                db.execute(
+                    "delete from drafts where pkg=? and file=?",
+                    params![pkg, file],
+                )?;
+                let _fresh_guard = a
+                    .source_locks
+                    .snapshot
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("source unavailable"))?;
+                let new_dir = a.sources().join(pkg);
+                let new_rev = a.revision();
+                let new_text = read(&new_dir, file)?;
+                return Ok((load(&new_dir, &new_rev, &new_text)?, 200));
+            }
+            drop(source_guard);
+            {
+                let _w = a
+                    .source_locks
+                    .snapshot
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("source unavailable"))?;
+                fs::write(a.sources().join(pkg).join(file), draft)?;
+            }
+            db.execute(
+                "delete from drafts where pkg=? and file=?",
+                params![pkg, file],
+            )?;
+            let _fresh_guard = a
+                .source_locks
+                .snapshot
+                .read()
+                .map_err(|_| anyhow::anyhow!("source unavailable"))?;
+            let new_dir = a.sources().join(pkg);
+            let new_rev = a.revision();
+            let new_text = read(&new_dir, file)?;
+            return Ok((load(&new_dir, &new_rev, &new_text)?, 200));
+        }
         "build" => {
             let draft = current["draft"].as_str().context("save draft first")?;
             // EDIT serializes use of this staging directory, including crash recovery.
@@ -199,5 +262,5 @@ pub fn handle(
         }
         _ => bail!("unknown action"),
     }
-    Ok((load()?, 200))
+    Ok((load(&dir, &rev, &text)?, 200))
 }
