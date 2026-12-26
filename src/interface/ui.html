@@ -1475,6 +1475,28 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     clearInterval(poll)
     window.removeEventListener('keydown',onKeyDown)
     const next=template.cloneNode(true)
+    const nq=sel=>next.querySelector('#'+sel)
+    nq('authGate').hidden=true
+    nq('pages').hidden=false
+    nq('roleChip').hidden=false
+    nq('manualRefresh').hidden=false
+    nq('logout').hidden=false
+    nq('settingsTab').hidden=!admin
+    nq('roleLabel').textContent=$('roleLabel').textContent
+    nq('revChip').textContent=$('revChip').textContent
+    nq('meta').textContent=(repoName||'Kiln')+' / '+arch
+    if($('architectures').children.length){
+      for(const btn of $('architectures').children){
+        const c=btn.cloneNode(true)
+        c.classList.toggle('chosen',c.textContent===arch)
+        nq('architectures').append(c)
+      }
+      nq('architectures').hidden=false
+    }
+    const views={tasks:'buildPage',overview:'overviewPage',mirror:'mirrorPage',recipes:'repo',nodes:'nodePage',batches:'batchesPage',audit:'auditPage',settings:'settingsPage'}
+    const btns={tasks:'tasks',overview:'overview',mirror:'mirrorTab',recipes:'recipes',nodes:'nodes',batches:'batchesTab',settings:'settingsTab'}
+    for(const [k,vid] of Object.entries(views))nq(vid).hidden=k!==targetPage
+    for(const [k,bid] of Object.entries(btns))nq(bid).classList.toggle('chosen',k===targetPage)
     main.replaceWith(next)
     mount(next,scopeFor(arch),token,id,name,targetPage)
   }
@@ -2222,7 +2244,17 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   // Auth & Boot
   $('auth').onsubmit=guard(async()=>{
     token=$('key').value.trim()
-    const health=await api('health')
+    let health
+    try{
+      health=await api('health')
+    }catch(e){
+      $('authGate').hidden=false
+      $('pages').hidden=true
+      $('roleChip').hidden=true
+      $('manualRefresh').hidden=true
+      $('logout').hidden=true
+      throw e
+    }
     role=health.role||'reader';admin=role==='admin';canEdit=admin||role==='agent'
     try{sessionStorage.setItem(storageKey(),token)}catch{}
     show('targetNote',health.target_note||'')
@@ -3387,7 +3419,11 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   const stored=(()=>{try{return sessionStorage.getItem(storageKey())||''}catch{return ''}})()
   const bootToken=credential||stored
-  if(bootToken){$('key').value=bootToken;$('auth').requestSubmit()}
+  if(bootToken){
+    $('authGate').hidden=true
+    $('key').value=bootToken
+    $('auth').requestSubmit()
+  }
 }
 const initial=parseHash()
 mount(document.querySelector('main'),'', '',initial.job,initial.pkg,initial.page||'tasks',initial.arch)
