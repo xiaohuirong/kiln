@@ -767,6 +767,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
         <div class="page-head">
           <h1 id="mirrorHeading">发布仓库</h1>
           <span class="row">
+            <button id="copyGpgCmd" class="sm" type="button" hidden>复制公钥导入命令</button>
             <button id="copyPacman" class="sm" type="button">复制 pacman.conf</button>
             <button id="mirrorRefresh" class="sm" type="button">刷新</button>
           </span>
@@ -2309,8 +2310,10 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     const modePill=document.createElement('span');modePill.className='pill '+(d.publish_mode==='manual'?'warn':'ok')
     modePill.textContent=d.publish_mode==='manual'?'手动发布':'自动发布'
     row.append(uPill,modePill)
+    $('copyGpgCmd').hidden=!d.signing_key
     if(d.signing_key){
-      const kPill=document.createElement('span');kPill.className='pill mono';kPill.title=d.signing_key
+      const kPill=document.createElement('a');kPill.className='pill mono';kPill.title='下载公钥 '+d.signing_key
+      kPill.href=mirrorRoot+'mirror/'+d.repo+'/gpg.asc';kPill.target='_blank';kPill.rel='noopener'
       kPill.textContent='GPG '+d.signing_key.slice(-16)
       row.append(kPill)
     }
@@ -2446,6 +2449,15 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   $('mirrorTab').onclick=guard(async()=>{setPage('mirror');await showMirror()})
   $('mirrorRefresh').onclick=guard(showMirror)
   $('mirrorSearch').oninput=renderMirror
+  $('copyGpgCmd').onclick=guard(async()=>{
+    const repo=mirrorData?.repo||repoName,key=mirrorData?.signing_key
+    if(!key)throw Error('当前仓库未配置 GPG 签名密钥')
+    const keyUrl=new URL(mirrorRoot+'mirror/'+repo+'/gpg.asc',location.href).href
+    const snippet='curl -fsSL '+keyUrl+' | sudo pacman-key --add - && sudo pacman-key --lsign-key '+key
+    await navigator.clipboard?.writeText(snippet)
+    show('copyGpgCmd','已复制')
+    setTimeout(()=>show('copyGpgCmd','复制公钥导入命令'),1400)
+  })
   $('copyPacman').onclick=guard(async()=>{
     const repo=mirrorData?.repo||repoName
     const baseHref=new URL(mirrorRoot+'mirror/'+repo+'/',location.href).href

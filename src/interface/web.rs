@@ -359,7 +359,7 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
             route.extend_from_slice(tail);
             (apps, route)
         }
-        ["", "mirror", repo, _, _] => {
+        ["", "mirror", repo, "gpg.asc"] | ["", "mirror", repo, _, _] => {
             let Some(apps) = repositories.iter().find(|apps| apps[0].name == *repo) else {
                 return Ok(data(json!({"error":"unknown repository"}), 404));
             };
@@ -408,6 +408,38 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
         };
         return Ok(Response::from_string(html)
             .with_header(header("Content-Type", "text/html; charset=utf-8"))
+            .boxed());
+    }
+    if let ["", "mirror", repo, "gpg.asc"] = parts.as_slice()
+        && (method == "GET" || method == "HEAD")
+        && *repo == apps[0].name
+    {
+        let Some(key) = apps
+            .iter()
+            .find_map(|t| t.config["signing_key"].as_str().filter(|s| !s.is_empty()))
+        else {
+            return Ok(data(
+                json!({"error":"repository signing key not configured"}),
+                404,
+            ));
+        };
+        let output = Command::new("gpg")
+            .args(["--batch", "--armor", "--export", key])
+            .output()
+            .context("exporting repository GPG key")?;
+        ensure!(
+            output.status.success() && !output.stdout.is_empty(),
+            "failed to export GPG public key {key}"
+        );
+        return Ok(Response::from_data(output.stdout)
+            .with_header(header(
+                "Content-Type",
+                "application/pgp-keys; charset=utf-8",
+            ))
+            .with_header(header(
+                "Content-Disposition",
+                &format!("inline; filename={repo}.asc"),
+            ))
             .boxed());
     }
     if let ["", "mirror", repo, arch, n] = parts.as_slice()
