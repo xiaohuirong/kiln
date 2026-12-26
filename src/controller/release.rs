@@ -479,9 +479,13 @@ impl App {
         let release = base.join(format!("0-{stamp}"));
         fs::rename(&stage, &release)?;
         self.switch(&release)?;
+        let db = self.db()?;
+        db.execute(
+            "update managed_jobs set automatic=0 where job in (select id from jobs where name=?)",
+            [pkgbase],
+        )?;
         if let Some(job_id) = removed_job {
-            self.db()?
-                .execute("update jobs set published=0 where id=?", [job_id])?;
+            db.execute("update jobs set published=0 where id=?", [job_id])?;
         }
         let _ = self.service_event(
             logs::Component::Publisher,
