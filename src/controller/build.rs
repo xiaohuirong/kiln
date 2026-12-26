@@ -111,7 +111,8 @@ impl App {
                 "==> {n} / {} / {}\n==> [kiln:stage=prepare]",
                 self.arch, self.config["builder"]
             )?;
-            if self.allowed("compat", n) {
+            let compat = self.compat_enabled(n, &r);
+            if compat {
                 ensure!(
                     self.config["builder"] == "arch"
                         && self.config["rootfs"].is_string()
@@ -180,7 +181,7 @@ impl App {
                         );
                     } else if let Some(root) = self.config["rootfs"].as_str() {
                         ensure!(prefix == default, "unsupported prefix for rootfs");
-                        if prepared && self.allowed("compat", n) {
+                        if prepared && compat {
                             self.prepared_build(&mut cmd, Path::new(root), &work, &deps)?;
                         } else {
                             self.sandbox(&mut cmd, Path::new(root), &work, &deps)?;
@@ -202,7 +203,7 @@ impl App {
                 _ => bail!("choose arch, archive or plugin"),
             }
             let prior = entries(&out)?;
-            if (external || node.is_some()) && self.allowed("compat", n) && !prepared {
+            if (external || node.is_some()) && compat && !prepared {
                 self.hook_stage(id, &work, &deps, log, "pre_build")?;
             }
             writeln!(&*log, "==> [kiln:stage=build]")?;
@@ -228,7 +229,7 @@ impl App {
                 }
             }
             .with_context(|| format!("build {n}"))?;
-            if (external || node.is_some()) && self.allowed("compat", n) {
+            if (external || node.is_some()) && compat {
                 self.hook_stage(id, &work, &deps, log, "post_build")?;
             }
             if self.arch_build() {

@@ -27,6 +27,19 @@ impl App {
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == n))
     }
+    pub fn compat_enabled(&self, n: &str, info: &V) -> bool {
+        if let Some(list) = self.config["compat"].as_array()
+            && !list.is_empty()
+        {
+            return list.iter().any(|v| v == n);
+        }
+        let has_hooks =
+            info["python"] == true || info["hooks"].as_array().is_some_and(|h| !h.is_empty());
+        has_hooks
+            && self.config["builder"] == "arch"
+            && self.config["rootfs"].is_string()
+            && self.config["mirror_dir"].is_string()
+    }
     pub fn workers(&self) -> u64 {
         self.config["workers"].as_u64().unwrap_or(1).clamp(1, 16)
     }
@@ -160,13 +173,14 @@ impl App {
         let preparing = hook
             .as_ref()
             .is_some_and(|(stage, _)| matches!(*stage, "prepare_update" | "probe_git"));
-        if self.allowed("compat", n) || preparing {
+        let r = recipe(work)?;
+        let compat = self.compat_enabled(n, &r);
+        if compat || preparing {
             ensure!(mirror.is_some(), "compat requires mirror_dir");
             if let Some((stage, _)) = &hook {
                 cmd.args(["--setenv", "KILN_STAGE", stage]);
             }
-            let r = recipe(work)?;
-            if self.allowed("compat", n) {
+            if compat {
                 cmd.args(["--setenv", "KILN_RUN_LILAC", "1"]);
             }
             if let Some(aur) = self.config["aur_cache"].as_str() {
@@ -209,7 +223,7 @@ impl App {
                     &json!(targets).to_string(),
                 ]);
             }
-            if self.allowed("compat", n) {
+            if compat {
                 cmd.args([
                     "--ro-bind",
                     "/usr/bin/updpkgsums",
@@ -426,5 +440,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn compat_auto_enables_for_hooked_recipes_when_allowlist_unset() {
+        let with_hooks = json!({"python": true, "hooks": ["pre_build"]});
+        let plain = json!({"python": false, "hooks": []});
+        let arch_app = test_app(json!({
+            "builder": "arch",
+            "rootfs": "/srv/rootfs",
+            "mirror_dir": "/srv/mirror"
+        }));
+        assert!(arch_app.compat_enabled("pkg-a", &with_hooks));
+        assert!(!arch_app.compat_enabled("pkg-plain", &plain));
+
+        // Explicit compat allowlist restricts strictly to listed packages
+        let restricted = test_app(json!({
+            "builder": "arch",
+            "rootfs": "/srv/rootfs",
+            "mirror_dir": "/srv/mirror",
+            "compat": ["only-me"]
+        }));
+        assert!(restricted.compat_enabled("only-me", &with_hooks));
+        assert!(!restricted.compat_enabled("other", &with_hooks));
+
+        // Without rootfs/mirror_dir, compat stays disabled
+        let minimal = test_app(json!({"builder": "arch"}));
+        assert!(!minimal.compat_enabled("pkg-a", &with_hooks));
     }
 }

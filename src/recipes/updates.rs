@@ -65,7 +65,7 @@ pub fn prepare(
         .map(|prev| serde_json::from_str(&prev.upstream))
         .transpose()?
         .unwrap_or(json!([]));
-    let hooks_prepared = app.allowed("compat", name);
+    let hooks_prepared = app.compat_enabled(name, &info);
     let needs_observation = versions[0].as_str().is_none()
         || previous
             .as_ref()
