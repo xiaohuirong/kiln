@@ -511,12 +511,71 @@ impl App {
     }
 
     fn active_packages(&self) -> Result<V> {
-        let path = self.state.join("mirror/current/.kiln-release");
-        match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-            Err(e) => Err(e.into()),
+        let current = self.state.join("mirror/current");
+        let path = current.join(".kiln-release");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let parsed: V = serde_json::from_slice(&bytes)?;
+                if parsed.as_object().is_some_and(|m| !m.is_empty()) {
+                    return Ok(parsed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
+        self.legacy_db_packages(&current)
+    }
+
+    fn legacy_db_packages(&self, dir: &Path) -> Result<V> {
+        if !self.arch_build() {
+            return Ok(json!({}));
+        }
+        let db = dir.join(format!("{}.db", self.name));
+        if !db.is_file() {
+            return Ok(json!({}));
+        }
+        let out = Command::new("bsdtar")
+            .arg("-xOf")
+            .arg(&db)
+            .arg("*/desc")
+            .output()?;
+        if !out.status.success() {
+            return Ok(json!({}));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut grouped = std::collections::BTreeMap::<String, Vec<V>>::new();
+        for block in text.split("%FILENAME%\n").skip(1) {
+            let field = |tag: &str| {
+                block
+                    .split_once(tag)
+                    .and_then(|(_, rest)| rest.lines().next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            let Some(file) = block.lines().next().map(str::trim).filter(|s| valid(s)) else {
+                continue;
+            };
+            let pkgname = field("%NAME%\n").unwrap_or(file);
+            let pkgbase = field("%BASE%\n").unwrap_or(pkgname);
+            let pkgver = field("%VERSION%\n");
+            let sha256 = field("%SHA256SUM%\n");
+            let size = field("%CSIZE%\n")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| dir.join(file).metadata().ok().map(|m| m.len()));
+            grouped.entry(pkgbase.to_owned()).or_default().push(json!({
+                "file": file,
+                "pkgname": pkgname,
+                "pkgver": pkgver,
+                "size": size,
+                "sha256": sha256,
+                "source": pkgbase,
+            }));
+        }
+        let mut map = serde_json::Map::new();
+        for (base, files) in grouped {
+            map.insert(base, json!({"job": V::Null, "files": files}));
+        }
+        Ok(V::Object(map))
     }
 
     fn publish_job(&self, id: i64, manual: bool) -> Result<V> {
