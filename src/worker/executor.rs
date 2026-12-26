@@ -150,13 +150,11 @@ impl App {
             "ALL",
         ]);
         let n = filename(work)?;
-        if self.allowed("network", n) {
-            cmd.args([
-                "--share-net",
-                "--ro-bind",
-                "/etc/resolv.conf",
-                "/etc/resolv.conf",
-            ]);
+        if self.config["network_isolation"] != true || self.allowed("network", n) {
+            cmd.arg("--share-net");
+            if Path::new("/etc/resolv.conf").exists() {
+                cmd.args(["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"]);
+            }
         }
         let mirror = self.config["mirror_dir"].as_str();
         let preparing = hook
@@ -349,5 +347,84 @@ impl App {
         ensure!(changed == 1, "job is not active");
         fs::write(self.job(id).join("cancel"), "")?;
         self.jobs(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(config: V) -> App {
+        App {
+            root: PathBuf::new(),
+            state: PathBuf::new(),
+            source_state: PathBuf::new(),
+            config_path: PathBuf::new(),
+            config,
+            token: String::new(),
+            agent: String::new(),
+            reader: String::new(),
+            arch: "x86_64".into(),
+            name: "test".into(),
+            publish_lock: Default::default(),
+            source_locks: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sandbox_shares_network_unless_network_isolation_is_enabled() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-net-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let rootfs = dir.join("rootfs");
+        let work = dir.join("kiln-git");
+        let out = dir.join("out");
+        fs::create_dir_all(rootfs.join("usr/bin"))?;
+        fs::write(rootfs.join("usr/bin/makepkg"), "")?;
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&out)?;
+
+        // Default: network_isolation unset -> --share-net is included for any package
+        let mut cmd_default = Command::new("/usr/bin/timeout");
+        test_app(json!({})).sandbox(&mut cmd_default, &rootfs, &work, &out)?;
+        let args_default: Vec<_> = cmd_default
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_default.iter().any(|a| a == "--share-net"));
+
+        // Opt-in strict isolation without allowlist -> no --share-net
+        let mut cmd_isolated = Command::new("/usr/bin/timeout");
+        test_app(json!({"network_isolation": true})).sandbox(
+            &mut cmd_isolated,
+            &rootfs,
+            &work,
+            &out,
+        )?;
+        let args_isolated: Vec<_> = cmd_isolated
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_isolated.iter().any(|a| a == "--share-net"));
+
+        // Opt-in strict isolation with allowlist -> --share-net included
+        let mut cmd_allowed = Command::new("/usr/bin/timeout");
+        test_app(json!({"network_isolation": true, "network": ["kiln-git"]})).sandbox(
+            &mut cmd_allowed,
+            &rootfs,
+            &work,
+            &out,
+        )?;
+        let args_allowed: Vec<_> = cmd_allowed
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_allowed.iter().any(|a| a == "--share-net"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

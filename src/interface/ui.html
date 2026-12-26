@@ -1013,6 +1013,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
                 <label class="cfg-check"><input id="cfgRebuildDeps" type="checkbox">依赖变更联锁重建</label>
                 <label class="cfg-check"><input id="cfgSnapHooks" type="checkbox">允许本地快照运行钩子</label>
                 <label class="cfg-check"><input id="cfgMcpTrial" type="checkbox">允许 MCP 试构建</label>
+                <label class="cfg-check"><input id="cfgNetIsolation" type="checkbox">启用沙箱断网隔离</label>
               </div>
             </div>
 
@@ -1052,7 +1053,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
             <div class="cfg-fields">
               <div class="cfg-field"><label for="cfgWatch">自动同步关注列表 (watch)</label><textarea id="cfgWatch" placeholder="每行或逗号分隔，留空表示全部"></textarea></div>
               <div class="cfg-field"><label for="cfgCompat">兼容模式包 (compat)</label><textarea id="cfgCompat" placeholder="每行或逗号分隔"></textarea></div>
-              <div class="cfg-field"><label for="cfgNetwork">允许构建期联网 (network)</label><textarea id="cfgNetwork" placeholder="每行或逗号分隔"></textarea></div>
+              <div class="cfg-field"><label for="cfgNetwork">断网隔离时的联网白名单 (network)</label><textarea id="cfgNetwork" placeholder="仅在启用沙箱断网隔离时生效"></textarea></div>
             </div>
           </div>
 
@@ -2864,6 +2865,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('cfgRebuildDeps').checked=rc.rebuild_dependents!==false
     $('cfgSnapHooks').checked=rc.allow_snapshot_hooks===true
     $('cfgMcpTrial').checked=rc.mcp_allow_trial===true
+    $('cfgNetIsolation').checked=rc.network_isolation===true
     $('cfgGitUrl').value=rc.git_url||''
     $('cfgGitPath').value=rc.git_path||''
     $('cfgGitAuthor').value=rc.git_author||''
@@ -2923,6 +2925,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       rebuild_dependents:$('cfgRebuildDeps').checked,
       allow_snapshot_hooks:$('cfgSnapHooks').checked,
       mcp_allow_trial:$('cfgMcpTrial').checked,
+      network_isolation:$('cfgNetIsolation').checked,
       git_url:$('cfgGitUrl').value.trim()||null,
       git_path:$('cfgGitPath').value.trim()||null,
       git_author:$('cfgGitAuthor').value.trim()||null,
