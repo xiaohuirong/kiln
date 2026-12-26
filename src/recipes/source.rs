@@ -541,6 +541,7 @@ mod tests {
             root: checkout.join("packages"),
             source_state: state.clone(),
             state,
+            config_path: PathBuf::new(),
             config: json!({"git_url":bare,"git_path":"packages"}),
             token: String::new(),
             agent: String::new(),

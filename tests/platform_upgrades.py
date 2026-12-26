@@ -325,7 +325,70 @@ publish = "manual"
         assert len(gc_dry["results"][0]["removed_jobs"]) >= 1, gc_dry
         gc_real = http_req(f"{base}/api/v1/gc", admin_tok, body={"dry_run": False}, expected=200)
         assert len(gc_real["results"][0]["removed_jobs"]) >= 1, gc_real
-        print("Part 1 & 2 (config, doctor, 3-role auth, diagnosis, overview, MCP trial loop, GC) OK")
+
+        # Settings & config management API (admin-only, validation, etag conflict, backup, doctor)
+        http_req(f"{base}/api/v1/settings", reader_tok, expected=401)
+        http_req(f"{base}/api/v1/settings", agent_tok, expected=403)
+        http_req(f"{base}/api/v1/settings/doctor", reader_tok, expected=401)
+        http_req(f"{base}/api/v1/settings/doctor", agent_tok, expected=403)
+        http_req(f"{base}/api/v1/settings", agent_tok, body={"etag": "x", "text": ""}, expected=403)
+
+        st0 = http_req(f"{base}/api/v1/settings", admin_tok, expected=200)
+        assert st0["writable"] is True and st0["parsed"]["name"] == "ci", st0
+        orig_text = st0["text"]
+        orig_etag = st0["etag"]
+
+        # Reject invalid typo key in raw TOML validation
+        http_req(
+            f"{base}/api/v1/settings/validate",
+            admin_tok,
+            body={"text": orig_text + '\nsinging_key = "BAD"\n'},
+            expected=400,
+        )
+        # Validate and save structured patch
+        val_ok = http_req(
+            f"{base}/api/v1/settings/validate",
+            admin_tok,
+            body={"patch": {"workers": 3, "targets": {"aarch64": {"workers": 2}}, "retention": {"releases": 4}}},
+            expected=200,
+        )
+        assert val_ok["ok"] is True and val_ok["parsed"]["workers"] == 3, val_ok
+        saved = http_req(
+            f"{base}/api/v1/settings",
+            admin_tok,
+            body={
+                "etag": orig_etag,
+                "patch": {"workers": 3, "targets": {"aarch64": {"workers": 2}}, "retention": {"releases": 4}},
+            },
+            expected=200,
+        )
+        assert saved["saved"] is True and saved["etag"] != orig_etag, saved
+        assert saved["parsed"]["workers"] == 3
+        assert saved["parsed"]["targets"]["aarch64"]["workers"] == 2
+        assert saved["parsed"]["retention"]["releases"] == 4
+        assert saved["backup"] and any(b["name"] == saved["backup"] for b in saved["backups"]), saved
+
+        # Stale etag must return 409 Conflict
+        http_req(
+            f"{base}/api/v1/settings",
+            admin_tok,
+            body={"etag": orig_etag, "text": orig_text},
+            expected=409,
+        )
+        # Read backup and restore via raw text editor API
+        bak = http_req(f"{base}/api/v1/settings/backups/{saved['backup']}", admin_tok, expected=200)
+        assert bak["text"] == orig_text, bak
+        restored = http_req(
+            f"{base}/api/v1/settings",
+            admin_tok,
+            body={"etag": saved["etag"], "text": bak["text"]},
+            expected=200,
+        )
+        assert restored["text"] == orig_text
+        doc_api = http_req(f"{base}/api/v1/settings/doctor", admin_tok, expected=200)
+        assert doc_api["ok"] is True, doc_api
+
+        print("Part 1 & 2 (config, doctor, 3-role auth, diagnosis, overview, MCP trial loop, GC, settings) OK")
     finally:
         server.terminate()
         server.wait(timeout=10)

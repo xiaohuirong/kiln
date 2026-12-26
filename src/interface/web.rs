@@ -1,6 +1,177 @@
 use crate::*;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Request, Response, ResponseBox, Server};
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+fn config_etag(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+fn parse_toml_text(text: &str) -> Result<(toml::Table, V)> {
+    let table = text.parse::<toml::Table>().map_err(|error| {
+        if let Some(span) = error.span() {
+            let line = text.as_bytes()[..span.start.min(text.len())]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            anyhow::anyhow!("TOML syntax error at line {line}: {}", error.message())
+        } else {
+            anyhow::anyhow!("TOML syntax error: {}", error.message())
+        }
+    })?;
+    let parsed = serde_json::to_value(&table)?;
+    Ok((table, parsed))
+}
+
+fn merge_patch_into_toml(
+    table: &mut toml::Table,
+    patch: &serde_json::Map<String, V>,
+) -> Result<()> {
+    for (key, value) in patch {
+        match value {
+            V::Null => {
+                table.remove(key);
+            }
+            V::Object(map) => {
+                let entry = table
+                    .entry(key.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if !entry.is_table() {
+                    *entry = toml::Value::Table(toml::Table::new());
+                }
+                let sub = entry.as_table_mut().unwrap();
+                merge_patch_into_toml(sub, map)?;
+            }
+            other => {
+                let tv = toml::Value::try_from(other.clone())
+                    .with_context(|| format!("invalid value for '{key}'"))?;
+                table.insert(key.clone(), tv);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_candidate_config(
+    current_text: &str,
+    repo_name: &str,
+    input: &V,
+) -> Result<(String, V, Vec<String>)> {
+    if let Some(text) = input.get("text").and_then(V::as_str) {
+        ensure!(text.len() <= 256 * 1024, "config too large");
+        let (_, parsed) = parse_toml_text(text)?;
+        let repos = controller::startup::validate_full_config(&parsed)?;
+        return Ok((text.to_owned(), parsed, repos));
+    }
+    if let Some(patch) = input.get("patch").and_then(V::as_object) {
+        let (mut table, _) = parse_toml_text(current_text)?;
+        if table
+            .get("repositories")
+            .and_then(toml::Value::as_table)
+            .is_some()
+        {
+            let mut repo_patch = patch.clone();
+            if let Some(listen) = repo_patch.remove("listen") {
+                let mut top = serde_json::Map::new();
+                top.insert("listen".into(), listen);
+                merge_patch_into_toml(&mut table, &top)?;
+            }
+            let repos_tbl = table
+                .get_mut("repositories")
+                .and_then(toml::Value::as_table_mut)
+                .context("repositories must be a table")?;
+            let repo_tbl = repos_tbl
+                .get_mut(repo_name)
+                .and_then(toml::Value::as_table_mut)
+                .with_context(|| format!("repository '{repo_name}' not found in config"))?;
+            merge_patch_into_toml(repo_tbl, &repo_patch)?;
+        } else {
+            merge_patch_into_toml(&mut table, patch)?;
+        }
+        let text = toml::to_string_pretty(&table)?;
+        let (_, parsed) = parse_toml_text(&text)?;
+        let repos = controller::startup::validate_full_config(&parsed)?;
+        return Ok((text, parsed, repos));
+    }
+    bail!("expected 'text' or 'patch'")
+}
+
+fn list_config_backups(state: &Path) -> Vec<V> {
+    let dir = state.join("config-backups");
+    let Ok(items) = entries(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for path in items.into_iter().rev() {
+        let Ok(name) = filename(&path) else {
+            continue;
+        };
+        if !valid(name) || !name.ends_with(".toml") {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push(json!({
+            "name": name,
+            "size": meta.len(),
+            "modified": modified,
+        }));
+        if out.len() >= 30 {
+            break;
+        }
+    }
+    out
+}
+
+fn settings_payload(primary: &App) -> Result<V> {
+    ensure!(
+        !primary.config_path.as_os_str().is_empty(),
+        "config path unavailable"
+    );
+    let text = fs::read_to_string(&primary.config_path)
+        .with_context(|| format!("reading config {}", primary.config_path.display()))?;
+    let (_, parsed) = parse_toml_text(&text)?;
+    let etag = config_etag(&text);
+    let writable = fs::OpenOptions::new()
+        .write(true)
+        .open(&primary.config_path)
+        .is_ok();
+    let can_restart = std::env::var_os("INVOCATION_ID").is_some();
+    let multi_repo = parsed.get("repositories").is_some();
+    let backups = list_config_backups(&primary.state);
+    Ok(json!({
+        "path": primary.config_path.display().to_string(),
+        "etag": etag,
+        "writable": writable,
+        "can_restart": can_restart,
+        "multi_repo": multi_repo,
+        "repo_name": primary.name,
+        "text": text,
+        "parsed": parsed,
+        "backups": backups,
+    }))
+}
+
+fn read_json_body(r: &mut Request, limit: u64) -> Result<V> {
+    let mut body = String::new();
+    r.as_reader().take(limit + 1).read_to_string(&mut body)?;
+    ensure!(body.len() as u64 <= limit, "body too large");
+    Ok(serde_json::from_str(&body)?)
+}
 fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
 }
@@ -279,6 +450,15 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
     if !(admin || agent || reader) {
         return Ok(data(json!({"error":"authorization required"}), 401));
     }
+    if matches!(parts.as_slice(), ["", "api", "v1", "settings", ..]) && !admin {
+        let code = if agent { 403 } else { 401 };
+        let msg = if agent {
+            "admin role required"
+        } else {
+            "authorization required"
+        };
+        return Ok(data(json!({"error": msg}), code));
+    }
     if method != "GET" {
         if admin {
             // full access
@@ -308,6 +488,137 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
     }
     let v = match (method.as_str(), parts.as_slice()) {
         ("GET", ["", "api", "v1", "overview"]) => overview(apps)?,
+        ("GET", ["", "api", "v1", "settings"]) => {
+            let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            settings_payload(&apps[0])?
+        }
+        ("POST", ["", "api", "v1", "settings", "validate"]) => {
+            let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let input = read_json_body(r, 270 * 1024)?;
+            let primary = &apps[0];
+            ensure!(
+                !primary.config_path.as_os_str().is_empty(),
+                "config path unavailable"
+            );
+            let current_text = fs::read_to_string(&primary.config_path)
+                .with_context(|| format!("reading config {}", primary.config_path.display()))?;
+            let (text, parsed, repos) =
+                build_candidate_config(&current_text, &primary.name, &input)?;
+            json!({
+                "ok": true,
+                "repositories": repos,
+                "text": text,
+                "parsed": parsed,
+            })
+        }
+        ("POST", ["", "api", "v1", "settings"]) => {
+            let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let input = read_json_body(r, 270 * 1024)?;
+            let primary = &apps[0];
+            ensure!(
+                !primary.config_path.as_os_str().is_empty(),
+                "config path unavailable"
+            );
+            let etag = input["etag"].as_str().context("missing etag")?;
+            let current_text = fs::read_to_string(&primary.config_path)
+                .with_context(|| format!("reading config {}", primary.config_path.display()))?;
+            if etag != config_etag(&current_text) {
+                return Ok(data(
+                    json!({"error": "配置文件已被修改，请先重新加载后再保存"}),
+                    409,
+                ));
+            }
+            let (candidate_text, _, repos) =
+                build_candidate_config(&current_text, &primary.name, &input)?;
+            let mut cfg_file = fs::OpenOptions::new()
+                .write(true)
+                .open(&primary.config_path)
+                .with_context(|| {
+                    format!(
+                        "config file {} is not writable by kiln service",
+                        primary.config_path.display()
+                    )
+                })?;
+            let backup_dir = primary.state.join("config-backups");
+            fs::create_dir_all(&backup_dir)?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let backup_name = format!("server-{}-{:03}.toml", now.as_secs(), now.subsec_millis());
+            let backup_path = backup_dir.join(&backup_name);
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut bf = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&backup_path)?;
+                bf.write_all(current_text.as_bytes())?;
+                bf.sync_all()?;
+            }
+            cfg_file.set_len(0)?;
+            cfg_file.seek(SeekFrom::Start(0))?;
+            cfg_file.write_all(candidate_text.as_bytes())?;
+            cfg_file.sync_all()?;
+            let _ = primary.service_event(
+                logs::Component::Manager,
+                json!({
+                    "event": "config_saved",
+                    "path": primary.config_path.display().to_string(),
+                    "backup": backup_name,
+                    "repositories": repos,
+                }),
+            );
+            let mut payload = settings_payload(primary)?;
+            payload["backup"] = json!(backup_name);
+            payload["saved"] = json!(true);
+            payload
+        }
+        ("GET", ["", "api", "v1", "settings", "backups", name]) => {
+            ensure!(
+                valid(name) && name.ends_with(".toml"),
+                "invalid backup name"
+            );
+            let dir = apps[0].state.join("config-backups").canonicalize()?;
+            let path = dir.join(name).canonicalize()?;
+            ensure!(
+                path.starts_with(&dir) && path.is_file(),
+                "invalid backup path"
+            );
+            let text = fs::read_to_string(&path)?;
+            json!({"name": name, "text": text})
+        }
+        ("GET", ["", "api", "v1", "settings", "doctor"]) => {
+            let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let primary = &apps[0];
+            ensure!(
+                !primary.config_path.as_os_str().is_empty(),
+                "config path unavailable"
+            );
+            let cfg = read_config(&primary.config_path)?;
+            config::doctor_server(&cfg)
+        }
+        ("POST", ["", "api", "v1", "settings", "restart"]) => {
+            ensure!(
+                std::env::var_os("INVOCATION_ID").is_some(),
+                "restart is only supported when running under systemd"
+            );
+            let primary = &apps[0];
+            {
+                let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = read_config(&primary.config_path)?;
+                controller::startup::validate_full_config(&cfg)?;
+            }
+            let _ = primary.service_event(
+                logs::Component::Manager,
+                json!({"event": "service_restart_requested"}),
+            );
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(350));
+                std::process::exit(75);
+            });
+            json!({"restarting": true})
+        }
         ("POST", ["", "api", "v1", "gc"]) => {
             let mut body = String::new();
             r.as_reader().take(4097).read_to_string(&mut body)?;

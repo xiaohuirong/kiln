@@ -342,6 +342,7 @@ fn execute_worker(
         root: work.clone(),
         source_state: path.clone(),
         state: path,
+        config_path: PathBuf::new(),
         arch: target_arch,
         config: cfg,
         token: String::new(),

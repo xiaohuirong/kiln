@@ -32,9 +32,8 @@ pub fn main() -> Result<()> {
         }
         _ => {}
     }
-    let cfg = read_config(Path::new(
-        args.get(2).map(String::as_str).unwrap_or("kiln.toml"),
-    ))?;
+    let cfg_path = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("kiln.toml"));
+    let cfg = read_config(&cfg_path)?;
     if args.get(1).map(String::as_str) == Some("worker") {
         return remote::worker(cfg);
     }
@@ -124,13 +123,13 @@ pub fn main() -> Result<()> {
             "kiln serve|scan|audit|mcp|doctor|config-check|gc|init-worker CONFIG [REPOSITORY]"
         ),
     }
+    let canonical_cfg = fs::canonicalize(&cfg_path).unwrap_or(cfg_path);
     let mut locks = Vec::new();
     let mut repositories = Vec::new();
     for config in configs {
-        repositories.push(initialize_repository(
-            App::from_config(config)?,
-            &mut locks,
-        )?);
+        let mut app = App::from_config(config)?;
+        app.config_path = canonical_cfg.clone();
+        repositories.push(initialize_repository(app, &mut locks)?);
     }
     start_retention_gc(&repositories);
     web::serve(repositories)
@@ -204,6 +203,49 @@ fn start_retention_gc(repositories: &[Vec<Arc<App>>]) {
             }
         });
     }
+}
+
+pub(crate) fn validate_full_config(config: &V) -> Result<Vec<String>> {
+    config::validate_server_config(config)?;
+    let configs = repository_configs(config)?;
+    for cfg in &configs {
+        ensure!(
+            matches!(cfg["builder"].as_str(), Some("arch" | "plugin" | "archive")),
+            "builder must be arch, plugin or archive"
+        );
+        ensure!(
+            cfg.get("publish").is_none()
+                || matches!(cfg["publish"].as_str(), Some("auto" | "manual")),
+            "publish must be auto or manual"
+        );
+        if let Some(bs) = cfg.get("builder_service") {
+            ensure!(
+                cfg["builder"] == "arch",
+                "builder_service requires builder=arch"
+            );
+            builder::validate_client(bs)?;
+        }
+        if let Some(targets) = cfg.get("targets") {
+            let primary_arch = cfg["arch"].as_str().unwrap_or(std::env::consts::ARCH);
+            for (arch, tcfg) in targets.as_object().context("expected targets table")? {
+                ensure!(
+                    valid(arch) && arch != primary_arch && tcfg.is_object(),
+                    "invalid target {arch}"
+                );
+                ensure!(
+                    matches!(
+                        tcfg["builder"].as_str(),
+                        Some("arch" | "plugin" | "archive")
+                    ),
+                    "target {arch}: builder must be arch, plugin or archive"
+                );
+            }
+        }
+    }
+    Ok(configs
+        .iter()
+        .map(|c| repository_name(c).to_owned())
+        .collect())
 }
 
 fn repository_name(config: &V) -> &str {
@@ -294,6 +336,7 @@ fn initialize_repository(mut app: App, locks: &mut Vec<fs::File>) -> Result<Vec<
                 root: app.root.clone(),
                 source_state: app.state.clone(),
                 state: app.state.join("targets").join(arch),
+                config_path: app.config_path.clone(),
                 config: target_config,
                 token: app.token.clone(),
                 agent: app.agent.clone(),
@@ -330,6 +373,7 @@ impl App {
             root,
             source_state: state.clone(),
             state,
+            config_path: PathBuf::new(),
             config: cfg,
             token: String::new(),
             agent: String::new(),

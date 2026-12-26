@@ -30,6 +30,7 @@ struct App {
     root: PathBuf,
     state: PathBuf,
     source_state: PathBuf,
+    config_path: PathBuf,
     config: V,
     token: String,
     agent: String,

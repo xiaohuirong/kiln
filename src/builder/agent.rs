@@ -475,6 +475,7 @@ fn execute_remote_job(
             root: work.clone(),
             source_state: root.clone(),
             state: root.clone(),
+            config_path: PathBuf::new(),
             arch: info.arch.clone(),
             config: cfg.clone(),
             token: String::new(),

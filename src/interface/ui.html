@@ -418,16 +418,16 @@ td button{padding:4px 10px;font-size:12.5px;font-family:var(--mono)}
   font:13px/1.65 var(--mono);
 }
 .code-stage{position:relative;min-width:0;height:100%;overflow:hidden}
-#codeHighlight,#code{
+#codeHighlight,#code,#cfgHighlight,#cfgCode{
   position:absolute;inset:0;margin:0;width:100%;height:100%;padding:15px 16px;border:none;
   font:13px/1.65 var(--mono);tab-size:4;white-space:pre;overflow:auto;word-wrap:normal;letter-spacing:0;
 }
-#codeHighlight{pointer-events:none;color:var(--term-text);background:transparent}
-#code{
+#codeHighlight,#cfgHighlight{pointer-events:none;color:var(--term-text);background:transparent}
+#code,#cfgCode{
   background:transparent;color:transparent;-webkit-text-fill-color:transparent;
   caret-color:#f97316;resize:none;outline:none;box-shadow:none;
 }
-#code::selection{background:rgba(96,165,250,.32)}
+#code::selection,#cfgCode::selection{background:rgba(96,165,250,.32)}
 .hl-com{color:#7d8590;font-style:italic}
 .hl-kw{color:#ff7b72;font-weight:600}
 .hl-pkg{color:#79c0ff;font-weight:600}
@@ -440,10 +440,40 @@ td button{padding:4px 10px;font-size:12.5px;font-family:var(--mono)}
 .hl-add{color:#86efac}
 .hl-del{color:#fca5a5}
 .hl-hunk{color:#93c5fd;font-weight:600}
-#diff,#historyDiff,#snapshotCode{
+#diff,#historyDiff,#snapshotCode,#cfgDiff{
   display:block;width:100%;max-height:58vh;min-height:180px;padding:14px 16px;margin:12px 0;
   background:var(--term-bg);color:var(--term-text);border:1px solid var(--term-border);border-radius:10px;
   font:12.5px/1.65 var(--mono);tab-size:4;overflow:auto;white-space:pre;
+}
+
+/* Settings Page */
+.cfg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:16px;margin-bottom:16px}
+.cfg-grid .panel{margin-bottom:0}
+.cfg-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.cfg-field{display:flex;flex-direction:column;gap:5px}
+.cfg-field label{font-size:12.5px;font-weight:600;color:var(--text-2)}
+.cfg-field input,.cfg-field select,.cfg-field textarea{width:100%;font-size:13px}
+.cfg-field textarea{
+  padding:8px 11px;border-radius:var(--radius-sm);border:1px solid var(--border);
+  background:var(--surface);color:var(--text);font-family:var(--mono);font-size:12.5px;min-height:66px;resize:vertical;
+}
+.cfg-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-top:12px}
+.cfg-check{
+  display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;
+  border:1px solid var(--border);background:var(--surface-2);font-size:13px;cursor:pointer;user-select:none;
+}
+.cfg-check input{margin:0;padding:0;accent-color:var(--accent);width:auto}
+.cfg-banner{
+  padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;font-weight:500;
+  border:1px solid var(--border);background:var(--surface-2);color:var(--text-2);
+}
+.cfg-banner.ok{background:var(--ok-bg);border-color:var(--ok-border);color:var(--ok)}
+.cfg-banner.warn{background:var(--warn-bg);border-color:var(--warn-border);color:var(--warn)}
+.cfg-banner.bad{background:var(--err-bg);border-color:var(--err-border);color:var(--err)}
+.doctor-list{display:grid;gap:8px;margin-top:12px}
+.doctor-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:9px 12px;border-radius:9px;border:1px solid var(--border);background:var(--surface-2);font-size:13px;
 }
 .diff-line{display:block;padding:0 8px;margin:0 -8px;white-space:pre-wrap;overflow-wrap:anywhere}
 .diff-line.add{background:rgba(34,197,94,.14);color:#86efac}
@@ -549,6 +579,10 @@ dialog .row{margin-top:16px;justify-content:flex-end}
       <button id="batchesTab" type="button" title="批次与日志">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
         <span class="nav-label">批次与日志</span>
+      </button>
+      <button id="settingsTab" type="button" title="系统设置" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="nav-label">系统设置</span>
       </button>
     </nav>
     <div class="rail-footer">
@@ -925,6 +959,175 @@ dialog .row{margin-top:16px;justify-content:flex-end}
           </article>
         </section>
       </div>
+
+      <!-- 7. System Settings & Config Management -->
+      <div id="settingsPage" hidden>
+        <div class="page-head">
+          <h1>系统设置</h1>
+          <div class="row">
+            <div class="filter-group">
+              <button id="cfgModeForm" class="chosen" type="button">可视化配置</button>
+              <button id="cfgModeRaw" type="button">直接编辑 TOML</button>
+              <button id="cfgModeOps" type="button">自检与维护</button>
+            </div>
+            <button id="cfgReload" class="sm" type="button">重新加载</button>
+          </div>
+        </div>
+        <div class="panel" id="cfgMetaBar" style="padding:12px 16px"></div>
+        <div id="cfgStatus" class="cfg-banner" hidden></div>
+
+        <!-- Visual Config Form -->
+        <div id="cfgFormPane">
+          <div class="cfg-grid">
+            <div class="panel">
+              <h2 style="margin-bottom:12px">并发与调度</h2>
+              <div class="cfg-fields">
+                <div class="cfg-field"><label for="cfgWorkers">主架构并发槽位 (workers)</label><input id="cfgWorkers" type="number" min="1" max="64"></div>
+                <div class="cfg-field"><label for="cfgUpdateThreads">上游检查并发 (update_threads)</label><input id="cfgUpdateThreads" type="number" min="1" max="64"></div>
+                <div class="cfg-field"><label for="cfgTimeout">构建超时 (timeout, 秒)</label><input id="cfgTimeout" type="number" min="60"></div>
+                <div class="cfg-field"><label for="cfgInterval">自动同步周期 (interval, 秒)</label><input id="cfgInterval" type="number" min="0"></div>
+                <div class="cfg-field"><label for="cfgProbeInterval">节点探测周期 (probe_interval, 秒)</label><input id="cfgProbeInterval" type="number" min="5"></div>
+                <div class="cfg-field"><label for="cfgMinMem">最低可用内存 (min_memory_mb)</label><input id="cfgMinMem" type="number" min="0" placeholder="默认不限"></div>
+                <div class="cfg-field"><label for="cfgMaxLoad">最大负载阈值 (max_load)</label><input id="cfgMaxLoad" type="number" min="0" step="0.1" placeholder="默认不限"></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <h2 style="margin-bottom:12px">发布与自动策略</h2>
+              <div class="cfg-fields">
+                <div class="cfg-field">
+                  <label for="cfgPublish">发布模式 (publish)</label>
+                  <select id="cfgPublish">
+                    <option value="auto">自动发布 (auto)</option>
+                    <option value="manual">手动发布 (manual)</option>
+                  </select>
+                </div>
+                <div class="cfg-field"><label for="cfgSigningKey">GPG 签名密钥 (signing_key)</label><input id="cfgSigningKey" type="text" class="mono" placeholder="留空表示不签名"></div>
+              </div>
+              <div class="cfg-checks">
+                <label class="cfg-check"><input id="cfgBuildChanges" type="checkbox">配方变更自动构建</label>
+                <label class="cfg-check"><input id="cfgCheckUpdates" type="checkbox">自动检查上游更新</label>
+                <label class="cfg-check"><input id="cfgBuildNew" type="checkbox">新包自动构建</label>
+                <label class="cfg-check"><input id="cfgRebuildMissing" type="checkbox">缺失产物自动补建</label>
+                <label class="cfg-check"><input id="cfgRetryFailed" type="checkbox">失败任务自动重试</label>
+                <label class="cfg-check"><input id="cfgRebuildDeps" type="checkbox">依赖变更联锁重建</label>
+                <label class="cfg-check"><input id="cfgSnapHooks" type="checkbox">允许本地快照运行钩子</label>
+                <label class="cfg-check"><input id="cfgMcpTrial" type="checkbox">允许 MCP 试构建</label>
+              </div>
+            </div>
+
+            <div class="panel">
+              <h2 style="margin-bottom:12px">Git 同步与身份</h2>
+              <div class="cfg-fields">
+                <div class="cfg-field" style="grid-column:1/-1"><label for="cfgGitUrl">配方仓库地址 (git_url)</label><input id="cfgGitUrl" type="text" class="mono" placeholder="本地目录模式可留空"></div>
+                <div class="cfg-field"><label for="cfgGitPath">仓库子目录 (git_path)</label><input id="cfgGitPath" type="text" class="mono" placeholder="例如 archlinuxcn"></div>
+                <div class="cfg-field"><label for="cfgGitAuthor">提交作者 (git_author)</label><input id="cfgGitAuthor" type="text"></div>
+                <div class="cfg-field"><label for="cfgGitEmail">提交邮箱 (git_email)</label><input id="cfgGitEmail" type="text" class="mono"></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <h2 style="margin-bottom:12px">磁盘保留策略 (retention)</h2>
+              <div class="cfg-fields">
+                <div class="cfg-field"><label for="cfgRetJobs">每包保留任务数 (jobs_per_package)</label><input id="cfgRetJobs" type="number" min="1" placeholder="默认 20"></div>
+                <div class="cfg-field"><label for="cfgRetReleases">保留发布世代数 (releases)</label><input id="cfgRetReleases" type="number" min="1" placeholder="默认 10"></div>
+                <div class="cfg-field"><label for="cfgRetSources">保留源码快照数 (sources)</label><input id="cfgRetSources" type="number" min="1" placeholder="默认 5"></div>
+                <div class="cfg-field"><label for="cfgRetHours">定时清理周期 (interval_hours)</label><input id="cfgRetHours" type="number" min="0" placeholder="0 表示手动"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" id="cfgTargetsPanel" hidden>
+            <h2 style="margin-bottom:12px">附加架构目标 (targets)</h2>
+            <div class="table-wrap" style="margin:0">
+              <table aria-label="附加架构配置">
+                <thead><tr><th>架构</th><th>并发槽位 (workers)</th><th>超时 (timeout)</th><th>发布模式 (publish)</th><th>探测周期 (probe_interval)</th></tr></thead>
+                <tbody id="cfgTargetsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h2 style="margin-bottom:12px">包白名单与范围</h2>
+            <div class="cfg-fields">
+              <div class="cfg-field"><label for="cfgWatch">自动同步关注列表 (watch)</label><textarea id="cfgWatch" placeholder="每行或逗号分隔，留空表示全部"></textarea></div>
+              <div class="cfg-field"><label for="cfgCompat">兼容模式包 (compat)</label><textarea id="cfgCompat" placeholder="每行或逗号分隔"></textarea></div>
+              <div class="cfg-field"><label for="cfgNetwork">允许构建期联网 (network)</label><textarea id="cfgNetwork" placeholder="每行或逗号分隔"></textarea></div>
+            </div>
+          </div>
+
+          <div class="row">
+            <button id="cfgFormPreview" type="button">预览 TOML 差异</button>
+            <button id="cfgFormSave" class="primary" type="button">保存配置</button>
+            <button id="cfgFormSaveRestart" type="button" hidden>保存并重启服务</button>
+          </div>
+        </div>
+
+        <!-- Raw TOML Editor -->
+        <div id="cfgRawPane" hidden>
+          <div class="panel">
+            <div class="row">
+              <small id="cfgRawNotice" role="status" style="font-weight:600"></small>
+              <span class="pill mono">TOML</span>
+              <span class="row spacer">
+                <button id="cfgValidateBtn" class="sm" type="button">校验配置</button>
+                <button id="cfgDiffBtn" class="sm" type="button">查看差异</button>
+                <button id="cfgCopyBtn" class="sm" type="button">复制 TOML</button>
+              </span>
+            </div>
+            <div class="code-wrap" id="cfgCodeWrap">
+              <pre class="code-gutter" id="cfgGutter" aria-hidden="true">1</pre>
+              <div class="code-stage">
+                <pre id="cfgHighlight" aria-hidden="true"></pre>
+                <textarea id="cfgCode" wrap="off" spellcheck="false" autocapitalize="off" aria-label="server.toml 配置文件"></textarea>
+              </div>
+            </div>
+            <pre id="cfgDiff" hidden></pre>
+            <div class="row" style="padding-top:8px;border-top:1px solid var(--border)">
+              <button id="cfgRawSave" class="primary" type="button">保存配置</button>
+              <button id="cfgRawSaveRestart" type="button" hidden>保存并重启服务</button>
+              <button id="cfgRawReset" class="danger" type="button">撤销修改</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Doctor, GC & Backups -->
+        <div id="cfgOpsPane" hidden>
+          <div class="cfg-grid">
+            <div class="panel">
+              <div class="row" style="margin-bottom:10px">
+                <h2 style="margin-right:auto">环境与配置自检</h2>
+                <button id="cfgDoctorBtn" class="sm primary" type="button">运行自检</button>
+              </div>
+              <div id="cfgDoctorSummary" class="row"></div>
+              <div id="cfgDoctorList" class="doctor-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="row" style="margin-bottom:10px">
+                <h2 style="margin-right:auto">磁盘清理与服务管理</h2>
+              </div>
+              <div class="row" style="margin-bottom:12px">
+                <button id="cfgGcDryBtn" class="sm" type="button">试运行 GC</button>
+                <button id="cfgGcRunBtn" class="sm danger" type="button">执行磁盘清理</button>
+                <button id="cfgRestartOnlyBtn" class="sm" type="button" hidden>重启 Kiln 服务</button>
+              </div>
+              <div id="cfgGcOut"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h2 style="margin-bottom:10px">历史配置备份</h2>
+            <div class="table-wrap" style="margin:0">
+              <table aria-label="配置备份历史">
+                <thead><tr><th>备份文件</th><th>大小</th><th>备份时间</th><th>操作</th></tr></thead>
+                <tbody id="cfgBackupsBody"></tbody>
+              </table>
+            </div>
+            <p id="cfgBackupsEmpty" class="empty-state" hidden>保存配置后将自动在此保留历史备份。</p>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1259,7 +1462,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   async function api(path,body,scope){
     if(scope===undefined){
-      scope=(path.startsWith('recipes/')||path.startsWith('recipe-history/')||path.startsWith('recipe-diff/')||path==='packages'||path==='sync'||path==='overview'||path==='batches'||path.startsWith('batches/')||path==='lilac'||path==='nodes'||path.startsWith('nodes/'))?'':prefix
+      scope=(path.startsWith('recipes/')||path.startsWith('recipe-history/')||path.startsWith('recipe-diff/')||path==='packages'||path==='sync'||path==='overview'||path==='batches'||path.startsWith('batches/')||path==='lilac'||path==='nodes'||path.startsWith('nodes/')||path==='settings'||path.startsWith('settings/')||path==='gc')?'':prefix
     }
     const hasBody=body!==undefined&&body!==null
     const headers={Authorization:'Bearer '+token}
@@ -1293,16 +1496,16 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   }
 
   function updateMeta(){
-    const shared=activePage==='recipes'||activePage==='overview'||activePage==='batches'||activePage==='audit'
-    const label=shared?repoName+' · '+(activePage==='recipes'?'配方仓库':activePage==='overview'?'总览队列':activePage==='batches'?'批次与日志':'兼容性检查')
+    const shared=activePage==='recipes'||activePage==='overview'||activePage==='batches'||activePage==='audit'||activePage==='settings'
+    const label=shared?repoName+' · '+(activePage==='recipes'?'配方仓库':activePage==='overview'?'总览队列':activePage==='batches'?'批次与日志':activePage==='settings'?'系统设置':'兼容性检查')
       :repoName+' / '+currentArch
     show('meta',label)
   }
 
   function setPage(name){
     activePage=name
-    const views={tasks:'buildPage',overview:'overviewPage',mirror:'mirrorPage',recipes:'repo',nodes:'nodePage',batches:'batchesPage',audit:'auditPage'}
-    const btns={tasks:'tasks',overview:'overview',mirror:'mirrorTab',recipes:'recipes',nodes:'nodes',batches:'batchesTab'}
+    const views={tasks:'buildPage',overview:'overviewPage',mirror:'mirrorPage',recipes:'repo',nodes:'nodePage',batches:'batchesPage',audit:'auditPage',settings:'settingsPage'}
+    const btns={tasks:'tasks',overview:'overview',mirror:'mirrorTab',recipes:'recipes',nodes:'nodes',batches:'batchesTab',settings:'settingsTab'}
     for(const [k,vid] of Object.entries(views))$(vid).hidden=k!==name
     for(const [k,bid] of Object.entries(btns))$(bid).classList.toggle('chosen',k===name)
     const showArch=(name==='tasks'||name==='mirror')&&targets.length>1
@@ -2026,6 +2229,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('roleChip').hidden=false
     $('manualRefresh').hidden=false
     $('pages').hidden=false
+    $('settingsTab').hidden=!admin
     $('logout').hidden=false
     $('launchBar').hidden=!admin
     $('submit').hidden=!admin
@@ -2038,12 +2242,13 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('names').replaceChildren(...recipeNames.map(name=>new Option(name,name)))
     $('packageSearch').disabled=false
     $('key').value=''
-    const wanted=activePage||'tasks'
+    const wanted=(activePage==='settings'&&!admin)?'tasks':(activePage||'tasks')
     setPage(wanted)
     if(wanted==='overview')await showOverview()
     else if(wanted==='mirror')await showMirror()
     else if(wanted==='nodes')await showNodes()
     else if(wanted==='batches')await showBatches()
+    else if(wanted==='settings')await showSettings()
     else if(wanted==='recipes'){await loadRepository();if(buildPackage&&names.includes(buildPackage))await openRecipe(buildPackage);else if(names[0])await openRecipe(names[0])}
     else await refresh()
   })
@@ -2062,6 +2267,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     else if(activePage==='mirror')await showMirror()
     else if(activePage==='nodes')await showNodes()
     else if(activePage==='batches')await showBatches()
+    else if(activePage==='settings')await showSettings()
     else await refresh()
   })
 
@@ -2567,6 +2773,351 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     }finally{managing=false}
   }
   $('nodes').onclick=guard(async()=>{setPage('nodes');await showNodes()})
+
+  // System Settings & Config Management
+  let settingsData=null,cfgMode='form',cfgTargetInputs=[]
+  const cfgCode=$('cfgCode'),cfgHighlight=$('cfgHighlight'),cfgGutter=$('cfgGutter')
+  const cfgRawDirty=()=>settingsData&&cfgCode.value!==settingsData.text
+  function setCfgBanner(text,kind=''){
+    const el=$('cfgStatus')
+    if(!text){el.hidden=true;el.textContent='';return}
+    el.className='cfg-banner'+(kind?' '+kind:'')
+    el.textContent=text
+    el.hidden=false
+  }
+  function setCfgMode(mode){
+    cfgMode=mode
+    $('cfgFormPane').hidden=mode!=='form'
+    $('cfgRawPane').hidden=mode!=='raw'
+    $('cfgOpsPane').hidden=mode!=='ops'
+    $('cfgModeForm').classList.toggle('chosen',mode==='form')
+    $('cfgModeRaw').classList.toggle('chosen',mode==='raw')
+    $('cfgModeOps').classList.toggle('chosen',mode==='ops')
+    if(mode==='raw')syncCfgOverlay()
+  }
+  function syncCfgOverlay(){
+    const text=cfgCode.value
+    renderHighlighted(cfgHighlight,text,'server.toml')
+    const count=Math.max(1,text.split('\n').length)
+    let nums=''
+    for(let i=1;i<=count;i++)nums+=i+(i<count?'\n':'')
+    cfgGutter.textContent=nums
+    cfgHighlight.scrollTop=cfgCode.scrollTop
+    cfgHighlight.scrollLeft=cfgCode.scrollLeft
+    cfgGutter.scrollTop=cfgCode.scrollTop
+    updateCfgRawNotice()
+  }
+  function updateCfgRawNotice(){
+    if(!settingsData)return
+    const d=cfgRawDirty()
+    show('cfgRawNotice',!settingsData.writable?'配置文件当前为只读（仍可校验、对比和复制）':d?'● 有未保存修改':'✓ 与磁盘配置一致')
+    $('cfgRawSave').disabled=!settingsData.writable||!d
+    $('cfgRawSaveRestart').disabled=!settingsData.writable||!d
+    $('cfgRawReset').disabled=!d
+  }
+  cfgCode.oninput=syncCfgOverlay
+  cfgCode.onscroll=()=>{
+    cfgHighlight.scrollTop=cfgCode.scrollTop
+    cfgHighlight.scrollLeft=cfgCode.scrollLeft
+    cfgGutter.scrollTop=cfgCode.scrollTop
+  }
+  function activeRepoConfig(data){
+    if(!data?.parsed)return {}
+    if(data.multi_repo)return data.parsed.repositories?.[data.repo_name]||{}
+    return data.parsed
+  }
+  function setNum(id,val){$(id).value=val==null?'':String(val)}
+  function getInt(id){
+    const s=$(id).value.trim()
+    if(!s)return null
+    const n=Number(s)
+    if(!Number.isInteger(n))throw Error('字段 '+id+' 需要整数')
+    return n
+  }
+  function getFloat(id){
+    const s=$(id).value.trim()
+    if(!s)return null
+    const n=Number(s)
+    if(!Number.isFinite(n))throw Error('字段 '+id+' 需要数字')
+    return n
+  }
+  function getList(id){
+    const items=$(id).value.split(/[\n,，]+/).map(s=>s.trim()).filter(Boolean)
+    return items.length?items:null
+  }
+  function populateSettingsForm(data){
+    const rc=activeRepoConfig(data),ret=rc.retention||{}
+    setNum('cfgWorkers',rc.workers)
+    setNum('cfgUpdateThreads',rc.update_threads)
+    setNum('cfgTimeout',rc.timeout)
+    setNum('cfgInterval',rc.interval)
+    setNum('cfgProbeInterval',rc.probe_interval)
+    setNum('cfgMinMem',rc.min_memory_mb)
+    setNum('cfgMaxLoad',rc.max_load)
+    $('cfgPublish').value=rc.publish==='manual'?'manual':'auto'
+    $('cfgSigningKey').value=rc.signing_key||''
+    $('cfgBuildChanges').checked=rc.build_changes!==false
+    $('cfgCheckUpdates').checked=rc.check_updates!==false
+    $('cfgBuildNew').checked=rc.build_new!==false
+    $('cfgRebuildMissing').checked=rc.rebuild_missing!==false
+    $('cfgRetryFailed').checked=rc.retry_failed===true
+    $('cfgRebuildDeps').checked=rc.rebuild_dependents!==false
+    $('cfgSnapHooks').checked=rc.allow_snapshot_hooks===true
+    $('cfgMcpTrial').checked=rc.mcp_allow_trial===true
+    $('cfgGitUrl').value=rc.git_url||''
+    $('cfgGitPath').value=rc.git_path||''
+    $('cfgGitAuthor').value=rc.git_author||''
+    $('cfgGitEmail').value=rc.git_email||''
+    setNum('cfgRetJobs',ret.jobs_per_package)
+    setNum('cfgRetReleases',ret.releases)
+    setNum('cfgRetSources',ret.sources)
+    setNum('cfgRetHours',ret.interval_hours)
+    $('cfgWatch').value=(rc.watch||[]).join('\n')
+    $('cfgCompat').value=(rc.compat||[]).join('\n')
+    $('cfgNetwork').value=(rc.network||[]).join('\n')
+
+    const tEntries=Object.entries(rc.targets||{})
+    cfgTargetInputs=[]
+    $('cfgTargetsBody').replaceChildren()
+    $('cfgTargetsPanel').hidden=!tEntries.length
+    for(const [arch,tc] of tEntries){
+      const tr=$('cfgTargetsBody').insertRow()
+      const ac=tr.insertCell();ac.className='mono';ac.style.fontWeight='600';ac.textContent=arch
+      const mkNum=(v,min,ph)=>{const i=document.createElement('input');i.type='number';i.min=String(min);i.value=v==null?'':String(v);i.placeholder=ph||'';i.style.width='110px';return i}
+      const wIn=mkNum(tc.workers,1,'默认 1')
+      const tIn=mkNum(tc.timeout,60,'继承')
+      const pSel=document.createElement('select')
+      pSel.append(new Option('继承主架构',''),new Option('auto','auto'),new Option('manual','manual'))
+      pSel.value=tc.publish||''
+      const prIn=mkNum(tc.probe_interval,5,'继承')
+      tr.insertCell().append(wIn)
+      tr.insertCell().append(tIn)
+      tr.insertCell().append(pSel)
+      tr.insertCell().append(prIn)
+      cfgTargetInputs.push({arch,wIn,tIn,pSel,prIn})
+    }
+    const ro=!data.writable
+    for(const el of $('cfgFormPane').querySelectorAll('input,select,textarea'))el.disabled=ro
+    $('cfgFormSave').disabled=ro
+    $('cfgFormSaveRestart').disabled=ro
+    $('cfgFormSaveRestart').hidden=!data.can_restart
+    $('cfgRawSaveRestart').hidden=!data.can_restart
+    $('cfgRestartOnlyBtn').hidden=!data.can_restart
+  }
+  function buildFormPatch(){
+    const patch={
+      workers:getInt('cfgWorkers'),
+      update_threads:getInt('cfgUpdateThreads'),
+      timeout:getInt('cfgTimeout'),
+      interval:getInt('cfgInterval'),
+      probe_interval:getInt('cfgProbeInterval'),
+      min_memory_mb:getInt('cfgMinMem'),
+      max_load:getFloat('cfgMaxLoad'),
+      publish:$('cfgPublish').value,
+      signing_key:$('cfgSigningKey').value.trim()||null,
+      build_changes:$('cfgBuildChanges').checked,
+      check_updates:$('cfgCheckUpdates').checked,
+      build_new:$('cfgBuildNew').checked,
+      rebuild_missing:$('cfgRebuildMissing').checked,
+      retry_failed:$('cfgRetryFailed').checked,
+      rebuild_dependents:$('cfgRebuildDeps').checked,
+      allow_snapshot_hooks:$('cfgSnapHooks').checked,
+      mcp_allow_trial:$('cfgMcpTrial').checked,
+      git_url:$('cfgGitUrl').value.trim()||null,
+      git_path:$('cfgGitPath').value.trim()||null,
+      git_author:$('cfgGitAuthor').value.trim()||null,
+      git_email:$('cfgGitEmail').value.trim()||null,
+      watch:getList('cfgWatch'),
+      compat:getList('cfgCompat'),
+      network:getList('cfgNetwork'),
+    }
+    const ret={
+      jobs_per_package:getInt('cfgRetJobs'),
+      releases:getInt('cfgRetReleases'),
+      sources:getInt('cfgRetSources'),
+      interval_hours:getInt('cfgRetHours'),
+    }
+    if(Object.values(ret).some(v=>v!==null)||activeRepoConfig(settingsData).retention){
+      patch.retention=ret
+    }
+    if(cfgTargetInputs.length){
+      patch.targets={}
+      for(const t of cfgTargetInputs){
+        const pInt=el=>{const s=el.value.trim();if(!s)return null;const n=Number(s);if(!Number.isInteger(n))throw Error(t.arch+' 参数需为整数');return n}
+        patch.targets[t.arch]={
+          workers:pInt(t.wIn),
+          timeout:pInt(t.tIn),
+          publish:t.pSel.value||null,
+          probe_interval:pInt(t.prIn),
+        }
+      }
+    }
+    return patch
+  }
+  function renderSettings(data){
+    settingsData=data
+    const bar=$('cfgMetaBar');bar.replaceChildren()
+    const row=document.createElement('div');row.className='row'
+    const p=document.createElement('span');p.className='pill info mono';p.textContent=data.path
+    const w=document.createElement('span');w.className='pill '+(data.writable?'ok':'warn')
+    w.textContent=data.writable?'可在线写入':'只读模式'
+    row.append(p,w)
+    if(data.multi_repo){
+      const m=document.createElement('span');m.className='pill mono';m.textContent='多仓库 · 当前 '+data.repo_name
+      row.append(m)
+    }
+    if(data.can_restart){
+      const r=document.createElement('span');r.className='pill ok';r.textContent='支持服务重启'
+      row.append(r)
+    }
+    bar.append(row)
+    populateSettingsForm(data)
+    cfgCode.value=data.text||''
+    cfgCode.readOnly=!data.writable
+    $('cfgDiff').hidden=true;$('cfgCodeWrap').hidden=false;show('cfgDiffBtn','查看差异')
+    syncCfgOverlay()
+
+    const backups=data.backups||[]
+    $('cfgBackupsBody').replaceChildren()
+    $('cfgBackupsEmpty').hidden=backups.length>0
+    for(const b of backups){
+      const tr=$('cfgBackupsBody').insertRow()
+      const nc=tr.insertCell();nc.className='mono';nc.textContent=b.name
+      const sc=tr.insertCell();sc.className='mono';sc.textContent=fmtSize(b.size)
+      const tm=document.createElement('time');tm.textContent=b.modified?new Date(b.modified*1000).toLocaleString():'—'
+      tr.insertCell().append(tm)
+      const btn=document.createElement('button');btn.type='button';btn.className='sm';btn.textContent='载入到编辑器'
+      btn.onclick=guard(async()=>{
+        const loaded=await api('settings/backups/'+encodeURIComponent(b.name))
+        cfgCode.value=loaded.text||''
+        setCfgMode('raw')
+        $('cfgDiff').hidden=false;$('cfgCodeWrap').hidden=true;show('cfgDiffBtn','返回编辑')
+        renderUnifiedDiff($('cfgDiff'),computeLineDiff(settingsData.text,cfgCode.value))
+        setCfgBanner('已载入备份 '+b.name+'，核对差异后点击保存即可回滚。','warn')
+      })
+      tr.insertCell().append(btn)
+    }
+  }
+  async function showSettings(){
+    if(!admin)return
+    setCfgBanner('')
+    const data=await api('settings')
+    renderSettings(data)
+  }
+  async function triggerRestart(){
+    setCfgBanner('正在重启 Kiln 服务，等待重新连接…','warn')
+    await api('settings/restart',{})
+    for(let i=0;i<30;i++){
+      await new Promise(r=>setTimeout(r,1000))
+      try{
+        await api('health')
+        setCfgBanner('✓ Kiln 服务已重启并重新上线，新配置已生效。','ok')
+        await showSettings()
+        return
+      }catch{}
+    }
+    setCfgBanner('服务重启超时，请检查 systemd 日志。','bad')
+  }
+  async function saveSettings(payload,restart){
+    if(!settingsData?.writable)throw Error('配置文件当前不可写')
+    const saved=await api('settings',{etag:settingsData.etag,...payload})
+    renderSettings(saved)
+    if(restart){
+      await triggerRestart()
+    }else{
+      setCfgBanner('✓ 配置已保存（原配置已备份至 '+saved.backup+'）。'+(saved.can_restart?'如需使新配置生效，请点击「重启 Kiln 服务」。':'重启服务后生效。'),'ok')
+    }
+  }
+  $('settingsTab').onclick=guard(async()=>{if(!leave())return;setPage('settings');await showSettings()})
+  $('cfgReload').onclick=guard(showSettings)
+  $('cfgModeForm').onclick=()=>setCfgMode('form')
+  $('cfgModeRaw').onclick=()=>setCfgMode('raw')
+  $('cfgModeOps').onclick=guard(async()=>{setCfgMode('ops');if(!$('cfgDoctorList').children.length)await runDoctor()})
+  $('cfgFormPreview').onclick=guard(async()=>{
+    const patch=buildFormPatch()
+    const res=await api('settings/validate',{patch})
+    cfgCode.value=res.text
+    setCfgMode('raw')
+    $('cfgDiff').hidden=false;$('cfgCodeWrap').hidden=true;show('cfgDiffBtn','返回编辑')
+    renderUnifiedDiff($('cfgDiff'),computeLineDiff(settingsData.text,cfgCode.value))
+    setCfgBanner('✓ 表单配置校验通过，下方为与当前文件的差异预览。','ok')
+  })
+  $('cfgFormSave').onclick=guard(async()=>{
+    await saveSettings({patch:buildFormPatch()},false)
+  })
+  $('cfgFormSaveRestart').onclick=guard(async()=>{
+    if(!confirm('确认保存配置并立即重启 Kiln 服务？正在执行的远程/独立 worker 不会丢失，Web 界面将短暂断开数秒。'))return
+    await saveSettings({patch:buildFormPatch()},true)
+  })
+  $('cfgValidateBtn').onclick=guard(async()=>{
+    const res=await api('settings/validate',{text:cfgCode.value})
+    setCfgBanner('✓ TOML 语法与配置项校验通过（仓库：'+(res.repositories||[]).join(', ')+'）。','ok')
+  })
+  $('cfgDiffBtn').onclick=()=>{
+    const preview=$('cfgDiff').hidden
+    $('cfgDiff').hidden=!preview;$('cfgCodeWrap').hidden=preview
+    show('cfgDiffBtn',preview?'返回编辑':'查看差异')
+    if(!preview)return
+    const unified=computeLineDiff(settingsData?.text||'',cfgCode.value)
+    if(!unified){show('cfgDiff','与当前磁盘配置完全一致，没有差异。');return}
+    renderUnifiedDiff($('cfgDiff'),unified)
+  }
+  $('cfgCopyBtn').onclick=guard(async()=>{
+    await navigator.clipboard?.writeText(cfgCode.value)
+    show('cfgCopyBtn','已复制')
+    setTimeout(()=>show('cfgCopyBtn','复制 TOML'),1200)
+  })
+  $('cfgRawSave').onclick=guard(async()=>{
+    await saveSettings({text:cfgCode.value},false)
+  })
+  $('cfgRawSaveRestart').onclick=guard(async()=>{
+    if(!confirm('确认保存 TOML 配置并立即重启 Kiln 服务？'))return
+    await saveSettings({text:cfgCode.value},true)
+  })
+  $('cfgRawReset').onclick=()=>{
+    if(!settingsData)return
+    cfgCode.value=settingsData.text
+    syncCfgOverlay()
+    setCfgBanner('')
+  }
+  async function runDoctor(){
+    const rep=await api('settings/doctor')
+    const sum=$('cfgDoctorSummary');sum.replaceChildren()
+    const badge=document.createElement('span');badge.className='pill '+(rep.ok?'ok':'bad')
+    badge.textContent=rep.ok?'全部检查通过':'发现异常项'
+    sum.append(badge)
+    const list=$('cfgDoctorList');list.replaceChildren()
+    for(const c of rep.checks||[]){
+      const row=document.createElement('div');row.className='doctor-row'
+      const left=document.createElement('span');left.className='mono';left.style.fontWeight='600';left.textContent=c.check
+      const mid=document.createElement('small');mid.className='mono';mid.textContent=c.detail||''
+      const st=document.createElement('span');st.className='pill '+(c.ok?'ok':'bad');st.textContent=c.ok?'通过':'异常'
+      row.append(left,mid,st)
+      list.append(row)
+    }
+  }
+  $('cfgDoctorBtn').onclick=guard(runDoctor)
+  async function runGc(dry){
+    if(!dry&&!confirm('确认执行磁盘清理 (GC)？将按 retention 策略删除旧任务目录、过期源码快照与多余发布世代。'))return
+    const res=await api('gc',{dry_run:dry})
+    const out=$('cfgGcOut');out.replaceChildren()
+    for(const r of res.results||[]){
+      const row=document.createElement('div');row.className='doctor-row';row.style.marginBottom='6px'
+      const lbl=document.createElement('span');lbl.className='mono';lbl.style.fontWeight='600'
+      lbl.textContent=(r.arch||repoName)+(dry?' (试运行)':'')
+      const detail=document.createElement('small')
+      detail.textContent='任务 '+(r.removed_jobs?.length||0)+' · 发布 '+(r.removed_releases?.length||0)+' · 源码 '+(r.removed_sources?.length||0)
+      const sz=document.createElement('span');sz.className='pill info mono';sz.textContent=(dry?'可释放 ':'已释放 ')+fmtSize(r.freed_bytes||0)
+      row.append(lbl,detail,sz)
+      out.append(row)
+    }
+  }
+  $('cfgGcDryBtn').onclick=guard(()=>runGc(true))
+  $('cfgGcRunBtn').onclick=guard(()=>runGc(false))
+  $('cfgRestartOnlyBtn').onclick=guard(async()=>{
+    if(!confirm('确认立即重启 Kiln 服务？'))return
+    await triggerRestart()
+  })
 
   // Lilac Audit
   let catalog=[],auditSelection=''
