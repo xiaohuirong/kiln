@@ -214,10 +214,18 @@ pub fn build_for_arch(emulated: bool, target_arch: &str) -> Result<()> {
             "/usr/bin/arch-nspawn".to_owned()
         };
         eprintln!("==> [kiln:stage=deps]");
-        run(command(&nspawn, &policy.build_user)
-            .args(["-C", &pacman_conf, "-M", &makepkg_conf])
-            .arg(dir.join("root"))
-            .args(["pacman", "-Syuu", "--noconfirm"]))?;
+        {
+            let root_lock = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("root.lock"))?;
+            root_lock.lock().context("locking base chroot")?;
+            run(command(&nspawn, &policy.build_user)
+                .args(["-C", &pacman_conf, "-M", &makepkg_conf])
+                .arg(dir.join("root"))
+                .args(["pacman", "-Syuu", "--noconfirm"]))?;
+        }
         let mut c = command("/usr/bin/makechrootpkg", &policy.build_user);
         if emulated {
             c.env("PATH", format!("{}:/usr/bin", policy.qemu_tools.display()));
@@ -228,9 +236,20 @@ pub fn build_for_arch(emulated: bool, target_arch: &str) -> Result<()> {
     for p in args {
         cmd.arg("-I").arg(p);
     }
+    let copy = fs::read_to_string(job.join("copy"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 48
+                && s.starts_with("kiln")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .unwrap_or_else(|| "kiln".to_owned());
     cmd.args([
         "-l",
-        "kiln",
+        &copy,
         "-U",
         &policy.build_user,
         "--",

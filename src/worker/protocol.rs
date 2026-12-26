@@ -378,6 +378,9 @@ fn execute_worker(
         );
         if native {
             fs::write(app.state.join("profile"), profile)?;
+            if let Some(id) = app.config["id"].as_str().filter(|id| valid(id)) {
+                fs::write(app.state.join("copy"), format!("kiln-{id}"))?;
+            }
         }
         if lilac::options(&recipe(&work)?["yaml"])? {
             eprintln!("Kiln: GOPROXY for build copy");
