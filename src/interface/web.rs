@@ -695,12 +695,41 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
         ("GET", ["", "api", "v1", "releases", "current"]) => a.current_release()?,
         ("GET", ["", "api", "v1", "releases", "detail"]) => a.release_detail()?,
         ("POST", ["", "api", "v1", "releases", "remove"]) => {
-            let mut body = String::new();
-            r.as_reader().take(4097).read_to_string(&mut body)?;
-            ensure!(body.len() <= 4096, "body too large");
-            let input: V = serde_json::from_str(&body)?;
+            let input = read_json_body(r, 4096)?;
             let pkg = input["package"].as_str().context("missing package")?;
+            if let Some(confirm) = input.get("confirm").and_then(V::as_str) {
+                ensure!(confirm == pkg, "确认包名不匹配");
+            }
             a.unpublish_package(pkg)?
+        }
+        ("POST", ["", "api", "v1", "recipe-delete"]) => {
+            let input = read_json_body(r, 8192)?;
+            let pkg = input["package"].as_str().context("missing package")?;
+            let confirm = input["confirm"].as_str().context("missing confirm")?;
+            ensure!(valid(pkg), "invalid package name");
+            ensure!(confirm == pkg, "确认包名不匹配，请完整输入要删除的包名");
+            let primary = &apps[0];
+            let synced_only = input
+                .get("synced_only")
+                .and_then(V::as_bool)
+                .unwrap_or(false);
+            if synced_only {
+                primary.cleanup_recipe_state(pkg)?;
+                let sync_res = manager::sync(apps, false)?;
+                let _ = primary.service_event(
+                    logs::Component::Manager,
+                    json!({"event": "recipe_deleted", "package": pkg, "mode": "github"}),
+                );
+                json!({"deleted": pkg, "mode": "github", "revision": sync_res["revision"]})
+            } else if primary.config["git_url"].is_string() {
+                let message = input.get("message").and_then(V::as_str);
+                let commit = primary.delete_recipe_git(pkg, message)?;
+                let _ = manager::sync(apps, false)?;
+                json!({"deleted": pkg, "mode": "git", "revision": commit})
+            } else {
+                primary.delete_recipe_local(pkg)?;
+                json!({"deleted": pkg, "mode": "local"})
+            }
         }
         ("GET", ["", "api", "v1", "recipe-versions", package]) => {
             apps[0].recipe_versions(package)?

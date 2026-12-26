@@ -99,27 +99,38 @@ impl App {
                     .as_nanos()
             ));
             fs::create_dir_all(&temp)?;
-            let tar = temp.join("src.tar");
-            git(
+            if git(
                 &repo,
-                &[
-                    "archive",
-                    "--format=tar",
-                    "-o",
-                    tar.to_str().context("invalid archive path")?,
-                    &rev,
-                    folder,
-                ],
-            )?;
-            let status = Command::new("bsdtar")
-                .current_dir(&temp)
-                .args(["--no-same-owner", "-xf", "src.tar"])
-                .status()?;
-            ensure!(
-                status.success() && temp.join(folder).is_dir() && !temp.join(folder).is_symlink(),
-                "invalid archive"
-            );
-            fs::remove_file(tar)?;
+                &["rev-parse", "--verify", &format!("{rev}:{folder}")],
+            )
+            .is_ok()
+            {
+                let tar = temp.join("src.tar");
+                git(
+                    &repo,
+                    &[
+                        "archive",
+                        "--format=tar",
+                        "-o",
+                        tar.to_str().context("invalid archive path")?,
+                        &rev,
+                        folder,
+                    ],
+                )?;
+                let status = Command::new("bsdtar")
+                    .current_dir(&temp)
+                    .args(["--no-same-owner", "-xf", "src.tar"])
+                    .status()?;
+                ensure!(
+                    status.success()
+                        && temp.join(folder).is_dir()
+                        && !temp.join(folder).is_symlink(),
+                    "invalid archive"
+                );
+                fs::remove_file(tar)?;
+            } else {
+                fs::create_dir_all(temp.join(folder))?;
+            }
             fs::create_dir_all(dest.parent().unwrap())?;
             fs::rename(&temp, &dest)?;
         }
@@ -255,6 +266,142 @@ impl App {
         let _ = fs::remove_dir_all(work);
         let _ = fs::remove_dir_all(original_dir);
         result
+    }
+
+    pub fn cleanup_recipe_state(&self, name: &str) -> Result<()> {
+        let db = self.db()?;
+        let _ = db.execute("delete from drafts where pkg=?", [name]);
+        let _ = db.execute("delete from pending_recipes where package=?", [name]);
+        Ok(())
+    }
+
+    pub fn delete_recipe_local(&self, name: &str) -> Result<()> {
+        ensure!(valid(name), "invalid package name");
+        let _lock = self
+            .source_locks
+            .snapshot
+            .write()
+            .map_err(|_| anyhow::anyhow!("source unavailable"))?;
+        let root = self.sources().canonicalize()?;
+        let dir = root.join(name);
+        let meta = dir
+            .symlink_metadata()
+            .with_context(|| format!("recipe '{name}' not found"))?;
+        ensure!(
+            !meta.is_symlink() && meta.is_dir(),
+            "invalid recipe directory"
+        );
+        let canon = dir.canonicalize()?;
+        ensure!(
+            canon.parent() == Some(root.as_path()),
+            "invalid recipe path"
+        );
+        fs::remove_dir_all(&canon)?;
+        self.cleanup_recipe_state(name)?;
+        let _ = self.service_event(
+            logs::Component::Manager,
+            json!({"event": "recipe_deleted", "package": name, "mode": "local"}),
+        );
+        Ok(())
+    }
+
+    pub fn delete_recipe_git(&self, name: &str, message: Option<&str>) -> Result<String> {
+        ensure!(valid(name), "invalid package name");
+        let _guard = self
+            .source_locks
+            .git
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source unavailable"))?;
+        let url = self.config["git_url"].as_str().context("missing git_url")?;
+        let folder = self.config["git_path"]
+            .as_str()
+            .context("missing git_path")?;
+        ensure!(valid(folder), "invalid git_path");
+        let repo = self.state.join("sources.git");
+        ensure!(repo.is_dir(), "synchronized git repository not found");
+        git(
+            &repo,
+            &["fetch", "--depth=64", "--no-tags", url, "refs/heads/main"],
+        )?;
+        let head = git(&repo, &["rev-parse", "FETCH_HEAD"])?;
+        let relative = format!("{folder}/{name}");
+        git(&repo, &["rev-parse", &format!("{head}:{relative}")])
+            .with_context(|| format!("recipe '{name}' not found in git repository"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let index = self.state.join(format!(".delete-index-{stamp}"));
+        let work = self.state.join(format!(".delete-work-{stamp}"));
+        fs::create_dir_all(&work)?;
+        let command = |args: &[&str]| -> Result<String> {
+            let out = Command::new("timeout")
+                .args(["180", "git", "-c", "core.hooksPath=/dev/null"])
+                .arg("--git-dir")
+                .arg(&repo)
+                .arg("--work-tree")
+                .arg(&work)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env(
+                    "GIT_AUTHOR_NAME",
+                    self.config["git_author"].as_str().unwrap_or("Kiln"),
+                )
+                .env(
+                    "GIT_AUTHOR_EMAIL",
+                    self.config["git_email"]
+                        .as_str()
+                        .unwrap_or("kiln@localhost"),
+                )
+                .env(
+                    "GIT_COMMITTER_NAME",
+                    self.config["git_author"].as_str().unwrap_or("Kiln"),
+                )
+                .env(
+                    "GIT_COMMITTER_EMAIL",
+                    self.config["git_email"]
+                        .as_str()
+                        .unwrap_or("kiln@localhost"),
+                )
+                .args(args)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "git {} failed ({}): {}",
+                args[0],
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+        let commit_msg = message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Delete {name}"));
+        let result = (|| -> Result<String> {
+            command(&["read-tree", &head])?;
+            let files = command(&["ls-files", "--", &relative])?;
+            ensure!(!files.is_empty(), "recipe '{name}' has no tracked files");
+            for file in files.lines() {
+                if !file.is_empty() {
+                    command(&["update-index", "--force-remove", "--", file])?;
+                }
+            }
+            let tree = command(&["write-tree"])?;
+            let commit = command(&["commit-tree", &tree, "-p", &head, "-m", &commit_msg])?;
+            command(&["push", url, &format!("{commit}:refs/heads/main")])?;
+            Ok(commit)
+        })();
+        let _ = fs::remove_file(&index);
+        let _ = fs::remove_dir_all(&work);
+        let commit = result?;
+        self.cleanup_recipe_state(name)?;
+        let _ = self.service_event(
+            logs::Component::Manager,
+            json!({"event": "recipe_deleted", "package": name, "mode": "git", "revision": commit}),
+        );
+        Ok(commit)
     }
 
     fn git_recipe_context(&self, pkg: &str) -> Result<Option<(PathBuf, String, String)>> {
@@ -598,6 +745,11 @@ mod tests {
         assert!(diff["diff"].as_str().unwrap().contains("+pkgver=2"));
         let init_diff = app.recipe_diff("example", "empty", &base)?;
         assert!(init_diff["diff"].as_str().unwrap().contains("+pkgver=1"));
+        let del_commit = app.delete_recipe_git("example", Some("Remove example"))?;
+        assert_eq!(git(&bare, &["rev-parse", "main"])?, del_commit);
+        assert!(git(&bare, &["rev-parse", "main:packages/example"]).is_err());
+        app.sync()?;
+        assert!(!app.sources().join("example").exists());
         Ok(())
     }
 }

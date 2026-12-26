@@ -838,6 +838,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
               <button id="repoModeHistory" type="button">提交历史 &amp; Diff</button>
             </div>
             <span class="row spacer">
+              <button id="deleteRecipe" class="danger sm" type="button" hidden>删除包</button>
               <button id="audit" class="ghost sm" type="button" title="Lilac 配方兼容性检查">兼容性检查</button>
               <button id="reload" class="sm" type="button">重新加载</button>
             </span>
@@ -1140,6 +1141,21 @@ dialog .row{margin-top:16px;justify-content:flex-end}
     <input id="message" aria-label="提交说明" placeholder="提交说明">
     <input type="password" autocomplete="off" id="pat" placeholder="GitHub Token (Contents: Read & Write)">
     <div class="row"><button id="closePush" type="button">取消</button><button id="send" type="button">确认提交</button></div>
+  </dialog>
+
+  <dialog id="confirmDeleteDialog">
+    <h2 id="delTitle" style="margin-bottom:8px;color:var(--err)">确认删除</h2>
+    <p id="delDesc" style="font-size:13.5px;color:var(--text-2);margin-bottom:10px"></p>
+    <p style="font-size:12.5px;color:var(--text-3);margin-bottom:4px">请输入完整包名 <span id="delTargetName" class="pill bad mono"></span> 以确认：</p>
+    <input id="delConfirmInput" autocomplete="off" spellcheck="false" aria-label="输入包名确认" placeholder="输入完整包名">
+    <div id="delGitFields" hidden style="margin-top:8px">
+      <input id="delGitMsg" aria-label="提交说明" placeholder="提交说明">
+      <input type="password" autocomplete="off" id="delGitPat" placeholder="GitHub Token (Contents: Read & Write)">
+    </div>
+    <div class="row">
+      <button id="delCancelBtn" type="button">取消</button>
+      <button id="delConfirmBtn" class="danger" type="button" disabled>确认删除</button>
+    </div>
   </dialog>
 </main>
 <script>
@@ -1465,7 +1481,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   async function api(path,body,scope){
     if(scope===undefined){
-      scope=(path.startsWith('recipes/')||path.startsWith('recipe-history/')||path.startsWith('recipe-diff/')||path==='packages'||path==='sync'||path==='overview'||path==='batches'||path.startsWith('batches/')||path==='lilac'||path==='nodes'||path.startsWith('nodes/')||path==='settings'||path.startsWith('settings/')||path==='gc')?'':prefix
+      scope=(path.startsWith('recipes/')||path.startsWith('recipe-history/')||path.startsWith('recipe-diff/')||path==='recipe-delete'||path==='packages'||path==='sync'||path==='overview'||path==='batches'||path.startsWith('batches/')||path==='lilac'||path==='nodes'||path.startsWith('nodes/')||path==='settings'||path.startsWith('settings/')||path==='gc')?'':prefix
     }
     const hasBody=body!==undefined&&body!==null
     const headers={Authorization:'Bearer '+token}
@@ -2282,6 +2298,77 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     else if(activePage==='tasks')refresh().catch(e=>show('err',e.message))
   },2500)
 
+  // Two-step typed-name delete confirmation dialog
+  let pendingDelete=null
+  function updateDeleteConfirmState(){
+    if(!pendingDelete)return
+    const matched=$('delConfirmInput').value.trim()===pendingDelete.target
+    const patOk=!pendingDelete.needsGithub||Boolean($('delGitPat').value.trim())
+    $('delConfirmBtn').disabled=!(matched&&patOk)
+  }
+  function openDeleteConfirm(spec){
+    pendingDelete=spec
+    show('delTitle',spec.title||'确认删除')
+    show('delDesc',spec.desc||'')
+    show('delTargetName',spec.target)
+    $('delConfirmInput').value=''
+    $('delConfirmInput').placeholder=spec.target
+    $('delGitFields').hidden=!spec.needsGithub
+    $('delGitMsg').value=spec.defaultMsg||('Delete '+spec.target)
+    $('delGitPat').value=''
+    show('delConfirmBtn',spec.btnLabel||'确认删除')
+    $('delConfirmBtn').disabled=true
+    $('confirmDeleteDialog').showModal()
+    $('delConfirmInput').focus()
+  }
+  $('delConfirmInput').oninput=updateDeleteConfirmState
+  $('delGitPat').oninput=updateDeleteConfirmState
+  $('delCancelBtn').onclick=()=>$('confirmDeleteDialog').close()
+  $('confirmDeleteDialog').onclose=()=>{$('delGitPat').value='';$('delConfirmInput').value='';pendingDelete=null}
+  $('delConfirmBtn').onclick=guard(async()=>{
+    if(!pendingDelete)return
+    const spec=pendingDelete
+    const typed=$('delConfirmInput').value.trim()
+    const message=$('delGitMsg').value.trim()
+    const pat=$('delGitPat').value.trim()
+    if(typed!==spec.target)throw Error('输入的包名不匹配')
+    if(spec.needsGithub&&!pat)throw Error('请填写 GitHub Token')
+    $('delConfirmBtn').disabled=true
+    show('delConfirmBtn','删除中…')
+    try{
+      await spec.onConfirm({confirm:typed,message,pat})
+      $('confirmDeleteDialog').close()
+    }finally{
+      $('delGitPat').value=''
+      show('delConfirmBtn',spec.btnLabel||'确认删除')
+      updateDeleteConfirmState()
+    }
+  })
+
+  async function deleteGithubDirectory(repo,folder,pkgName,message,pat){
+    const base='https://api.github.com/repos/'+repo
+    const opts={redirect:'error',credentials:'omit',headers:{Authorization:'Bearer '+pat,'Content-Type':'application/json'}}
+    const gh=async(path,method='GET',body)=>{
+      const res=await fetch(base+path,{...opts,method,cache:'no-store',...(body!==undefined?{body:JSON.stringify(body)}:{})})
+      if(!res.ok)throw Error('GitHub 操作失败 ('+res.status+')，请检查 Token 权限与分支保护')
+      return res.json()
+    }
+    const ref=await gh('/git/ref/heads/main')
+    const headSha=ref.object?.sha
+    if(!headSha)throw Error('无法获取 main 分支最新提交')
+    const headCommit=await gh('/git/commits/'+headSha)
+    const baseTreeSha=headCommit.tree?.sha
+    const treeData=await gh('/git/trees/'+baseTreeSha+'?recursive=1')
+    const dirPrefix=[folder,pkgName].filter(Boolean).join('/')+'/'
+    const removals=(treeData.tree||[])
+      .filter(item=>item.type==='blob'&&item.path.startsWith(dirPrefix))
+      .map(item=>({path:item.path,mode:item.mode,type:'blob',sha:null}))
+    if(!removals.length)throw Error('GitHub 仓库中未找到目录 '+dirPrefix)
+    const newTree=await gh('/git/trees','POST',{base_tree:baseTreeSha,tree:removals})
+    const newCommit=await gh('/git/commits','POST',{message:message||('Delete '+pkgName),tree:newTree.sha,parents:[headSha]})
+    await gh('/git/refs/heads/main','PATCH',{sha:newCommit.sha})
+  }
+
   // Published Repository / Mirror Management
   let mirrorData=null
   function renderMirror(){
@@ -2390,12 +2477,19 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       }
       if(admin){
         const rm=document.createElement('button');rm.type='button';rm.className='sm danger';rm.textContent='移除'
-        rm.onclick=guard(async()=>{
-          if(!confirm('确认从 '+d.repo+'/'+d.arch+' 仓库中移除 '+pkgbase+'（及其全部子包）？'))return
-          rm.disabled=true
-          mirrorData=await api('releases/remove',{package:pkgbase})
-          renderMirror()
-        })
+        rm.onclick=()=>{
+          openDeleteConfirm({
+            title:'从发布仓库移除软件包',
+            desc:'将从 '+d.repo+' / '+d.arch+' 仓库移除「'+pkgbase+'」及其全部子包，并重新生成签名数据库（仍可通过历史世代回滚）。',
+            target:pkgbase,
+            needsGithub:false,
+            btnLabel:'确认移除',
+            onConfirm:async({confirm})=>{
+              mirrorData=await api('releases/remove',{package:pkgbase,confirm})
+              renderMirror()
+            },
+          })
+        }
         arow.append(rm)
       }
       ac.append(arow)
@@ -2528,6 +2622,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     const data=await api('recipes/'+name+'/'+next)
     pkg=name;file=next;filterPackages();show('recipeName',pkg)
     $('repoModeSwitch').hidden=false
+    $('deleteRecipe').hidden=!admin
     buttons('tabs',list.files,file,f=>openRecipe(pkg,f))
     render(data)
     if(repoMode==='history')await loadRecipeHistory(pkg)
@@ -3207,6 +3302,34 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     if(!doc)await openRecipe(names.includes($('pkg').value)?$('pkg').value:names[0])
   })
   $('reload').onclick=run(()=>leave()&&openRecipe(pkg,file))
+  $('deleteRecipe').onclick=()=>{
+    if(!admin||!pkg)return
+    const targetPkg=pkg,ghRepo=doc?.github||'',ghFolder=doc?.folder||''
+    const useGithub=Boolean(ghRepo&&isSecureContext)
+    openDeleteConfirm({
+      title:'从配方仓库删除软件包',
+      desc:useGithub
+        ?('将向 GitHub 仓库 '+ghRepo+' 的 main 分支提交删除，移除 '+[ghFolder,targetPkg].filter(Boolean).join('/')+' 目录并立即同步。')
+        :('将从配方仓库永久删除「'+targetPkg+'」目录及其全部配方文件。'),
+      target:targetPkg,
+      needsGithub:useGithub,
+      defaultMsg:'Delete '+targetPkg,
+      btnLabel:'确认删除',
+      onConfirm:async({confirm,message,pat})=>{
+        if(useGithub){
+          await deleteGithubDirectory(ghRepo,ghFolder,targetPkg,message,pat)
+          await api('recipe-delete',{package:targetPkg,confirm,synced_only:true})
+        }else{
+          await api('recipe-delete',{package:targetPkg,confirm,message})
+        }
+        pkg='';file='';doc=null;original=''
+        $('editor').hidden=true;$('repoModeSwitch').hidden=true;$('deleteRecipe').hidden=true
+        $('tabs').replaceChildren();show('recipeName','选择软件包');show('rev','')
+        await loadRepository()
+        if(names.length)await openRecipe(names[0])
+      },
+    })
+  }
   const change=action=>api(endpoint(),{action,etag:doc.etag})
   $('save').onclick=run(async()=>render(await api(endpoint(),{etag:doc.etag,text:code.value})))
   $('discard').onclick=run(async()=>{if(confirm('丢弃当前文件的共享草稿和未保存修改？'))render(await change('discard'))})
