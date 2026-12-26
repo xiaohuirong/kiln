@@ -546,10 +546,6 @@ dialog .row{margin-top:16px;justify-content:flex-end}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
         <span class="nav-label">批次与日志</span>
       </button>
-      <button id="audit" type="button" title="Lilac 兼容性">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span class="nav-label">Lilac 兼容性</span>
-      </button>
     </nav>
     <div class="rail-footer">
       <div class="role-chip" id="roleChip" hidden><span id="roleLabel">已连接</span><span class="mono" id="revChip"></span></div>
@@ -576,25 +572,20 @@ dialog .row{margin-top:16px;justify-content:flex-end}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
       </button>
       <span class="live-dot" id="liveDot" title="服务连接状态"></span>
-      <span id="meta">本地构建控制台</span>
-      <small id="targetNote"></small>
+      <span id="meta">Kiln</span>
+      <small id="targetNote" hidden></small>
       <span id="architectures"></span>
     </header>
     <div id="err" role="alert"></div>
 
     <div class="content">
       <div class="auth-gate" id="authGate">
-        <h1>连接 Kiln 控制台</h1>
-        <p>输入状态目录中的访问令牌，即可查看构建队列、管理配方或触发隔离试构建。</p>
+        <h1>Kiln 控制台</h1>
+        <p>输入访问令牌以连接服务</p>
         <form id="auth">
-          <input type="password" id="key" placeholder="粘贴 token / agent-token / reader-token" autocomplete="off" required>
-          <button type="submit">连接控制台</button>
+          <input type="password" id="key" placeholder="访问令牌" autocomplete="off" required>
+          <button type="submit">连接</button>
         </form>
-        <div class="auth-hints">
-          <div><code>token</code> 管理员：发起构建、发布/回滚镜像、管理节点与 GC</div>
-          <div><code>agent-token</code> AI 协作者：读写草稿与发起隔离试构建</div>
-          <div><code>reader-token</code> 只读：查看构建记录、日志、节点与诊断</div>
-        </div>
       </div>
 
       <!-- 1. Build Records (Default view on login) -->
@@ -657,9 +648,9 @@ dialog .row{margin-top:16px;justify-content:flex-end}
                   <button id="pub" class="sm" hidden>发布到镜像</button>
                 </span>
               </div>
-              <div class="job-meta">
-                <div><small>依赖计划</small><div id="plan"></div></div>
-                <div style="margin-left:auto"><small>溯源摘要</small><div id="hash"></div></div>
+              <div class="job-meta" id="jobMeta">
+                <div id="planWrap"><small>构建顺序</small><div id="plan"></div></div>
+                <div id="hashWrap" style="margin-left:auto"><div id="hash"></div></div>
               </div>
               <div id="diagCard" hidden></div>
               <div id="logHome">
@@ -697,7 +688,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
       <!-- 2. Overview & Cross-Arch Matrix -->
       <div id="overviewPage" hidden>
         <div class="page-head">
-          <div><h1>总览队列</h1><p>跨架构构建状态、活跃任务流与全局包矩阵</p></div>
+          <h1>总览队列</h1>
         </div>
         <div class="kpi-grid" id="overviewKpi"></div>
         <div class="panel">
@@ -747,7 +738,10 @@ dialog .row{margin-top:16px;justify-content:flex-end}
               <button id="repoModeEdit" class="chosen" type="button">源码编辑</button>
               <button id="repoModeHistory" type="button">提交历史 &amp; Diff</button>
             </div>
-            <button id="reload" class="sm spacer" type="button">重新加载</button>
+            <span class="row spacer">
+              <button id="audit" class="ghost sm" type="button" title="Lilac 配方兼容性检查">兼容性检查</button>
+              <button id="reload" class="sm" type="button">重新加载</button>
+            </span>
           </div>
           <div id="repoEditPane">
             <div id="tabs"></div>
@@ -767,11 +761,10 @@ dialog .row{margin-top:16px;justify-content:flex-end}
               <pre id="diff" hidden></pre>
               <div id="actions" class="row">
                 <button id="save" type="button">保存草稿</button>
-                <label class="row" style="gap:6px;font-size:13px">构建目标 <select id="trialArch"></select></label>
+                <label class="row" style="gap:6px;font-size:13px">目标 <select id="trialArch"></select></label>
                 <button id="trial" type="button">试构建</button>
                 <button id="commit" type="button">提交到 GitHub</button>
                 <button id="discard" class="danger" type="button">丢弃草稿</button>
-                <small style="width:100%">所有架构共用此配方与草稿。试构建和提交仅使用当前文件已保存草稿，试构建产物不可发布。</small>
               </div>
             </div>
           </div>
@@ -807,7 +800,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
       <!-- 4. Build Nodes -->
       <div id="nodePage" hidden>
         <div class="page-head">
-          <div><h1>构建节点</h1><p>暂停接单会保留队列，运行中任务继续执行；远程采样 15 秒内自动缓存。</p></div>
+          <h1>构建节点</h1>
         </div>
         <div id="nodeCards"></div>
       </div>
@@ -815,7 +808,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
       <!-- 5. Batches & Service Logs -->
       <div id="batchesPage" hidden>
         <div class="page-head">
-          <div><h1>批次与系统日志</h1><p>检查定时同步、配方更新批次与调度/发布 JSONL 日志</p></div>
+          <h1>批次与系统日志</h1>
         </div>
         <div class="panel">
           <div class="row" style="margin-bottom:10px">
@@ -847,7 +840,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
       <!-- 6. Lilac Compatibility Audit -->
       <div id="auditPage" hidden>
         <div class="page-head">
-          <div><h1>Lilac 兼容性审计</h1><p>静态检查配方配置与依赖计划，离线回放使用模拟上游和打包命令。</p></div>
+          <h1>配方兼容性检查</h1>
         </div>
         <div class="panel" style="padding:14px 16px">
           <div class="row">
@@ -872,11 +865,10 @@ dialog .row{margin-top:16px;justify-content:flex-end}
   </div>
 
   <dialog id="push">
-    <h2 style="margin-bottom:8px">提交草稿到 main</h2>
+    <h2 style="margin-bottom:8px">提交到 main</h2>
     <p id="target" class="mono" style="font-size:12.5px;color:var(--text-2);margin-bottom:8px"></p>
-    <p style="font-size:13px;color:var(--text-2)">提交后将同步仓库并按策略触发构建。令牌仅由浏览器直接发送给 GitHub API，不会经过 Kiln 服务端。</p>
     <input id="message" aria-label="提交说明" placeholder="提交说明">
-    <input type="password" autocomplete="off" id="pat" placeholder="GitHub Fine-grained PAT (Contents: Read & Write)">
+    <input type="password" autocomplete="off" id="pat" placeholder="GitHub Token (Contents: Read & Write)">
     <div class="row"><button id="closePush" type="button">取消</button><button id="send" type="button">确认提交</button></div>
   </dialog>
 </main>
@@ -1238,20 +1230,19 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   function updateMeta(){
     const shared=activePage==='recipes'||activePage==='overview'||activePage==='batches'||activePage==='audit'
-    const label=shared?repoName+' · '+(activePage==='recipes'?'共享配方':activePage==='overview'?'全局总览':activePage==='batches'?'批次与日志':'Lilac 审计')
-      :repoName+' / '+currentArch+(builderName?' · '+builderName:'')
-    show('meta',label+' · '+roleLabel())
+    const label=shared?repoName+' · '+(activePage==='recipes'?'配方仓库':activePage==='overview'?'总览队列':activePage==='batches'?'批次与日志':'兼容性检查')
+      :repoName+' / '+currentArch
+    show('meta',label)
   }
 
   function setPage(name){
     activePage=name
     const views={tasks:'buildPage',overview:'overviewPage',recipes:'repo',nodes:'nodePage',batches:'batchesPage',audit:'auditPage'}
-    const btns={tasks:'tasks',overview:'overview',recipes:'recipes',nodes:'nodes',batches:'batchesTab',audit:'audit'}
+    const btns={tasks:'tasks',overview:'overview',recipes:'recipes',nodes:'nodes',batches:'batchesTab'}
     for(const [k,vid] of Object.entries(views))$(vid).hidden=k!==name
     for(const [k,bid] of Object.entries(btns))$(bid).classList.toggle('chosen',k===name)
     const showArch=name==='tasks'&&targets.length>1
     $('architectures').hidden=!showArch
-    $('targetNote').hidden=name!=='tasks'
     updateMeta()
     syncHash()
   }
@@ -1659,8 +1650,12 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       const id=selected,j=await api('jobs/'+id);if(id!==selected)return
       show('title','#'+id+'  '+j.name+(j.trial?' · 试构建':'')+' · '+(statusText[j.status]||j.status))
       show('logTask',$('title').textContent)
-      show('plan',(j.plan||[]).join(' → '))
-      show('hash',(j.revision?'Git '+j.revision.slice(0,12)+' · ':'')+'SHA-256 '+String(j.sha256||'').slice(0,24)+(j.worker?' · Worker '+j.worker:''))
+      const planList=j.plan||[]
+      $('planWrap').hidden=planList.length<=1
+      show('plan',planList.join(' → '))
+      const metaParts=[j.revision&&'Git '+j.revision.slice(0,10),j.worker&&'Worker '+j.worker].filter(Boolean)
+      show('hash',metaParts.join(' · '))
+      $('jobMeta').hidden=planList.length<=1&&!metaParts.length
       const [releases]=await Promise.all([api('releases'),updateLog(j)])
       if(id!==selected)return
       if(['failed','interrupted','skipped'].includes(j.status)){
@@ -1974,7 +1969,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('buildTargets').replaceChildren(...targets.map(arch=>new Option(arch,arch,false,arch===currentArch)))
     $('buildTargets').size=Math.min(4,targets.length)
     renderArchChips()
-    show('version',health.workers+' 执行槽 · '+(health.revision||'本地配方').slice(0,12))
+    show('version','')
     recipeNames=(await api('packages')).map(p=>p.name)
     $('names').replaceChildren(...recipeNames.map(name=>new Option(name,name)))
     $('packageSearch').disabled=false
@@ -2252,9 +2247,9 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
         const online=s.online===true
         const head=document.createElement('div');head.className='node-head'
         const left=document.createElement('div')
-        const h2=document.createElement('h2');h2.textContent=n.node==='local'?'本地 Worker':n.node
+        const h2=document.createElement('h2');h2.textContent=n.arch
         const sub=document.createElement('small');sub.className='mono'
-        sub.textContent=[n.arch,s.host,s.executor==='devtools'?'Clean Chroot':s.executor,s.daemon_pid&&'PID '+s.daemon_pid,s.version&&'v'+s.version].filter(Boolean).join(' · ')
+        sub.textContent=[n.node==='local'?'本机':n.node,s.host].filter(Boolean).join(' · ')
         left.append(h2,sub)
         const badge=statusTag(online?'success':n.checked?'failed':'queued')
         badge.textContent=online?'在线':n.checked?'离线':'待探测'
@@ -2304,8 +2299,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
           }
           card.append(list)
         }
-        if(n.note){const p=document.createElement('small');p.textContent=n.note;card.append(p)}
-        const ts=document.createElement('small');ts.textContent=n.checked?'上次采样 '+new Date(n.checked*1000).toLocaleString():'暂无采样'
+        const ts=document.createElement('small');ts.textContent=n.checked?'更新于 '+new Date(n.checked*1000).toLocaleTimeString():'暂无采样'
         card.append(ts)
         if(admin){
           const controls=document.createElement('div');controls.className='row'
