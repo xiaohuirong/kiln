@@ -988,6 +988,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
                 <div class="cfg-field"><label for="cfgUpdateThreads">上游检查并发 (update_threads)</label><input id="cfgUpdateThreads" type="number" min="1" max="64"></div>
                 <div class="cfg-field"><label for="cfgTimeout">构建超时 (timeout, 秒)</label><input id="cfgTimeout" type="number" min="60"></div>
                 <div class="cfg-field"><label for="cfgInterval">自动同步周期 (interval, 秒)</label><input id="cfgInterval" type="number" min="0"></div>
+                <div class="cfg-field"><label for="cfgSchedule">定时计划 (schedule, Cron)</label><input id="cfgSchedule" type="text" class="mono" placeholder="如 0 2-23/4 * * *（优先于 interval）"></div>
                 <div class="cfg-field"><label for="cfgProbeInterval">节点探测周期 (probe_interval, 秒)</label><input id="cfgProbeInterval" type="number" min="5"></div>
                 <div class="cfg-field"><label for="cfgMinMem">最低可用内存 (min_memory_mb)</label><input id="cfgMinMem" type="number" min="0" placeholder="默认不限"></div>
                 <div class="cfg-field"><label for="cfgMaxLoad">最大负载阈值 (max_load)</label><input id="cfgMaxLoad" type="number" min="0" step="0.1" placeholder="默认不限"></div>
@@ -2991,6 +2992,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     setNum('cfgUpdateThreads',rc.update_threads)
     setNum('cfgTimeout',rc.timeout)
     setNum('cfgInterval',rc.interval)
+    $('cfgSchedule').value=rc.schedule||''
     setNum('cfgProbeInterval',rc.probe_interval)
     setNum('cfgMinMem',rc.min_memory_mb)
     setNum('cfgMaxLoad',rc.max_load)
@@ -3051,6 +3053,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       update_threads:getInt('cfgUpdateThreads'),
       timeout:getInt('cfgTimeout'),
       interval:getInt('cfgInterval'),
+      schedule:$('cfgSchedule').value.trim()||null,
       probe_interval:getInt('cfgProbeInterval'),
       min_memory_mb:getInt('cfgMinMem'),
       max_load:getFloat('cfgMaxLoad'),

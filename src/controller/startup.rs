@@ -308,7 +308,7 @@ fn initialize_repository(mut app: App, locks: &mut Vec<fs::File>) -> Result<Vec<
                 "invalid target {arch}"
             );
             ensure!(
-                ["interval", "watch", "git_url", "build_changes"]
+                ["interval", "schedule", "watch", "git_url", "build_changes"]
                     .iter()
                     .all(|k| cfg.get(k).is_none()),
                 "only the primary target schedules sync"

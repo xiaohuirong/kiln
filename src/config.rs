@@ -40,6 +40,7 @@ const REPO_KEYS: &[&str] = &[
     "git_author",
     "git_email",
     "interval",
+    "schedule",
     "watch",
     "build_changes",
     "check_updates",
@@ -274,6 +275,13 @@ fn validate_worker_pool(scope: &str, value: &V) -> Result<()> {
 
 fn validate_repo_body(scope: &str, value: &V) -> Result<()> {
     check_keys(scope, value, REPO_KEYS)?;
+    if let Some(sched) = value.get("schedule") {
+        let expr = sched
+            .as_str()
+            .with_context(|| format!("{scope}.schedule must be a cron string"))?;
+        controller::manager::parse_cron(expr)
+            .with_context(|| format!("{scope}.schedule: invalid cron expression"))?;
+    }
     if let Some(sub) = value.get("repository") {
         check_keys(&format!("{scope}.repository"), sub, &["name", "repodir"])?;
     }
