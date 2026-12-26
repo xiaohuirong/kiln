@@ -1051,14 +1051,13 @@ dialog .row{margin-top:16px;justify-content:flex-end}
             </div>
           </div>
 
-          <div class="panel">
-            <h2 style="margin-bottom:12px">包白名单与范围</h2>
-            <div class="cfg-fields">
-              <div class="cfg-field"><label for="cfgWatch">自动同步关注列表 (watch)</label><textarea id="cfgWatch" placeholder="每行或逗号分隔，留空表示全部"></textarea></div>
+          <details class="panel" style="padding:13px 16px">
+            <summary style="cursor:pointer;font-weight:600;color:var(--text-2)">高级：按包限制白名单（默认留空即全部放行）</summary>
+            <div class="cfg-fields" style="margin-top:12px">
               <div class="cfg-field"><label for="cfgCompat">Lilac 钩子白名单 (compat)</label><textarea id="cfgCompat" placeholder="留空表示对含 lilac 钩子的包自动启用"></textarea></div>
               <div class="cfg-field"><label for="cfgNetwork">断网隔离时的联网白名单 (network)</label><textarea id="cfgNetwork" placeholder="仅在启用沙箱断网隔离时生效"></textarea></div>
             </div>
-          </div>
+          </details>
 
           <div class="row">
             <button id="cfgFormPreview" type="button">预览 TOML 差异</button>
@@ -3015,7 +3014,6 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     setNum('cfgRetReleases',ret.releases)
     setNum('cfgRetSources',ret.sources)
     setNum('cfgRetHours',ret.interval_hours)
-    $('cfgWatch').value=(rc.watch||[]).join('\n')
     $('cfgCompat').value=(rc.compat||[]).join('\n')
     $('cfgNetwork').value=(rc.network||[]).join('\n')
 
@@ -3072,7 +3070,6 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       git_path:$('cfgGitPath').value.trim()||null,
       git_author:$('cfgGitAuthor').value.trim()||null,
       git_email:$('cfgGitEmail').value.trim()||null,
-      watch:getList('cfgWatch'),
       compat:getList('cfgCompat'),
       network:getList('cfgNetwork'),
     }

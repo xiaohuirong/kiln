@@ -85,7 +85,7 @@ pub fn sync(apps: &[Arc<App>], scheduled: bool) -> Result<V> {
         );
     }
     if scheduled {
-        if let Some(watch) = app.config["watch"].as_array() {
+        if let Some(watch) = app.config["watch"].as_array().filter(|w| !w.is_empty()) {
             packages.extend(watch.iter().filter_map(V::as_str).map(str::to_owned));
         } else {
             packages.extend(
