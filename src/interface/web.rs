@@ -100,6 +100,21 @@ fn build_candidate_config(
     bail!("expected 'text' or 'patch'")
 }
 
+fn schedule_preview(config: &V, repo_name: &str) -> Result<V> {
+    let repo = config
+        .get("repositories")
+        .map_or(config, |repos| &repos[repo_name]);
+    let Some(expr) = manager::configured_schedule(repo) else {
+        return Ok(V::Null);
+    };
+    let spec = manager::parse_cron(expr)?;
+    let (now, tz) = manager::schedule_clock();
+    Ok(json!({
+        "next_run": spec.next_delay_secs(now, tz).map(|delay| now + delay as i64),
+        "tz_offset_seconds": tz,
+    }))
+}
+
 fn list_config_backups(state: &Path) -> Vec<V> {
     let dir = state.join("config-backups");
     let Ok(items) = entries(&dir) else {
@@ -542,6 +557,7 @@ fn route(repositories: &[Vec<Arc<App>>], r: &mut Request) -> Result<ResponseBox>
                 "repositories": repos,
                 "text": text,
                 "parsed": parsed,
+                "schedule_preview": schedule_preview(&parsed, &primary.name)?,
             })
         }
         ("POST", ["", "api", "v1", "settings"]) => {

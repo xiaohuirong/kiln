@@ -988,7 +988,11 @@ dialog .row{margin-top:16px;justify-content:flex-end}
                 <div class="cfg-field"><label for="cfgUpdateThreads">上游检查并发 (update_threads)</label><input id="cfgUpdateThreads" type="number" min="1" max="64"></div>
                 <div class="cfg-field"><label for="cfgTimeout">构建超时 (timeout, 秒)</label><input id="cfgTimeout" type="number" min="60"></div>
                 <div class="cfg-field"><label for="cfgInterval">自动同步周期 (interval, 秒)</label><input id="cfgInterval" type="number" min="0"></div>
-                <div class="cfg-field"><label for="cfgSchedule">定时计划 (schedule, Cron)</label><input id="cfgSchedule" type="text" class="mono" placeholder="如 0 2-23/4 * * *（优先于 interval）"></div>
+                <div class="cfg-field">
+                  <label for="cfgSchedule">定时计划 (schedule, Cron)</label>
+                  <input id="cfgSchedule" type="text" class="mono" placeholder="如 0 2-23/4 * * *（优先于 interval）" aria-describedby="cfgSchedulePreview">
+                  <small id="cfgSchedulePreview" role="status"></small>
+                </div>
                 <div class="cfg-field"><label for="cfgProbeInterval">节点探测周期 (probe_interval, 秒)</label><input id="cfgProbeInterval" type="number" min="5"></div>
                 <div class="cfg-field"><label for="cfgMinMem">最低可用内存 (min_memory_mb)</label><input id="cfgMinMem" type="number" min="0" placeholder="默认不限"></div>
                 <div class="cfg-field"><label for="cfgMaxLoad">最大负载阈值 (max_load)</label><input id="cfgMaxLoad" type="number" min="0" step="0.1" placeholder="默认不限"></div>
@@ -1081,6 +1085,7 @@ dialog .row{margin-top:16px;justify-content:flex-end}
                 <button id="cfgCopyBtn" class="sm" type="button">复制 TOML</button>
               </span>
             </div>
+            <small id="cfgRawSchedulePreview" role="status"></small>
             <div class="code-wrap" id="cfgCodeWrap">
               <pre class="code-gutter" id="cfgGutter" aria-hidden="true">1</pre>
               <div class="code-stage">
@@ -2920,8 +2925,50 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
 
   // System Settings & Config Management
   let settingsData=null,cfgMode='form',cfgTargetInputs=[]
+  let cfgScheduleTimer,cfgScheduleRequest=0,cfgRawRequest=0
   const cfgCode=$('cfgCode'),cfgHighlight=$('cfgHighlight'),cfgGutter=$('cfgGutter')
   const cfgRawDirty=()=>settingsData&&cfgCode.value!==settingsData.text
+  const cfgScheduleValue=()=>$('cfgSchedule').value.trim()||null
+  function schedulePreviewText(preview){
+    if(preview===undefined)return 'Cron 预览不可用'
+    if(preview===null)return '未启用 Cron 定时计划'
+    const {next_run,tz_offset_seconds}=preview
+    const minutes=Math.abs(tz_offset_seconds)/60
+    const pad=n=>String(n).padStart(2,'0')
+    const zone='UTC'+(tz_offset_seconds<0?'-':'+')+pad(Math.floor(minutes/60))+':'+pad(minutes%60)
+    const label='（服务端时区 '+zone+'）'
+    if(next_run===null)return 'Cron 没有可计算的运行时间'+label
+    const time=new Date((next_run+tz_offset_seconds)*1000).toISOString().slice(0,16).replace('T',' ')
+    return '下次运行 '+time+label
+  }
+  function clearSchedulePreview(){
+    clearTimeout(cfgScheduleTimer)
+    cfgScheduleRequest++
+    show('cfgSchedulePreview','')
+  }
+  function updateSchedulePreview(){
+    clearSchedulePreview()
+    const schedule=cfgScheduleValue(),request=cfgScheduleRequest
+    if(!schedule){show('cfgSchedulePreview',schedulePreviewText(null));return}
+    show('cfgSchedulePreview','正在计算下次运行时间…')
+    cfgScheduleTimer=setTimeout(async()=>{
+      try{
+        const res=await api('settings/validate',{patch:{schedule}})
+        if(request===cfgScheduleRequest)show('cfgSchedulePreview',schedulePreviewText(res.schedule_preview))
+      }catch(e){
+        if(request===cfgScheduleRequest)show('cfgSchedulePreview','无法预览 Cron（'+e.message+'）')
+      }
+    },250)
+  }
+  function clearRawSchedulePreview(){
+    cfgRawRequest++
+    show('cfgRawSchedulePreview','')
+  }
+  function setCfgText(text){
+    clearRawSchedulePreview()
+    cfgCode.value=text
+  }
+  $('cfgSchedule').oninput=updateSchedulePreview
   function setCfgBanner(text,kind=''){
     const el=$('cfgStatus')
     if(!text){el.hidden=true;el.textContent='';return}
@@ -2959,7 +3006,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     $('cfgRawSaveRestart').disabled=!settingsData.writable||!d
     $('cfgRawReset').disabled=!d
   }
-  cfgCode.oninput=syncCfgOverlay
+  cfgCode.oninput=()=>{clearRawSchedulePreview();syncCfgOverlay()}
   cfgCode.onscroll=()=>{
     cfgHighlight.scrollTop=cfgCode.scrollTop
     cfgHighlight.scrollLeft=cfgCode.scrollLeft
@@ -3058,7 +3105,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       update_threads:getInt('cfgUpdateThreads'),
       timeout:getInt('cfgTimeout'),
       interval:getInt('cfgInterval'),
-      schedule:$('cfgSchedule').value.trim()||null,
+      schedule:cfgScheduleValue(),
       probe_interval:getInt('cfgProbeInterval'),
       min_memory_mb:getInt('cfgMinMem'),
       max_load:getFloat('cfgMaxLoad'),
@@ -3124,7 +3171,8 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     }
     bar.append(row)
     populateSettingsForm(data)
-    cfgCode.value=data.text||''
+    updateSchedulePreview()
+    setCfgText(data.text||'')
     cfgCode.readOnly=!data.writable
     $('cfgDiff').hidden=true;$('cfgCodeWrap').hidden=false;show('cfgDiffBtn','查看差异')
     syncCfgOverlay()
@@ -3141,7 +3189,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
       const btn=document.createElement('button');btn.type='button';btn.className='sm';btn.textContent='载入到编辑器'
       btn.onclick=guard(async()=>{
         const loaded=await api('settings/backups/'+encodeURIComponent(b.name))
-        cfgCode.value=loaded.text||''
+        setCfgText(loaded.text||'')
         setCfgMode('raw')
         $('cfgDiff').hidden=false;$('cfgCodeWrap').hidden=true;show('cfgDiffBtn','返回编辑')
         renderUnifiedDiff($('cfgDiff'),computeLineDiff(settingsData.text,cfgCode.value))
@@ -3152,6 +3200,8 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   }
   async function showSettings(){
     if(!admin)return
+    clearSchedulePreview()
+    clearRawSchedulePreview()
     setCfgBanner('')
     const data=await api('settings')
     renderSettings(data)
@@ -3188,7 +3238,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   $('cfgFormPreview').onclick=guard(async()=>{
     const patch=buildFormPatch()
     const res=await api('settings/validate',{patch})
-    cfgCode.value=res.text
+    setCfgText(res.text)
     setCfgMode('raw')
     $('cfgDiff').hidden=false;$('cfgCodeWrap').hidden=true;show('cfgDiffBtn','返回编辑')
     renderUnifiedDiff($('cfgDiff'),computeLineDiff(settingsData.text,cfgCode.value))
@@ -3202,8 +3252,17 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
     await saveSettings({patch:buildFormPatch()},true)
   })
   $('cfgValidateBtn').onclick=guard(async()=>{
-    const res=await api('settings/validate',{text:cfgCode.value})
-    setCfgBanner('✓ TOML 语法与配置项校验通过（仓库：'+(res.repositories||[]).join(', ')+'）。','ok')
+    clearRawSchedulePreview()
+    const request=cfgRawRequest
+    setCfgBanner('')
+    try{
+      const res=await api('settings/validate',{text:cfgCode.value})
+      if(request!==cfgRawRequest)return
+      show('cfgRawSchedulePreview',schedulePreviewText(res.schedule_preview))
+      setCfgBanner('✓ TOML 语法与配置项校验通过（仓库：'+(res.repositories||[]).join(', ')+'）。','ok')
+    }catch(e){
+      if(request===cfgRawRequest)throw e
+    }
   })
   $('cfgDiffBtn').onclick=()=>{
     const preview=$('cfgDiff').hidden
@@ -3228,7 +3287,7 @@ function mount(main,prefix='',credential='',initialJob=0,initialPackage='',initi
   })
   $('cfgRawReset').onclick=()=>{
     if(!settingsData)return
-    cfgCode.value=settingsData.text
+    setCfgText(settingsData.text)
     syncCfgOverlay()
     setCfgBanner('')
   }

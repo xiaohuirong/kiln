@@ -1,5 +1,5 @@
 """Optional Firefox integration test. Uses only local temporary state and a fake GitHub endpoint."""
-import tempfile,subprocess,socket,json,time
+import os,tempfile,subprocess,socket,json,time
 from pathlib import Path
 with tempfile.TemporaryDirectory() as state:
     root=Path(state)
@@ -16,14 +16,14 @@ with tempfile.TemporaryDirectory() as state:
         host="127.0.0.1:%d"%sock.getsockname()[1]
     url="http://"+host+"/"
     (root/'config').write_text(f'listen="{host}"\nsource="packages"\nbuilder="archive"\nhistory="history.jsonl"\n[targets.aarch64]\nbuilder="archive"')
-    server=subprocess.Popen([Path('target/debug/kiln').resolve(),'serve','config'],cwd=root)
+    server=subprocess.Popen([Path('target/debug/kiln').resolve(),'serve','config'],cwd=root,env={**os.environ,'TZ':'Asia/Kathmandu'})
     try:
         with tempfile.TemporaryDirectory() as tmp:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0))
                 port=sock.getsockname()[1]
             Path(tmp,"user.js").write_text('user_pref("marionette.port", %d);'%port)
-            p=subprocess.Popen(["firefox","--headless","--no-remote","--profile",tmp,"--marionette","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            p=subprocess.Popen(["firefox","--headless","--no-remote","--profile",tmp,"--marionette","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={**os.environ,'TZ':'UTC'})
             try:
                 for _ in range(180):
                     try:
@@ -59,6 +59,47 @@ with tempfile.TemporaryDirectory() as state:
                 def page(code):
                     return call("ExecuteScript",script=code,args=[],newSandbox=False,sandbox=None)["value"]
                 wait("!document.getElementById('pages').hidden")
+                page("document.getElementById('settingsTab').click()")
+                preview="document.getElementById('cfgSchedulePreview').textContent"
+                wait(preview+".includes('未启用 Cron')")
+                def schedule(expr):
+                    js("const input=document.getElementById('cfgSchedule');input.value=arguments[0];input.dispatchEvent(new Event('input'))",expr)
+                schedule('0 7 29 2 *')
+                wait(preview+".includes('02-29 07:00（服务端时区 UTC+05:45）')")
+                page("""
+                    window.realScheduleFetch=window.fetch
+                    window.fetch=async(url,opts)=>{
+                      const res=await window.realScheduleFetch(url,opts)
+                      if(!url.endsWith('/settings/validate')||JSON.parse(opts.body).patch?.schedule!=='0 8 29 2 *')return res
+                      const data=await res.json()
+                      await new Promise(resolve=>window.releaseScheduleResponse=resolve)
+                      return {ok:res.ok,json:async()=>{
+                        setTimeout(()=>window.staleScheduleRead=true,0)
+                        return data
+                      }}
+                    }
+                """)
+                schedule('0 8 29 2 *')
+                wait("!"+preview+".includes('07:00')")
+                wait("typeof window.releaseScheduleResponse==='function'")
+                schedule('0 0 31 2 *')
+                wait(preview+".includes('没有可计算的运行时间')")
+                page("window.releaseScheduleResponse()")
+                wait("window.staleScheduleRead===true")
+                assert js("return "+preview+".includes('没有可计算的运行时间')")
+                page("window.fetch=window.realScheduleFetch")
+                schedule('0 25 * * *')
+                wait(preview+".includes('invalid cron expression')")
+                schedule('  ')
+                assert js("return "+preview+".includes('未启用 Cron')")
+                page(r"""document.getElementById('cfgModeRaw').click()
+                    const input=document.getElementById('cfgCode');input.value='schedule="0 9 29 2 *"\n'+input.value
+                    input.dispatchEvent(new Event('input'));document.getElementById('cfgValidateBtn').click()""")
+                raw_preview="document.getElementById('cfgRawSchedulePreview').textContent"
+                wait(raw_preview+".includes('02-29 09:00（服务端时区 UTC+05:45）')")
+                page("document.getElementById('cfgRawReset').click();document.getElementById('tasks').click()")
+                assert js("return "+raw_preview+"===''")
+                assert 'schedule' not in (root/'config').read_text()
                 page("""const search=document.getElementById('packageSearch');search.value='demo';search.dispatchEvent(new Event('input'))""")
                 assert js("return document.querySelectorAll('#list button').length")==1
                 page("document.querySelector('#list button').click()")
@@ -136,7 +177,7 @@ with tempfile.TemporaryDirectory() as state:
                 wait("document.getElementById('auditName').textContent==='demo'")
                 page("document.getElementById('auditOpen').click()")
                 wait("!document.getElementById('repo').hidden && document.getElementById('code').value.includes('测试')")
-                print("Firefox package history, build logs, editor and compatibility panel OK")
+                print("Firefox Cron settings preview, package history, build logs, editor and compatibility panel OK")
             finally:
                 p.terminate()
                 p.wait(timeout=15)

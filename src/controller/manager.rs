@@ -82,11 +82,9 @@ fn parse_cron_field(field: &str, min: u32, max: u32, wrap_seven: bool) -> Result
             ensure!(v >= min && v <= hi, "cron value out of bounds");
             (v, if part.contains('/') { max } else { v })
         };
-        let mut cur = start;
-        while cur <= end {
+        for cur in (start..=end).step_by(step as usize) {
             let bit = if wrap_seven && cur == 7 { 0 } else { cur };
             mask |= 1u64 << bit;
-            cur += step;
         }
     }
     ensure!(mask != 0, "cron field matched no values");
@@ -130,14 +128,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 impl CronSpec {
-    fn matches_local(&self, local_secs: i64) -> bool {
-        let days = local_secs.div_euclid(86_400);
-        let sod = local_secs.rem_euclid(86_400) as u32;
-        let hour = sod / 3600;
-        let min = (sod % 3600) / 60;
-        if (self.minute & (1u64 << min)) == 0 || (self.hour & (1u32 << hour)) == 0 {
-            return false;
-        }
+    fn matches_day(&self, days: i64) -> bool {
         let (_, month, day) = civil_from_days(days);
         if (self.month & (1u16 << month)) == 0 {
             return false;
@@ -153,18 +144,36 @@ impl CronSpec {
         }
     }
 
-    fn next_delay_secs(&self, now_unix: i64, tz_offset_secs: i64) -> Option<u64> {
+    pub(crate) fn next_delay_secs(&self, now_unix: i64, tz_offset_secs: i64) -> Option<u64> {
         let now_local = now_unix + tz_offset_secs;
-        let mut candidate = (now_local.div_euclid(60) + 1) * 60;
-        // Search up to 366 days ahead (527,040 minutes).
-        for _ in 0..(366 * 24 * 60) {
-            if self.matches_local(candidate) {
-                return Some((candidate - now_local).max(1) as u64);
+        let first_minute = now_local.div_euclid(60) + 1;
+        let first_day = first_minute.div_euclid(1_440);
+        // Feb 29 has the longest gap: eight years across a non-leap century.
+        // A restricted weekday can also match independently of the day of month.
+        for day in first_day..=first_day + 8 * 366 {
+            if !self.matches_day(day) {
+                continue;
             }
-            candidate += 60;
+            let day_start = day * 1_440;
+            let start = (first_minute - day_start).max(0);
+            for minute in start..1_440 {
+                if self.hour & (1u32 << (minute / 60)) != 0
+                    && self.minute & (1u64 << (minute % 60)) != 0
+                {
+                    return Some(((day_start + minute) * 60 - now_local) as u64);
+                }
+            }
         }
         None
     }
+}
+
+pub(crate) fn schedule_clock() -> (i64, i64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    (now, local_tz_offset_secs())
 }
 
 fn local_tz_offset_secs() -> i64 {
@@ -190,24 +199,23 @@ fn local_tz_offset_secs() -> i64 {
     sign * (hh * 3600 + mm * 60)
 }
 
-pub fn start(apps: &[Arc<App>]) -> Result<()> {
-    let primary = &apps[0];
-    initialize_updates(primary)?;
-    if let Some(expr) = primary.config["schedule"]
+pub(crate) fn configured_schedule(config: &V) -> Option<&str> {
+    config["schedule"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+}
+
+pub fn start(apps: &[Arc<App>]) -> Result<()> {
+    let primary = &apps[0];
+    initialize_updates(primary)?;
+    if let Some(expr) = configured_schedule(&primary.config) {
         let spec = parse_cron(expr)?;
         let expr = expr.to_owned();
         let apps = apps.to_vec();
         thread::spawn(move || {
             loop {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let tz = local_tz_offset_secs();
+                let (now, tz) = schedule_clock();
                 let Some(wait) = spec.next_delay_secs(now, tz) else {
                     break;
                 };
@@ -642,6 +650,40 @@ mod tests {
 
         assert!(parse_cron("0 25 * * *").is_err());
         assert!(parse_cron("* * *").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cron_reaches_leap_days_beyond_one_year() -> Result<()> {
+        let spec = parse_cron("0 0 29 2 *")?;
+        let dec_2026 = 1_798_675_200; // 2026-12-31 00:00 UTC
+        let feb_2028 = 1_835_395_200; // 2028-02-29 00:00 UTC
+        assert_eq!(
+            spec.next_delay_secs(dec_2026, 0),
+            Some(feb_2028 - dec_2026 as u64)
+        );
+
+        let feb_2096 = 3_981_312_000; // 2096-02-29 00:00 UTC
+        let feb_2104 = 4_233_686_400; // 2104-02-29 00:00 UTC
+        assert_eq!(
+            spec.next_delay_secs(feb_2096, 0),
+            Some(feb_2104 - feb_2096 as u64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cron_impossible_day_can_still_match_a_restricted_weekday() -> Result<()> {
+        let feb_6 = 1_801_872_000; // Saturday, 2027-02-06 00:00 UTC
+        assert_eq!(parse_cron("0 0 31 2 *")?.next_delay_secs(feb_6, 0), None);
+        assert_eq!(
+            parse_cron("0 0 31 2 7")?.next_delay_secs(feb_6, 0),
+            Some(86_400)
+        );
+        assert_eq!(
+            parse_cron("1/4294967295 0 * * *")?.next_delay_secs(feb_6, 0),
+            Some(60)
+        );
         Ok(())
     }
 }
