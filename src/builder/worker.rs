@@ -436,7 +436,7 @@ fn transfer(
     timeout: u64,
     log: &fs::File,
 ) -> Result<()> {
-    let mut stream = UnixStream::connect(&worker.socket)?;
+    let mut stream = UnixStream::connect(&worker.socket).context("connect Worker socket")?;
     stream.set_read_timeout(Some(Duration::from_secs(timeout + 60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     remote::frame(&mut stream, json!("build"))?;
@@ -474,7 +474,13 @@ fn transfer(
         });
         let result = (|| -> Result<()> {
             loop {
-                let message = remote::read(&mut stream)?;
+                let message = remote::read(&mut stream).map_err(|error| {
+                    if error.is::<std::io::Error>() {
+                        error.context("read Worker socket frame")
+                    } else {
+                        error
+                    }
+                })?;
                 if let Some(line) = message["log"].as_str() {
                     (&*log).write_all(line.as_bytes())?;
                 } else if message["ready"] == true {

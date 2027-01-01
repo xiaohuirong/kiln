@@ -63,6 +63,14 @@ with tempfile.TemporaryDirectory() as directory:
                         modes[part["path"]] = part["mode"]
                     calls.append((arch, files))
                     frame(out, {"log": "compile started\n"})
+                    if b"pkgname=worker-disconnect" in files["work/PKGBUILD"]:
+                        # Close after one frame so the next response frame ends in EOF.
+                        return
+                    if b"pkgname=worker-child-failure" in files["work/PKGBUILD"]:
+                        return frame(out, {"error": "worker failed exit status: 1"})
+                    if b"pkgname=worker-malformed-frame" in files["work/PKGBUILD"]:
+                        out.write(struct.pack(">I", 1) + b"{")
+                        return out.flush()
                     if b"slow" in files["work/PKGBUILD"]:
                         started.set()
                         assert inp.read(1) == b"\x01"
@@ -286,7 +294,10 @@ key_file="{root / 'key'}"
         cli("download", job, "--output", "downloads")
         artifact = result["artifacts"][0]
         details = cli("status", job)
-        assert details.startswith("FIELD") and "DOWNLOAD URL" in details and artifact["url"] in details
+        assert details.startswith("FIELD") and artifact["name"] in details
+        assert "Hidden (use --verbose)" in details and "token=" not in details
+        assert artifact["url"] in cli("status", job, "--verbose")
+        assert cli_json("status", job, "--verbose") == result
         assert hashlib.sha256((root / "downloads" / artifact["name"]).read_bytes()).hexdigest() == artifact["sha256"]
         url = artifact["url"]
         with urllib.request.urlopen(url, timeout=5) as response:
@@ -439,6 +450,22 @@ package() {{ install -Dm644 upstream/value "$pkgdir/usr/share/pin-test/value"; }
         outcome = cli_json("status", mismatch)
         assert outcome["status"] == "failed" and not outcome["artifacts"]
         assert "expected package version 2-1, built 1-1" in outcome["error"]
+        for name, category, cause in (
+            ("worker-disconnect", "TRANSPORT_ERROR", "failed to fill whole buffer"),
+            ("worker-child-failure", "COMPILE_ERROR", "worker failed exit status: 1"),
+            ("worker-malformed-frame", "COMPILE_ERROR", "EOF while parsing an object"),
+        ):
+            worker_fixture = root / name
+            worker_fixture.mkdir()
+            (worker_fixture / "PKGBUILD").write_text(f"pkgname={name}\n")
+            worker_job = cli("submit", "--pkgbuild", worker_fixture, "--arch", "x86_64").strip()
+            cli("attach", worker_job)
+            diagnosis = cli_json("diagnose", worker_job)
+            assert diagnosis["status"] == "failed" and cause in diagnosis["job"]["error"], diagnosis
+            assert diagnosis["analysis"]["category"] == category, diagnosis
+            assert ("read Worker socket frame" in diagnosis["job"]["error"]) == (category == "TRANSPORT_ERROR"), diagnosis
+            if category == "TRANSPORT_ERROR":
+                assert cause in diagnosis["analysis"]["error_excerpt"], diagnosis
         print("builder API, CLI, arch routing, uploads and URLs, logs, cancellation, downloads, restart and Kiln bridge OK")
     finally:
         if controller:
