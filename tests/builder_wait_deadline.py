@@ -121,7 +121,7 @@ def main():
             statuses(8, response(job(8, "success"), delay=0.7))
             result, elapsed = cli(
                 "submit", "--kind", "platform-upgrade", "--arch", "x86_64", "--name", "submitted",
-                "--tag", "test", "--wait", "--wait-timeout", "100ms",
+                "--entrypoint", "upgrade.sh", "--tag", "test", "--wait", "--wait-timeout", "100ms",
             )
             assert result.returncode == 124, result
             assert json.loads(result.stdout) == {

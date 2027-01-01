@@ -1033,11 +1033,16 @@ impl Service {
                 output.sync_all().context("sync blob")?;
                 let digest = build::checksum(&tmp.0)?;
                 let blob = self.blob(&digest);
+                let blob_dir = fs::File::open(&dir)?;
+                // Keep GC from unlinking a blob based on its old mtime while we refresh it.
+                blob_dir.lock()?;
                 match fs::hard_link(&tmp.0, &blob) {
-                    Ok(()) => fs::File::open(&dir)
-                        .and_then(|f| f.sync_all())
-                        .context("sync blob directory")?,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Ok(()) => blob_dir.sync_all().context("sync blob directory")?,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        fs::File::open(&blob)?
+                            .set_modified(std::time::SystemTime::now())
+                            .context("refresh blob mtime")?;
+                    }
                     Err(e) => return Err(anyhow::Error::from(e).into()),
                 }
                 json_response(201, json!({"sha256":digest,"size":size}))

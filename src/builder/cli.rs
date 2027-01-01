@@ -1,6 +1,7 @@
 use super::*;
 use clap::{Args, CommandFactory, Parser, Subcommand, value_parser};
 use display::{ListFilters, View};
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -143,11 +144,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CommandLine {
-    /// Submit a build job (PKGBUILD or custom/image kind) and print the new job ID.
+    /// Submit build jobs (PKGBUILD or custom/image kind) and print their IDs.
     #[command(after_help = "Examples:
   kilnc submit
   kilnc submit --json
   kilnc submit --wait --wait-timeout 10m
+  kilnc submit --arch x86_64 --arch aarch64 --json
   kilnc submit --pkgbuild ./packages/demo --arch aarch64 \\
     --name demo-release --tag release --tag nightly \\
     --dep ./libfoo-2-1-aarch64.pkg.tar.zst \\
@@ -343,11 +345,11 @@ struct SubmitArgs {
     #[arg(long = "file", value_name = "PATH")]
     files: Vec<String>,
 
-    /// Target architecture. Defaults to the client architecture.
+    /// Target architecture. Repeat for multiple jobs. Defaults to the client architecture.
     #[arg(long, value_name = "ARCH", default_value = std::env::consts::ARCH)]
-    arch: String,
+    arch: Vec<String>,
 
-    /// Build profile advertised by a worker. Defaults to extra-<ARCH>.
+    /// Build profile for a single architecture. Defaults to extra-<ARCH>.
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
 
@@ -371,7 +373,7 @@ struct SubmitArgs {
     #[arg(long, value_name = "PATH", requires = "source")]
     directory: Option<String>,
 
-    /// Wait silently for the submitted job to reach a terminal state.
+    /// Wait silently for all accepted jobs to reach a terminal state.
     #[arg(long)]
     wait: bool,
 
@@ -845,54 +847,39 @@ fn resolve_job_name(
 }
 
 struct PkgbuildMetadata {
-    files: std::collections::BTreeSet<String>,
+    files: BTreeSet<String>,
     pkgbase: Option<String>,
     pkgnames: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+fn submit_receipt(accepted: &V, spec: &V) -> V {
+    json!({
+        "id": accepted["id"],
+        "arch": accepted.get("arch").and_then(V::as_str).or_else(|| spec["arch"].as_str()),
+        "kind": accepted["kind"].as_str().or_else(|| spec["kind"].as_str()).unwrap_or("arch-pkg"),
+        "status": accepted["status"].as_str().unwrap_or("queued"),
+        "url": accepted["url"].as_str().unwrap_or(""),
+        "name": accepted.get("name").unwrap_or(&spec["name"]),
+        "tags": accepted["tags"].as_array().or_else(|| spec["tags"].as_array()).map_or(&[][..], Vec::as_slice),
+    })
+}
+
 fn finish_submit(
     client: &Client,
-    accepted: V,
-    arch: &str,
-    kind: &str,
-    name: Option<&str>,
-    tags: &[String],
+    receipt: V,
     wait: bool,
     wait_timeout: Option<Duration>,
     as_json: bool,
 ) -> Result<ExitCode> {
-    let id = accepted["id"]
-        .as_i64()
-        .filter(|i| *i > 0)
-        .context("builder did not return a job ID")?;
-    let url = accepted["url"].as_str().unwrap_or("").to_owned();
-    let submitted_job = || {
-        let name_val = match accepted.get("name") {
-            Some(v) => v.clone(),
-            None => name.map_or(V::Null, |value| json!(value)),
-        };
-        let tags_val = match accepted.get("tags") {
-            Some(v) if v.is_array() => v.clone(),
-            _ => json!(tags),
-        };
-        json!({
-            "id": id,
-            "arch": accepted["arch"].as_str().unwrap_or(arch),
-            "kind": accepted["kind"].as_str().unwrap_or(kind),
-            "status": accepted["status"].as_str().unwrap_or("queued"),
-            "url": url,
-            "name": name_val,
-            "tags": tags_val,
-        })
-    };
+    let id = receipt["id"].as_i64().context("missing submitted job ID")?;
     if wait {
         let WaitOutcome {
             jobs,
             unfinished,
             timed_out,
         } = wait_jobs(client, &[id], wait_timeout)?;
-        let job = jobs.into_iter().next().unwrap_or_else(submitted_job);
+        let url = receipt["url"].as_str().unwrap_or("").to_owned();
+        let job = jobs.into_iter().next().unwrap_or(receipt);
         let ok = job["status"] == "success";
         if as_json {
             let mut job = enrich_wait_job(job);
@@ -932,7 +919,7 @@ fn finish_submit(
     }
     if as_json {
         let mut stdout = std::io::stdout().lock();
-        serde_json::to_writer_pretty(&mut stdout, &submitted_job())?;
+        serde_json::to_writer_pretty(&mut stdout, &receipt)?;
         writeln!(stdout)?;
     } else {
         println!("{id}");
@@ -940,139 +927,390 @@ fn finish_submit(
     Ok(ExitCode::SUCCESS)
 }
 
-fn submit(client: &Client, args: SubmitArgs, as_json: bool) -> Result<ExitCode> {
+#[derive(Clone)]
+struct SubmitJob {
+    spec: V,
+    blobs: BTreeMap<String, PathBuf>,
+    input_bytes: u64,
+}
+
+impl SubmitJob {
+    fn add_blob(
+        &mut self,
+        path: &Path,
+        checksums: &mut BTreeMap<PathBuf, (String, u64)>,
+    ) -> Result<String> {
+        let path = path.canonicalize()?;
+        ensure!(path.to_str().is_some(), "upload path must be UTF-8");
+        let (sha, size) = if let Some(input) = checksums.get(&path) {
+            input.clone()
+        } else {
+            let meta = path.metadata()?;
+            ensure!(
+                meta.is_file(),
+                "upload requires a regular file: {}",
+                path.display()
+            );
+            ensure!(
+                meta.len() <= INPUT_LIMIT - self.input_bytes,
+                "recipe and dependencies exceed input limit at {}",
+                path.display()
+            );
+            let sha =
+                build::checksum(&path).with_context(|| format!("reading {}", path.display()))?;
+            let input = (sha, meta.len());
+            checksums.insert(path.clone(), input.clone());
+            input
+        };
+        self.input_bytes += size;
+        ensure!(
+            self.input_bytes <= INPUT_LIMIT,
+            "recipe and dependencies exceed input limit"
+        );
+        self.blobs.entry(sha.clone()).or_insert(path);
+        Ok(sha)
+    }
+
+    fn add_files(
+        &mut self,
+        root: &Path,
+        paths: &BTreeSet<String>,
+        args: &SubmitArgs,
+        checksums: &mut BTreeMap<PathBuf, (String, u64)>,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(paths.len() <= 4096, "invalid recipe file list");
+        if !paths.is_empty() {
+            let mut files = Vec::with_capacity(paths.len());
+            for name in paths {
+                let (path, meta) = input_file_for_kind(root, name, &args.kind)?;
+                let executable = meta.permissions().mode() & 0o111 != 0
+                    || (args.kind != "arch-pkg" && args.entrypoint.as_ref() == Some(name));
+                let sha = self.add_blob(&path, checksums)?;
+                files.push(json!({"path":name,"sha256":sha,"executable":executable}));
+            }
+            self.spec["files"] = json!(files);
+        }
+        Ok(())
+    }
+}
+
+fn prepare_submit(args: &SubmitArgs) -> Result<Vec<SubmitJob>> {
+    let mut arches = BTreeSet::new();
+    for arch in &args.arch {
+        ensure!(valid(arch), "invalid arch {arch:?}");
+        ensure!(arches.insert(arch), "duplicate architecture {arch}");
+    }
+    ensure!(
+        args.arch.len() == 1 || args.profile.is_none(),
+        "--profile requires a single target architecture"
+    );
+    if let Some(profile) = &args.profile {
+        ensure!(valid(profile), "invalid profile {profile:?}");
+    }
     ensure!(valid(&args.kind), "invalid job kind {}", args.kind);
     let explicit_name = args.name.as_deref().map(parse_job_name).transpose()?;
     let tags = normalize_tags(args.tags.iter().map(String::as_str))?;
-    let mut spec = json!({"arch": args.arch});
+    let mut base = SubmitJob {
+        spec: json!({}),
+        blobs: BTreeMap::new(),
+        input_bytes: 0,
+    };
     if args.kind != "arch-pkg" {
-        client.require_feature("job_kinds")?;
-        spec["kind"] = json!(args.kind);
+        base.spec["kind"] = json!(args.kind);
     }
-    if let Some(profile) = args.profile {
-        spec["profile"] = json!(profile);
+    if let Some(profile) = &args.profile {
+        base.spec["profile"] = json!(profile);
     }
     if let Some(timeout) = args.timeout {
-        spec["timeout_seconds"] = json!(timeout);
+        base.spec["timeout_seconds"] = json!(timeout);
     }
     if !args.labels.is_empty() {
-        spec["labels"] = json!(args.labels);
+        base.spec["labels"] = json!(args.labels);
+        parse_labels(&base.spec["labels"])?;
     }
     if !tags.is_empty() {
-        spec["tags"] = json!(tags);
+        base.spec["tags"] = json!(tags);
     }
     if !args.args.is_empty() {
-        spec["args"] = json!(args.args);
+        ensure!(
+            args.args.len() <= 64,
+            "args must be an array of at most 64 strings"
+        );
+        ensure!(
+            args.args.iter().all(|arg| arg.len() <= 4096),
+            "invalid arg string"
+        );
+        base.spec["args"] = json!(args.args);
     }
-    let recipe_directory = args.directory.clone();
-    if let Some(source) = args.source {
-        spec["recipe"] =
+    if let Some(source) = &args.source {
+        ensure!(valid(source), "invalid recipe source");
+        ensure!(
+            args.revision
+                .as_deref()
+                .is_some_and(recipes::pkgbuild::full_commit),
+            "invalid recipe revision"
+        );
+        ensure!(
+            args.directory
+                .as_deref()
+                .is_some_and(|dir| dir.len() <= 512 && dir.split('/').all(valid)),
+            "invalid recipe directory"
+        );
+        base.spec["recipe"] =
             json!({"source":source,"revision":args.revision,"directory":args.directory});
     }
+    if let Some(entrypoint) = &args.entrypoint {
+        ensure!(
+            entrypoint_path(entrypoint),
+            "invalid entrypoint path {entrypoint:?}"
+        );
+    }
+
+    let mut checksums = BTreeMap::new();
+    let mut dependency_names = BTreeSet::new();
     let mut dependencies = Vec::new();
-    for value in args.dependencies {
-        dependencies.push(match url_dependency(&value) {
+    ensure!(args.dependencies.len() <= 128, "invalid dependency list");
+    for value in &args.dependencies {
+        let local = Path::new(value);
+        let url = url_dependency(value);
+        let name = if let Some(dep) = &url {
+            dep["name"]
+                .as_str()
+                .context("invalid dependency filename")?
+        } else {
+            filename(local)?
+        };
+        client::validate_dependency_name(name, &args.kind)?;
+        ensure!(
+            dependency_names.insert(name.to_owned()),
+            "duplicate dependency {name}"
+        );
+        dependencies.push(match url {
             Some(dep) => dep,
-            None => client.file_dependency_for_kind(Path::new(&value), &args.kind)?,
+            None => json!({"name": name, "sha256": base.add_blob(local, &mut checksums)?}),
         });
     }
-    spec["dependencies"] = json!(dependencies);
+    base.spec["dependencies"] = json!(dependencies);
 
+    let mut jobs = Vec::with_capacity(args.arch.len());
     if args.kind == "arch-pkg" {
-        let mut pkgbuild = args.pkgbuild;
+        let mut pkgbuild = args.pkgbuild.clone();
         if pkgbuild.is_dir() {
             pkgbuild.push("PKGBUILD");
         }
-        ensure!(
-            pkgbuild.symlink_metadata()?.is_file(),
-            "PKGBUILD must be a regular file"
-        );
+        let meta = pkgbuild.symlink_metadata()?;
+        ensure!(meta.is_file(), "PKGBUILD must be a regular file");
+        ensure!((1..=MIB).contains(&meta.len()), "invalid PKGBUILD size");
         let pkgbuild = pkgbuild.canonicalize()?;
         let root = pkgbuild.parent().context("missing PKGBUILD directory")?;
-        let inspected = inspect_pkgbuild(
-            &pkgbuild,
-            &args.arch,
-            &args.files,
-            spec.get("recipe").is_some(),
-        )?;
-        let resolved_name = resolve_job_name(
-            explicit_name,
-            inspected.pkgbase.as_deref(),
-            &inspected.pkgnames,
-            root,
-            recipe_directory.as_deref(),
-        );
-        if let Some(name) = &resolved_name {
-            spec["name"] = json!(name);
-        }
-        if !inspected.files.is_empty() {
-            client.require_feature("recipe_files")?;
-            spec["files"] = json!(
-                inspected
-                    .files
-                    .iter()
-                    .map(|name| client.upload_recipe_file(root, name))
-                    .collect::<Result<Vec<_>>>()?
-            );
-        }
-        let accepted = client.submit_response(&pkgbuild, spec)?;
-        return finish_submit(
-            client,
-            accepted,
-            &args.arch,
-            &args.kind,
-            resolved_name.as_deref(),
-            &tags,
-            args.wait,
-            args.wait_timeout,
-            as_json,
-        );
-    }
-
-    // Non-arch-pkg job: no PKGBUILD or bwrap inspection required
-    let root = if args.pkgbuild.is_dir() {
-        args.pkgbuild.canonicalize()?
-    } else {
-        std::env::current_dir()?
-    };
-    if let Some(name) = &explicit_name {
-        spec["name"] = json!(name);
-    }
-    let mut upload_set = std::collections::BTreeSet::new();
-    for path in &args.files {
-        input_file_for_kind(&root, path, &args.kind)?;
-        upload_set.insert(path.clone());
-    }
-    if let Some(ep) = &args.entrypoint {
-        ensure!(entrypoint_path(ep), "invalid entrypoint path {ep:?}");
-        spec["entrypoint"] = json!(ep);
-        if input_file_for_kind(&root, ep, &args.kind).is_ok() {
-            upload_set.insert(ep.clone());
-        }
-    }
-    if !upload_set.is_empty() {
-        let mut uploaded = Vec::new();
-        for name in &upload_set {
-            let mut entry = client.upload_input_file(&root, name, &args.kind)?;
-            if args.entrypoint.as_deref() == Some(name.as_str()) {
-                entry["executable"] = json!(true);
+        base.spec["pkgbuild"] = json!(base.add_blob(&pkgbuild, &mut checksums)?);
+        for arch in &args.arch {
+            let mut job = base.clone();
+            let inspected = inspect_pkgbuild(&pkgbuild, arch, &args.files, args.source.is_some())
+                .with_context(|| format!("preparing {arch}"))?;
+            if let Some(name) = resolve_job_name(
+                explicit_name.clone(),
+                inspected.pkgbase.as_deref(),
+                &inspected.pkgnames,
+                root,
+                args.directory.as_deref(),
+            ) {
+                job.spec["name"] = json!(name);
             }
-            uploaded.push(entry);
+            job.add_files(root, &inspected.files, args, &mut checksums)
+                .with_context(|| format!("preparing {arch}"))?;
+            jobs.push(job);
         }
-        spec["files"] = json!(uploaded);
+    } else {
+        let root = if args.pkgbuild.is_dir() {
+            args.pkgbuild.canonicalize()?
+        } else {
+            std::env::current_dir()?
+        };
+        if let Some(name) = explicit_name {
+            base.spec["name"] = json!(name);
+        }
+        let mut paths: BTreeSet<_> = args.files.iter().cloned().collect();
+        if let Some(entrypoint) = &args.entrypoint {
+            base.spec["entrypoint"] = json!(entrypoint);
+            match input_file_for_kind(&root, entrypoint, &args.kind) {
+                Ok(_) => {
+                    paths.insert(entrypoint.clone());
+                }
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        ensure!(
+            !paths.is_empty() || args.source.is_some() || args.entrypoint.is_some(),
+            "non-arch-pkg job requires at least one of files, recipe, or entrypoint"
+        );
+        base.add_files(&root, &paths, args, &mut checksums)?;
+        jobs.resize(args.arch.len(), base);
     }
-    let accepted = client.submit_spec_response(spec)?;
-    finish_submit(
-        client,
-        accepted,
-        &args.arch,
-        &args.kind,
-        explicit_name.as_deref(),
-        &tags,
-        args.wait,
-        args.wait_timeout,
-        as_json,
-    )
+    for (job, arch) in jobs.iter_mut().zip(&args.arch) {
+        job.spec["arch"] = json!(arch);
+        ensure!(
+            serde_json::to_vec(&job.spec)?.len() as u64 <= MIB,
+            "job specification too large for {arch}"
+        );
+    }
+    Ok(jobs)
+}
+
+fn submit_job(
+    client: &Client,
+    job: &SubmitJob,
+    key: &str,
+    uploaded: &mut BTreeSet<String>,
+    features: &mut BTreeSet<&'static str>,
+) -> Result<V> {
+    let feature = if job.spec.get("kind").is_some() {
+        Some("job_kinds")
+    } else if job.spec.get("files").is_some() {
+        Some("recipe_files")
+    } else {
+        None
+    };
+    if let Some(feature) = feature
+        && !features.contains(feature)
+    {
+        client.require_feature(feature)?;
+        features.insert(feature);
+    }
+    for (sha, path) in &job.blobs {
+        if !uploaded.contains(sha) {
+            let received = client
+                .upload(path)
+                .with_context(|| format!("uploading {}", path.display()))?;
+            ensure!(
+                received == *sha,
+                "blob checksum mismatch for {}",
+                path.display()
+            );
+            uploaded.insert(sha.clone());
+        }
+    }
+    let accepted = client.submit_spec_response(&job.spec, Some(key))?;
+    Ok(submit_receipt(&accepted, &job.spec))
+}
+
+fn submit(client: &Client, args: SubmitArgs, as_json: bool) -> Result<ExitCode> {
+    let jobs = prepare_submit(&args)?;
+    let mut nonce = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let nonce = hex::encode(nonce);
+    let mut uploaded = BTreeSet::new();
+    let mut features = BTreeSet::new();
+    if let [job] = jobs.as_slice() {
+        let receipt = submit_job(client, job, &nonce, &mut uploaded, &mut features)?;
+        return finish_submit(client, receipt, args.wait, args.wait_timeout, as_json);
+    }
+    if !args.dependencies.is_empty() {
+        eprintln!(
+            "Warning: --dep applies the same dependencies to every target architecture. Check that they are compatible with each target."
+        );
+    }
+    let mut accepted = Vec::new();
+    let mut errors = Vec::new();
+    for (index, (arch, job)) in args.arch.iter().zip(&jobs).enumerate() {
+        let key = format!("{nonce}-{index}");
+        match submit_job(client, job, &key, &mut uploaded, &mut features) {
+            Ok(mut receipt) => {
+                receipt["arch"] = json!(arch);
+                if !as_json {
+                    println!("{arch}\t{}", receipt["id"]);
+                }
+                accepted.push(receipt);
+            }
+            Err(error) => {
+                let reason = format!("{error:#}");
+                eprintln!("Error: {arch}: {reason}");
+                errors.push(json!({"arch": arch, "error": reason}));
+            }
+        }
+    }
+    finish_multi_submit(client, &args, as_json, accepted, errors)
+}
+
+fn finish_multi_submit(
+    client: &Client,
+    args: &SubmitArgs,
+    as_json: bool,
+    mut jobs: Vec<V>,
+    errors: Vec<V>,
+) -> Result<ExitCode> {
+    let mut code = u8::from(!errors.is_empty());
+    let mut timed_out = false;
+    let mut unfinished = Vec::new();
+    let mut wait_error = None;
+    if args.wait && !jobs.is_empty() {
+        let ids: Vec<_> = jobs.iter().filter_map(|job| job["id"].as_i64()).collect();
+        match wait_jobs(client, &ids, args.wait_timeout) {
+            Ok(outcome) => {
+                timed_out = outcome.timed_out;
+                unfinished = outcome.unfinished;
+                let states: BTreeMap<_, _> = outcome
+                    .jobs
+                    .into_iter()
+                    .filter_map(|state| Some((state["id"].as_i64()?, state)))
+                    .collect();
+                for job in &mut jobs {
+                    if let Some(status) = job["id"]
+                        .as_i64()
+                        .and_then(|id| states.get(&id))
+                        .and_then(|state| state["status"].as_str())
+                    {
+                        job["status"] = json!(status);
+                        if is_terminal(status) && status != "success" {
+                            let arch = job["arch"].as_str().unwrap_or_default();
+                            eprintln!(
+                                "Error: {arch}: job {} ended with status {status}",
+                                job["id"]
+                            );
+                            code = 1;
+                        }
+                    }
+                }
+                if timed_out {
+                    eprintln!(
+                        "Error: timed out waiting for unfinished job(s): {}",
+                        format_id_list(&unfinished)
+                    );
+                    code = 124;
+                }
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                eprintln!("Error: {reason}");
+                unfinished = jobs
+                    .iter()
+                    .filter(|job| !wait_job_is_terminal(job))
+                    .filter_map(|job| job["id"].as_i64())
+                    .collect();
+                wait_error = Some(reason);
+                code = 2;
+            }
+        }
+    }
+    if as_json {
+        let mut payload = json!({"jobs": jobs, "errors": errors});
+        if args.wait {
+            payload["timed_out"] = json!(timed_out);
+            payload["unfinished"] = json!(unfinished);
+            if let Some(reason) = wait_error {
+                payload["wait_error"] = json!(reason);
+            }
+        }
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &payload)?;
+        writeln!(stdout)?;
+    }
+    Ok(ExitCode::from(code))
 }
 
 fn inspect_pkgbuild(

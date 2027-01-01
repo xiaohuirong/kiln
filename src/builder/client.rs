@@ -1,6 +1,18 @@
 use super::*;
 use std::time::Instant;
 
+pub(super) fn validate_dependency_name(name: &str, kind: &str) -> Result<()> {
+    if kind == "arch-pkg" {
+        ensure!(package_name(name), "invalid package archive {name}");
+    } else {
+        ensure!(
+            name.len() <= 255 && valid(name),
+            "invalid dependency filename {name}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Client {
     url: String,
@@ -152,13 +164,17 @@ impl Client {
     }
 
     pub fn post(&self, route: &str, body: &V) -> Result<V> {
+        self.post_with_headers(route, body, &[])
+    }
+
+    fn post_with_headers(&self, route: &str, body: &V, headers: &[(&str, &str)]) -> Result<V> {
         let (tmp, mut file) = Temporary::new(&std::env::temp_dir())?;
         serde_json::to_writer(&mut file, body)?;
         self.data(
             "POST",
             route,
             Some((&tmp.0, "Content-Type: application/json")),
-            &[],
+            headers,
             None,
         )
     }
@@ -249,19 +265,8 @@ impl Client {
     }
 
     pub fn file_dependency(&self, file: &Path) -> Result<V> {
-        self.file_dependency_for_kind(file, "arch-pkg")
-    }
-
-    pub fn file_dependency_for_kind(&self, file: &Path, kind: &str) -> Result<V> {
         let name = filename(file)?;
-        if kind == "arch-pkg" {
-            ensure!(package_name(name), "invalid package archive {name}");
-        } else {
-            ensure!(
-                name.len() <= 255 && valid(name),
-                "invalid dependency filename {name}"
-            );
-        }
+        validate_dependency_name(name, "arch-pkg")?;
         Ok(json!({"name":name,"sha256":self.upload(file)?}))
     }
 
@@ -304,11 +309,12 @@ impl Client {
             "invalid PKGBUILD size"
         );
         spec["pkgbuild"] = json!(self.upload(pkgbuild)?);
-        self.submit_spec_response(spec)
+        self.submit_spec_response(&spec, None)
     }
 
-    pub fn submit_spec_response(&self, spec: V) -> Result<V> {
-        let accepted = self.post("/api/v1/jobs", &spec)?;
+    pub fn submit_spec_response(&self, spec: &V, key: Option<&str>) -> Result<V> {
+        let header = key.map(|key| ("Idempotency-Key", key));
+        let accepted = self.post_with_headers("/api/v1/jobs", spec, header.as_slice())?;
         accepted["id"]
             .as_i64()
             .filter(|i| *i > 0)
