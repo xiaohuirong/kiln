@@ -4,6 +4,14 @@ startdir=$PWD
 srcdir=$PWD/src
 pkgdir=$PWD/pkg
 source "${3:-./PKGBUILD}" >&2 || exit 1
+if [[ -n ${pkgbase:-} ]]; then
+    printf 'pkgbase\0%s\0' "$pkgbase"
+fi
+for _kiln_pkg in "${pkgname[@]}"; do
+    if [[ -n $_kiln_pkg ]]; then
+        printf 'pkgname\0%s\0' "$_kiln_pkg"
+    fi
+done
 for _kiln_var in $(compgen -A variable -- source); do
     case $_kiln_var in
         source) ;;

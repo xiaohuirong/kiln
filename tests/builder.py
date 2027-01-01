@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import struct
 import subprocess
 import tempfile
@@ -234,7 +235,9 @@ key_file="{root / 'key'}"
             assert f"Usage: kilnc {command}" in help_text
             assert cli("-c", missing, "help", command) == help_text
         assert all(flag in cli("help", "submit") for flag in
-                   ("--pkgbuild", "--arch", "--dependency", "--revision", "--timeout"))
+                   ("--pkgbuild", "--arch", "--dependency", "--revision", "--timeout", "--name", "--tag"))
+        assert all(flag in cli("help", "list") for flag in
+                   ("--before", "--status", "--arch", "--tag", "--limit"))
         assert "reading config" in cli_error("-c", missing, "submit")
         assert "invalid value" in cli_error("-c", missing, "status", "0")
         assert "unrecognized subcommand" in cli_error("-c", missing, "stat")
@@ -284,6 +287,7 @@ key_file="{root / 'key'}"
         assert "compile finished" in cli("attach", job)
         result = cli_json("status", job)
         assert result["status"] == "success" and result["worker"] == "qemu-static",result
+        assert result["name"] == "demo" and result["tags"] == [], result
         _, files = calls[0]
         assert files["work/PKGBUILD"] == (root / "PKGBUILD").read_bytes()
         assert files["work/local.patch"] == b"recipe context"
@@ -295,6 +299,7 @@ key_file="{root / 'key'}"
         artifact = result["artifacts"][0]
         details = cli("status", job)
         assert details.startswith("FIELD") and artifact["name"] in details
+        assert "Name" in details and "demo" in details and "Tags" in details
         assert "Hidden (use --verbose)" in details and "token=" not in details
         assert artifact["url"] in cli("status", job, "--verbose")
         assert cli_json("status", job, "--verbose") == result
@@ -322,8 +327,16 @@ key_file="{root / 'key'}"
         inaccessible(f"http://{service_address}/api/v1/jobs/{job}/log?{token_query}", 401)
         assert (root / "storage/jobs" / job / "build.log").is_file()
 
-        slow = cli("submit", "--pkgbuild", "slow", "--arch", "x86_64").strip()
+        slow = cli("submit", "--pkgbuild", "slow", "--arch", "x86_64",
+                   "--tag", "slow-run", "--tag", "ci", "--tag", "slow-run").strip()
         assert started.wait(8)
+        running_json = cli_json("status", slow)
+        assert running_json["status"] == "running", running_json
+        assert running_json["name"] == root.name and running_json["tags"] == ["slow-run", "ci"], running_json
+        running_table = cli("status", slow)
+        assert root.name in running_table and "slow-run, ci" in running_table, running_table
+        running_list = cli("list", "--status", "running", "--tag", "slow-run")
+        assert root.name in running_list and "slow-run, ci" in running_list, running_list
         queued = cli("submit", "--pkgbuild", root, "--arch", "x86_64").strip()
         cancellation = cli("cancel", queued)
         assert cancellation.startswith("FIELD") and "cancelled" in cancellation
@@ -365,7 +378,8 @@ key="{key}"
         assert job_info["status"]=="success",job_info
         assert job_info["artifacts"][0]["pkgver"]=="2-1"
         service_job=job_info["builder_jobs"]["demo"]
-        assert cli_json("status",str(service_job))["status"]=="success"
+        bridge_status = cli_json("status",str(service_job))
+        assert bridge_status["status"]=="success" and bridge_status["name"]=="demo", bridge_status
         assert calls[-1][1]["work/hook.patch"] == b"updated recipe input"
         other_path = cli_json("status", str(service_job))["artifacts"][0]["url"].split("?", 1)[0]
         inaccessible(f"{other_path}?{token_query}", 404)
@@ -450,22 +464,159 @@ package() {{ install -Dm644 upstream/value "$pkgdir/usr/share/pin-test/value"; }
         outcome = cli_json("status", mismatch)
         assert outcome["status"] == "failed" and not outcome["artifacts"]
         assert "expected package version 2-1, built 1-1" in outcome["error"]
-        for name, category, cause in (
+        failed_worker_ids = []
+        for idx, (name, category, cause) in enumerate((
             ("worker-disconnect", "TRANSPORT_ERROR", "failed to fill whole buffer"),
             ("worker-child-failure", "COMPILE_ERROR", "worker failed exit status: 1"),
             ("worker-malformed-frame", "COMPILE_ERROR", "EOF while parsing an object"),
-        ):
+        )):
             worker_fixture = root / name
             worker_fixture.mkdir()
             (worker_fixture / "PKGBUILD").write_text(f"pkgname={name}\n")
-            worker_job = cli("submit", "--pkgbuild", worker_fixture, "--arch", "x86_64").strip()
+            extra_tags = ["--tag", "fail-check"] + (["--tag", "batch-a"] if idx < 2 else [])
+            worker_job = cli("submit", "--pkgbuild", worker_fixture, "--arch", "x86_64", *extra_tags).strip()
+            failed_worker_ids.append(int(worker_job))
             cli("attach", worker_job)
             diagnosis = cli_json("diagnose", worker_job)
             assert diagnosis["status"] == "failed" and cause in diagnosis["job"]["error"], diagnosis
+            assert diagnosis["job"]["name"] == name and "fail-check" in diagnosis["job"]["tags"], diagnosis
             assert diagnosis["analysis"]["category"] == category, diagnosis
             assert ("read Worker socket frame" in diagnosis["job"]["error"]) == (category == "TRANSPORT_ERROR"), diagnosis
             if category == "TRANSPORT_ERROR":
                 assert cause in diagnosis["analysis"]["error_excerpt"], diagnosis
+            failed_status_table = cli("status", worker_job)
+            assert name in failed_status_table and "fail-check" in failed_status_table, failed_status_table
+
+        # Split package auto-naming (pkgbase > first pkgname > directory fallback) & --name/--tag override
+        split_base_dir = root / "split-base-dir"
+        split_base_dir.mkdir()
+        (split_base_dir / "PKGBUILD").write_text("pkgbase=split-base\npkgname=(split-a split-b)\npkgver=1\npkgrel=1\narch=(any)\n")
+        split_base_job = cli("submit", "--pkgbuild", split_base_dir, "--arch", "x86_64").strip()
+        cli("attach", split_base_job)
+        sb = cli_json("status", split_base_job)
+        assert sb["status"] == "success" and sb["name"] == "split-base" and sb["tags"] == [], sb
+
+        split_nobase_dir = root / "split-nobase-dir"
+        split_nobase_dir.mkdir()
+        (split_nobase_dir / "PKGBUILD").write_text("pkgname=(first-sub second-sub)\npkgver=1\npkgrel=1\narch=(any)\n")
+        split_nobase_job = cli("submit", "--pkgbuild", split_nobase_dir, "--arch", "x86_64").strip()
+        cli("attach", split_nobase_job)
+        sn = cli_json("status", split_nobase_job)
+        assert sn["status"] == "success" and sn["name"] == "first-sub", sn
+
+        fallback_local_dir = root / "fallback-local"
+        fallback_local_dir.mkdir()
+        (fallback_local_dir / "PKGBUILD").write_text("# comment only without pkgname\n")
+        fallback_local_job = cli("submit", "--pkgbuild", fallback_local_dir, "--arch", "x86_64").strip()
+        cli("attach", fallback_local_job)
+        fl = cli_json("status", fallback_local_job)
+        assert fl["status"] == "success" and fl["name"] == "fallback-local", fl
+
+        fallback_remote_job = cli(
+            "submit", "--pkgbuild", fallback_local_dir / "PKGBUILD", "--arch", "aarch64",
+            "--source", "demo", "--revision", revision, "--directory", "packages/demo",
+        ).strip()
+        cli("attach", fallback_remote_job)
+        fr = cli_json("status", fallback_remote_job)
+        assert fr["status"] == "success" and fr["name"] == "demo", fr
+
+        override_job = cli(
+            "submit", "--pkgbuild", split_base_dir, "--arch", "x86_64",
+            "--name", "  custom-override  ",
+            "--tag", "env=prod", "--tag", "tier:alpha", "--tag", "env=prod",
+        ).strip()
+        cli("attach", override_job)
+        ov = cli_json("status", override_job)
+        assert ov["status"] == "success" and ov["name"] == "custom-override", ov
+        assert ov["tags"] == ["env=prod", "tier:alpha"], ov
+        eq_filtered = cli_json("list", "--tag", "env=prod", "--tag", "tier:alpha")
+        assert [j["id"] for j in eq_filtered["jobs"]] == [int(override_job)], eq_filtered
+
+        # Validation rejects bad names, tags, status, and out-of-range limits
+        assert "invalid job name" in cli_error("submit", "--pkgbuild", split_base_dir, "--name", "   ")
+        assert "invalid job name" in cli_error("submit", "--pkgbuild", split_base_dir, "--name", "bad\nname")
+        assert "invalid tag" in cli_error("submit", "--pkgbuild", split_base_dir, "--tag", "bad tag")
+        assert "invalid tag" in cli_error("submit", "--pkgbuild", split_base_dir, "--tag", "team/core")
+        assert "invalid tag" in cli_error("submit", "--pkgbuild", split_base_dir, "--tag", "a,b")
+        assert "invalid value" in cli_error("list", "--status", "FAILED")
+        assert "invalid value" in cli_error("list", "--limit", "0")
+        assert "invalid value" in cli_error("list", "--limit", "101")
+        for bad_spec in (
+            {**payload, "name": "   "},
+            {**payload, "name": "a" * 129},
+            {**payload, "name": "bad\x1bname"},
+            {**payload, "tags": ["bad tag"]},
+            {**payload, "tags": ["team/core"]},
+            {**payload, "tags": ["t" + str(i) for i in range(33)]},
+        ):
+            try:
+                api(service_address, "/api/v1/jobs", key, bad_spec)
+            except urllib.error.HTTPError as err:
+                assert err.code == 400, (bad_spec, err.code)
+            else:
+                raise AssertionError(f"accepted invalid spec: {bad_spec}")
+
+        # Filtered list & cursor pagination (status + arch + tag + limit + before)
+        page1_table = cli("list", "--status", "failed", "--arch", "x86_64", "--tag", "fail-check", "--limit", "2")
+        page1 = cli_json("list", "--status", "failed", "--arch", "x86_64", "--tag", "fail-check", "--limit", "2")
+        assert len(page1["jobs"]) == 2 and page1["next_before"] == page1["jobs"][-1]["id"], page1
+        assert f"Next page: kilnc list --status failed --arch x86_64 --tag fail-check --limit 2 --before {page1['next_before']}" in page1_table, page1_table
+        page2 = cli_json(
+            "list", "--status", "failed", "--arch", "x86_64", "--tag", "fail-check",
+            "--limit", "2", "--before", str(page1["next_before"]),
+        )
+        assert len(page2["jobs"]) == 1 and page2["next_before"] is None, page2
+        collected_ids = [j["id"] for j in page1["jobs"]] + [j["id"] for j in page2["jobs"]]
+        assert collected_ids == sorted(failed_worker_ids, reverse=True), (collected_ids, failed_worker_ids)
+        multi_tag_list = cli_json("list", "--status", "failed", "--arch", "x86_64", "--tag", "fail-check", "--tag", "batch-a")
+        assert [j["id"] for j in multi_tag_list["jobs"]] == sorted(failed_worker_ids[:2], reverse=True), multi_tag_list
+        for bad_status in ("bogus", "FAILED"):
+            try:
+                api(service_address, f"/api/v1/jobs?status={bad_status}", key)
+            except urllib.error.HTTPError as err:
+                assert err.code == 400, (bad_status, err.code)
+            else:
+                raise AssertionError(f"accepted invalid status filter: {bad_status}")
+
+        # Legacy SQLite table migration (without name/tags columns) works seamlessly
+        legacy_storage = root / "legacy-storage"
+        legacy_storage.mkdir()
+        legacy_db = legacy_storage / "builder.db"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.executescript("""
+                create table builder_jobs (
+                    id integer primary key autoincrement, arch text not null, profile text not null, spec text not null,
+                    status text not null default 'queued', created integer not null default(unixepoch()),
+                    started integer, finished integer, worker text, error text, artifacts text not null default '[]'
+                );
+                insert into builder_jobs(arch, profile, spec, status, worker)
+                values('x86_64', 'extra-x86_64', '{}', 'success', 'legacy-worker');
+            """)
+        legacy_addr = address()
+        legacy_srv_cfg = root / "legacy-server.toml"
+        legacy_srv_cfg.write_text(f'''listen="{legacy_addr}"
+storage="{legacy_storage}"
+key="{key}"
+allow_remote_workers=true
+''')
+        legacy_cli_cfg = root / "legacy-client.toml"
+        legacy_cli_cfg.write_text(f'url="http://{legacy_addr}"\nkey="{key}"\n')
+        legacy_proc = subprocess.Popen([builder, "serve", "-c", legacy_srv_cfg])
+        try:
+            await_result(lambda: api(legacy_addr, "/api/v1/health", key))
+            legacy_job = cli_json("-c", legacy_cli_cfg, "status", "1")
+            assert legacy_job["name"] is None and legacy_job["tags"] == [], legacy_job
+            legacy_status_txt = cli("-c", legacy_cli_cfg, "status", "1")
+            assert any(line.startswith("Name") and line.endswith("  -") for line in legacy_status_txt.splitlines()), legacy_status_txt
+            assert any(line.startswith("Tags") and line.endswith("  -") for line in legacy_status_txt.splitlines()), legacy_status_txt
+            legacy_list_txt = cli("-c", legacy_cli_cfg, "list")
+            legacy_row = next(line for line in legacy_list_txt.splitlines() if line.startswith("1 "))
+            assert "1   -" in legacy_row or "1  -" in legacy_row, legacy_row
+            assert "legacy-worker  -" in legacy_row, legacy_row
+            assert cli_json("-c", legacy_cli_cfg, "list", "--tag", "release")["jobs"] == []
+        finally:
+            legacy_proc.terminate()
+            legacy_proc.wait(timeout=10)
         print("builder API, CLI, arch routing, uploads and URLs, logs, cancellation, downloads, restart and Kiln bridge OK")
     finally:
         if controller:

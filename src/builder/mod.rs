@@ -204,6 +204,88 @@ fn parse_labels(value: &V) -> Result<Vec<String>> {
     Ok(set.into_iter().collect())
 }
 
+fn parse_job_name(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_control),
+        "invalid job name"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn valid_tag(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:=".contains(&b))
+}
+
+fn normalize_tags<'a>(items: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tags = Vec::new();
+    for (index, raw) in items.into_iter().enumerate() {
+        ensure!(index < 32, "tags must contain at most 32 entries");
+        let tag = raw.trim();
+        ensure!(valid_tag(tag), "invalid tag {raw:?}");
+        if seen.insert(tag.to_owned()) {
+            tags.push(tag.to_owned());
+        }
+    }
+    Ok(tags)
+}
+
+fn parse_tags(value: &V) -> Result<Vec<String>> {
+    let list = value
+        .as_array()
+        .filter(|arr| arr.len() <= 32)
+        .context("tags must be an array of at most 32 strings")?;
+    let mut raw = Vec::with_capacity(list.len());
+    for item in list {
+        raw.push(item.as_str().context("invalid tag")?);
+    }
+    normalize_tags(raw)
+}
+
+fn valid_job_status(value: &str) -> bool {
+    matches!(
+        value,
+        "queued" | "running" | "cancelling" | "success" | "failed" | "cancelled" | "interrupted"
+    )
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            ensure!(i + 2 < bytes.len(), "invalid percent-encoding");
+            let hex_str =
+                std::str::from_utf8(&bytes[i + 1..i + 3]).context("invalid percent-encoding")?;
+            let byte = u8::from_str_radix(hex_str, 16).context("invalid percent-encoding")?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).context("invalid UTF-8 in query parameter")
+}
+
 struct Temporary(PathBuf);
 impl Temporary {
     fn new(dir: &Path) -> Result<(Self, fs::File)> {
@@ -450,6 +532,9 @@ impl App {
             dependencies.push(client.file_dependency(&dep)?);
         }
         let mut spec = json!({"arch":self.arch,"profile":profile,"timeout_seconds":timeout,"dependencies":dependencies});
+        if let Ok(name) = parse_job_name(package) {
+            spec["name"] = json!(name);
+        }
         if let Some(labels) = config.get("labels") {
             spec["labels"] = labels.clone();
         }

@@ -1,6 +1,6 @@
 use super::*;
 use clap::{Args, CommandFactory, Parser, Subcommand, value_parser};
-use display::View;
+use display::{ListFilters, View};
 
 #[derive(Parser)]
 #[command(
@@ -41,11 +41,12 @@ enum CommandLine {
     #[command(after_help = "Examples:
   kilnc submit
   kilnc submit --pkgbuild ./packages/demo --arch aarch64 \\
+    --name demo-release --tag release --tag nightly \\
     --dep ./libfoo-2-1-aarch64.pkg.tar.zst \\
     --dep https://mirror.example.org/libbar-1-1-any.pkg.tar.zst
   kilnc submit --pkgbuild ./PKGBUILD --arch aarch64 \\
     --source demorepo --revision COMMIT --directory packages/demo
-  kilnc submit --kind image --arch x86_64 --entrypoint build.sh --label kvm")]
+  kilnc submit --kind image --arch x86_64 --entrypoint build.sh --label kvm --tag vm")]
     Submit(Box<SubmitArgs>),
 
     /// Show a job's status, assigned worker, and artifacts.
@@ -62,12 +63,33 @@ enum CommandLine {
 
     /// List recent jobs, newest first.
     #[command(after_help = "Examples:
-  kilnc list --before 42
+  kilnc list --status failed --arch aarch64 --limit 20
+  kilnc list --tag release --before 42
   kilnc list --json")]
     List {
         /// Show jobs older than ID. Use the cursor printed below the previous page.
         #[arg(long, value_name = "ID", value_parser = value_parser!(i64).range(1..))]
         before: Option<i64>,
+
+        /// Filter by job status.
+        #[arg(
+            long,
+            value_name = "STATUS",
+            value_parser = ["queued", "running", "cancelling", "success", "failed", "cancelled", "interrupted"]
+        )]
+        status: Option<String>,
+
+        /// Filter by target architecture (e.g. x86_64, aarch64).
+        #[arg(long, value_name = "ARCH")]
+        arch: Option<String>,
+
+        /// Filter by display tag. Repeat to require multiple tags.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+
+        /// Maximum number of jobs to return [default: 50, range: 1–100].
+        #[arg(long, value_name = "N", value_parser = value_parser!(u64).range(1..=100))]
+        limit: Option<u64>,
     },
 
     /// Request cancellation of a queued or running job.
@@ -139,6 +161,10 @@ struct SubmitArgs {
     #[arg(long, value_name = "KIND", default_value = "arch-pkg")]
     kind: String,
 
+    /// Display name for the job. Defaults to PKGBUILD pkgbase/pkgname or directory name.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
     /// Path to a PKGBUILD, or root directory for recipe/image inputs.
     #[arg(long, visible_alias = "dir", value_name = "PATH", default_value = "PKGBUILD", value_hint = clap::ValueHint::AnyPath)]
     pkgbuild: PathBuf,
@@ -154,6 +180,10 @@ struct SubmitArgs {
     /// Required worker label (e.g. native, kvm). Repeat for multiple labels.
     #[arg(long = "label", value_name = "LABEL")]
     labels: Vec<String>,
+
+    /// Display/note tag for organizing and filtering jobs (not used for worker routing). Repeat for multiple tags.
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
 
     /// Include an extra file relative to the PKGBUILD or working directory. Repeat for multiple files.
     #[arg(long = "file", value_name = "PATH")]
@@ -250,12 +280,25 @@ fn run(client: &Client, command: CommandLine, json: bool) -> Result<()> {
     match command {
         CommandLine::Health => View::Health.print(client.get("/api/v1/health")?, json),
         CommandLine::Workers => View::Workers.print(client.get("/api/v1/workers")?, json),
-        CommandLine::List { before } => {
-            let route = before.map_or_else(
-                || "/api/v1/jobs".to_owned(),
-                |id| format!("/api/v1/jobs?before={id}"),
-            );
-            View::List.print(client.get(&route)?, json)
+        CommandLine::List {
+            before,
+            status,
+            arch,
+            tags,
+            limit,
+        } => {
+            if let Some(arch) = &arch {
+                ensure!(valid(arch), "invalid arch {arch}");
+            }
+            let tags = normalize_tags(tags.iter().map(String::as_str))?;
+            let filters = ListFilters {
+                status,
+                arch,
+                tags,
+                limit,
+            };
+            let route = list_route(before, &filters);
+            View::List(filters).print(client.get(&route)?, json)
         }
         CommandLine::Status { id, verbose } => View::Job {
             show_download_urls: verbose,
@@ -313,8 +356,69 @@ fn download(client: &Client, id: i64, output: &Path, selected: Option<&str>) -> 
     Ok(())
 }
 
+fn list_route(before: Option<i64>, filters: &ListFilters) -> String {
+    let mut query = Vec::new();
+    if let Some(status) = &filters.status {
+        query.push(format!("status={}", percent_encode(status)));
+    }
+    if let Some(arch) = &filters.arch {
+        query.push(format!("arch={}", percent_encode(arch)));
+    }
+    for tag in &filters.tags {
+        query.push(format!("tag={}", percent_encode(tag)));
+    }
+    if let Some(before) = before {
+        query.push(format!("before={before}"));
+    }
+    if let Some(limit) = filters.limit {
+        query.push(format!("limit={limit}"));
+    }
+    if query.is_empty() {
+        "/api/v1/jobs".to_owned()
+    } else {
+        format!("/api/v1/jobs?{}", query.join("&"))
+    }
+}
+
+fn fallback_job_name(local_dir: &Path, recipe_directory: Option<&str>) -> Option<String> {
+    recipe_directory
+        .and_then(|dir| {
+            dir.trim_end_matches('/')
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+        })
+        .and_then(|name| parse_job_name(name).ok())
+        .or_else(|| {
+            local_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| parse_job_name(name).ok())
+        })
+}
+
+fn resolve_job_name(
+    explicit: Option<String>,
+    pkgbase: Option<&str>,
+    pkgnames: &[String],
+    local_dir: &Path,
+    recipe_directory: Option<&str>,
+) -> Option<String> {
+    explicit
+        .or_else(|| pkgbase.and_then(|value| parse_job_name(value).ok()))
+        .or_else(|| pkgnames.iter().find_map(|value| parse_job_name(value).ok()))
+        .or_else(|| fallback_job_name(local_dir, recipe_directory))
+}
+
+struct PkgbuildMetadata {
+    files: std::collections::BTreeSet<String>,
+    pkgbase: Option<String>,
+    pkgnames: Vec<String>,
+}
+
 fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
     ensure!(valid(&args.kind), "invalid job kind {}", args.kind);
+    let explicit_name = args.name.as_deref().map(parse_job_name).transpose()?;
+    let tags = normalize_tags(args.tags.iter().map(String::as_str))?;
     let mut spec = json!({"arch": args.arch});
     if args.kind != "arch-pkg" {
         client.require_feature("job_kinds")?;
@@ -329,9 +433,13 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
     if !args.labels.is_empty() {
         spec["labels"] = json!(args.labels);
     }
+    if !tags.is_empty() {
+        spec["tags"] = json!(tags);
+    }
     if !args.args.is_empty() {
         spec["args"] = json!(args.args);
     }
+    let recipe_directory = args.directory.clone();
     if let Some(source) = args.source {
         spec["recipe"] =
             json!({"source":source,"revision":args.revision,"directory":args.directory});
@@ -356,16 +464,26 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
         );
         let pkgbuild = pkgbuild.canonicalize()?;
         let root = pkgbuild.parent().context("missing PKGBUILD directory")?;
-        let files = local_sources(
+        let inspected = inspect_pkgbuild(
             &pkgbuild,
             &args.arch,
             &args.files,
             spec.get("recipe").is_some(),
         )?;
-        if !files.is_empty() {
+        if let Some(name) = resolve_job_name(
+            explicit_name,
+            inspected.pkgbase.as_deref(),
+            &inspected.pkgnames,
+            root,
+            recipe_directory.as_deref(),
+        ) {
+            spec["name"] = json!(name);
+        }
+        if !inspected.files.is_empty() {
             client.require_feature("recipe_files")?;
             spec["files"] = json!(
-                files
+                inspected
+                    .files
                     .iter()
                     .map(|name| client.upload_recipe_file(root, name))
                     .collect::<Result<Vec<_>>>()?
@@ -381,6 +499,9 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
     } else {
         std::env::current_dir()?
     };
+    if let Some(name) = explicit_name {
+        spec["name"] = json!(name);
+    }
     let mut upload_set = std::collections::BTreeSet::new();
     for path in &args.files {
         input_file_for_kind(&root, path, &args.kind)?;
@@ -408,12 +529,12 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
     Ok(())
 }
 
-fn local_sources(
+fn inspect_pkgbuild(
     pkgbuild: &Path,
     arch: &str,
     extra: &[String],
     recipe_snapshot: bool,
-) -> Result<std::collections::BTreeSet<String>> {
+) -> Result<PkgbuildMetadata> {
     use crate::recipes::pkgbuild::INFO_SCRIPT;
     let root = pkgbuild.parent().context("missing PKGBUILD directory")?;
     let recipe = Path::new("/recipe").join(pkgbuild.file_name().context("missing PKGBUILD name")?);
@@ -482,7 +603,24 @@ fn local_sources(
         "incomplete PKGBUILD metadata"
     );
     let mut names = std::collections::BTreeSet::new();
+    let mut pkgbase = None;
+    let mut pkgnames = Vec::new();
     for &[kind, value] in records {
+        match kind {
+            "pkgbase" => {
+                if pkgbase.is_none() && !value.trim().is_empty() {
+                    pkgbase = Some(value.to_owned());
+                }
+                continue;
+            }
+            "pkgname" => {
+                if !value.trim().is_empty() {
+                    pkgnames.push(value.to_owned());
+                }
+                continue;
+            }
+            _ => {}
+        }
         let name = match kind {
             "source" if !value.contains("://") && !value.contains("lp:") => {
                 value.split_once("::").map_or_else(
@@ -509,5 +647,114 @@ fn local_sources(
         recipe_file(root, path)?;
         names.insert(path.clone());
     }
-    Ok(names)
+    Ok(PkgbuildMetadata {
+        files: names,
+        pkgbase,
+        pkgnames,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_job_name_precedence_and_fallbacks() {
+        let local = Path::new("/tmp/workspace/local-dir");
+        // Explicit --name overrides everything.
+        assert_eq!(
+            resolve_job_name(
+                Some("override".into()),
+                Some("my-base"),
+                &["first-pkg".into(), "second-pkg".into()],
+                local,
+                Some("packages/remote-dir"),
+            )
+            .as_deref(),
+            Some("override")
+        );
+        // Split package prefers pkgbase over pkgname array.
+        assert_eq!(
+            resolve_job_name(
+                None,
+                Some("my-base"),
+                &["first-pkg".into(), "second-pkg".into()],
+                local,
+                None,
+            )
+            .as_deref(),
+            Some("my-base")
+        );
+        // Without pkgbase, picks first valid pkgname.
+        assert_eq!(
+            resolve_job_name(
+                None,
+                None,
+                &["first-pkg".into(), "second-pkg".into()],
+                local,
+                None,
+            )
+            .as_deref(),
+            Some("first-pkg")
+        );
+        // Without pkgbase or pkgname, falls back to remote recipe directory last segment.
+        assert_eq!(
+            resolve_job_name(None, None, &[], local, Some("packages/remote-dir/")).as_deref(),
+            Some("remote-dir")
+        );
+        // Without remote directory, falls back to local directory name.
+        assert_eq!(
+            resolve_job_name(None, None, &[], local, None).as_deref(),
+            Some("local-dir")
+        );
+    }
+
+    #[test]
+    fn builds_list_route_with_encoded_filters_and_pagination() {
+        let empty = ListFilters::default();
+        assert_eq!(list_route(None, &empty), "/api/v1/jobs");
+        assert_eq!(list_route(Some(42), &empty), "/api/v1/jobs?before=42");
+
+        let filters = ListFilters {
+            status: Some("failed".into()),
+            arch: Some("aarch64".into()),
+            tags: vec!["env=prod".into(), "tier:core".into()],
+            limit: Some(10),
+        };
+        assert_eq!(
+            list_route(Some(99), &filters),
+            "/api/v1/jobs?status=failed&arch=aarch64&tag=env%3Dprod&tag=tier%3Acore&before=99&limit=10"
+        );
+    }
+
+    #[test]
+    fn validates_names_and_deduplicates_tags_preserving_order() -> Result<()> {
+        assert_eq!(parse_job_name("  demo-pkg  ")?, "demo-pkg");
+        assert!(parse_job_name("   ").is_err());
+        assert!(parse_job_name("bad\nname").is_err());
+        assert!(parse_job_name(&"a".repeat(129)).is_err());
+
+        let tags = normalize_tags([
+            " release ",
+            "nightly",
+            "release",
+            "env=prod",
+            "tier:rc1",
+            "v1.0_a-b",
+            "nightly",
+        ])?;
+        assert_eq!(
+            tags,
+            vec!["release", "nightly", "env=prod", "tier:rc1", "v1.0_a-b"]
+        );
+        assert!(normalize_tags(["bad tag"]).is_err());
+        assert!(normalize_tags(["team/core"]).is_err());
+        assert!(normalize_tags(["a,b"]).is_err());
+        assert!(normalize_tags(["bad\ntag"]).is_err());
+        assert!(normalize_tags([""]).is_err());
+        assert!(normalize_tags([&"t".repeat(65) as &str]).is_err());
+        let too_many = (0..33).map(|i| format!("t{i}")).collect::<Vec<_>>();
+        assert!(normalize_tags(too_many.iter().map(String::as_str)).is_err());
+        Ok(())
+    }
 }

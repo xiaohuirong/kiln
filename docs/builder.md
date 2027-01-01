@@ -29,7 +29,7 @@
 
 除默认的 Arch 打包任务（`kind = "arch-pkg"`）外，`kilnd` 支持任意合法任务类型（例如 `image` 用于构建 `.qcow2`/`.iso` 系统镜像、`custom` 用于自定义脚本或工具链构建）：
 
-- **任务提交字段**：在 `POST /api/v1/jobs` 中可指定 `kind`（默认 `arch-pkg`）、`entrypoint`（相对工作目录的入口路径）、`args`（最多 64 个字符串参数）、`env`（最多 64 个大写环境变量，禁止覆盖 `KILN_*`/`PATH`/`LD_PRELOAD`/`LD_LIBRARY_PATH`/`HOME`）和 `labels`（最多 32 个标签）。非 `arch-pkg` 任务不强制要求 `pkgbuild`，但须至少提供 `files`、`recipe` 或 `entrypoint` 之一，且调度时忽略 `profile`，按 `arch` + `kind` + 全部所需 `labels` 匹配 Worker。
+- **任务提交字段**：在 `POST /api/v1/jobs` 中可指定 `kind`（默认 `arch-pkg`）、`name`（可选展示名，最长 128 字节，自动去除首尾空白并拒绝控制字符）、`tags`（最多 32 个展示/备注标签，单个最长 64 字符，允许字母、数字、`-`、`_`、`.`、`:`、`=`，禁止空白、控制字符与 `/`，按首次出现顺序去重，仅用于展示与列表筛选，不参与 Worker 调度匹配）、`entrypoint`（相对工作目录的入口路径）、`args`（最多 64 个字符串参数）、`env`（最多 64 个大写环境变量，禁止覆盖 `KILN_*`/`PATH`/`LD_PRELOAD`/`LD_LIBRARY_PATH`/`HOME`）和 `labels`（最多 32 个 Worker 路由标签）。非 `arch-pkg` 任务不强制要求 `pkgbuild`，但须至少提供 `files`、`recipe` 或 `entrypoint` 之一，且调度时忽略 `profile`，按 `arch` + `kind` + 全部所需 `labels` 匹配 Worker。
 - **Worker 驱动配置**：在 `worker.toml` 中可配置 `kinds = ["arch-pkg", "image"]`、`labels = ["native", "kvm"]`、`[drivers]`（例如 `image = "/usr/local/bin/kiln-image-driver"`，须为绝对路径）或 `allow_custom_entrypoint = true`（仅允许受信任环境直接执行任务上传的 `entrypoint`）。执行驱动时注入环境变量 `KILN_KIND`、`KILN_ARCH`、`KILN_WORK_DIR`、`KILN_DEPS_DIR`、`KILN_OUT_DIR`、`KILN_ARGS`（JSON 数组）及 `KILN_ENTRYPOINT`（如提供），驱动需将产物写入 `KILN_OUT_DIR`。
 - **通用产物白名单与 `media_type`**：`arch-pkg` 任务继续要求 `.pkg.tar.zst` / `.pkg.tar.xz` 并校验 `.PKGINFO`。非 `arch-pkg` 任务支持 `.qcow2`、`.iso`、`.raw`、`.raw.zst`、`.raw.xz`、`.img`、`.img.zst`、`.img.xz`、`.tar.gz`、`.tar.zst`、`.tar.xz`、`.efi`、`.vmlinuz`、`.sha256`、`.sig`、`.json`、`.bin` 及 `.pkg.tar.{zst,xz}` 等产物，清单记录 `kind` 与 `media_type`（如 `application/x-qemu-disk`、`application/x-iso9660-image`、`application/vnd.archlinux.package+zstd`）。
 
@@ -80,13 +80,16 @@ kilnc help submit
 kilnc workers
 kilnc submit
 kilnc submit --pkgbuild ./packages/demo --arch aarch64 \
+  --name demo-rc --tag release --tag nightly \
   --file scripts/helper.sh \
   --dep ./libfoo-2-1-aarch64.pkg.tar.zst \
   --dep https://mirror.example.org/libbar-1-1-any.pkg.tar.xz
-kilnc submit --kind image --arch x86_64 --entrypoint build.sh --arg --qcow2 --label kvm
+kilnc submit --kind image --arch x86_64 --entrypoint build.sh --arg --qcow2 --label kvm --tag vm
 kilnc list
+kilnc list --status failed --arch aarch64 --tag release --limit 20
 kilnc --json list
 kilnc status 17
+kilnc status 17 --verbose
 kilnc diagnose 17
 kilnc attach 17
 kilnc cancel 17
@@ -96,15 +99,13 @@ kilnc gc --dry-run
 
 `kilnc --help` 查看命令总览，`kilnc 命令 --help` 查看该命令的参数和示例。帮助和 `kilnc --version` 可在配置前使用。
 
-`list`、`status`、`cancel`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
+`list`、`status`、`cancel`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要。`list` 和 `status` 均展示任务 `name` 与 `tags`（运行中、失败或无产物时也能直接识别对应包；历史无 `name`/`tags` 的旧任务在 JSON 中分别返回 `null` 与 `[]`，表格中显示 `-`）。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
 
-成功任务的 `kilnc status ID` 显示产物下载链接。可直接用浏览器打开，也可以发给需要下载该产物的人。
+`status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token）。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。
 
-`submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定超时秒数。`list --before ID` 继续分页，`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
+`submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
 
-`status ID` 的表格默认折叠产物下载链接。`status ID --verbose` 和 `status ID --json` 输出包含访问签名的完整链接。
-
-`submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
+`submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `pkgbase`、`pkgname`、`source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
 
 也可以在服务端 `[recipe_sources]` 登记配方 Git 仓库，然后提交 `--source demorepo --revision 完整提交哈希 --directory packages/包名`。Builder 从指定提交取配方文件，并以本次上传的 PKGBUILD 和附带文件覆盖同路径的内容。
 
@@ -125,7 +126,7 @@ kilnc gc --dry-run
 | 暂停 / 恢复 Worker | `POST /workers/{id}/pause`、`POST /workers/{id}/resume` |
 | 上传一个文件 | `POST /blobs`，请求体为文件字节 |
 | 创建任务 | `POST /jobs`，返回 HTTP 202、任务 ID 和状态 URL |
-| 列表、详情、诊断 | `GET /jobs?before=<id>&limit=50`、`GET /jobs/{id}`、`GET /jobs/{id}/diagnosis` |
+| 列表、详情、诊断 | `GET /jobs?status=<status>&arch=<arch>&tag=<tag>&before=<id>&limit=50`、`GET /jobs/{id}`、`GET /jobs/{id}/diagnosis` |
 | 取消 | `POST /jobs/{id}/cancel` |
 | 日志 | `GET /jobs/{id}/log?offset=0&limit=65536` |
 | 产物清单、下载 | `GET /jobs/{id}/artifacts`、`GET /jobs/{id}/artifacts/{name}` |

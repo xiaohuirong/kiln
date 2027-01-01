@@ -161,7 +161,8 @@ fn init_database(db: &Connection) -> Result<()> {
             status text not null default 'queued', created integer not null default(unixepoch()),
             started integer, finished integer, worker text, error text, artifacts text not null default '[]',
             kind text not null default 'arch-pkg', labels text not null default '[]',
-            lease_until integer, retries integer not null default 0
+            lease_until integer, retries integer not null default 0,
+            name text, tags text not null default '[]'
         );
         create table if not exists builder_requests (
             request_key text primary key, fingerprint text not null, job integer not null
@@ -200,12 +201,93 @@ fn init_database(db: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !cols.contains("name") {
+        db.execute("alter table builder_jobs add column name text", [])?;
+    }
+    if !cols.contains("tags") {
+        db.execute(
+            "alter table builder_jobs add column tags text not null default '[]'",
+            [],
+        )?;
+    }
     db.execute_batch(
         "create index if not exists builder_queue_kind on builder_jobs(status,kind,arch,id);
+        create index if not exists builder_jobs_status_arch_id on builder_jobs(status,arch,id);
         update builder_jobs set status='interrupted',finished=unixepoch(),error='builder restarted',lease_until=null
             where status in ('running','cancelling');",
     )?;
     Ok(())
+}
+
+fn parse_query_params(query: &str) -> ApiResult<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let key = percent_decode(key).map_err(ApiError::input)?;
+        let value = percent_decode(value).map_err(ApiError::input)?;
+        pairs.push((key, value));
+    }
+    Ok(pairs)
+}
+
+fn list_job_ids(
+    db: &Connection,
+    status: Option<&str>,
+    arch: Option<&str>,
+    tags: &[String],
+    before: i64,
+    limit: i64,
+) -> Result<(Vec<i64>, Option<i64>)> {
+    let mut sql = String::from("select id from builder_jobs where 1=1");
+    let mut bind = Vec::<rusqlite::types::Value>::new();
+    if let Some(status) = status {
+        sql.push_str(" and status=?");
+        bind.push(rusqlite::types::Value::Text(status.to_owned()));
+    }
+    if let Some(arch) = arch {
+        sql.push_str(" and arch=?");
+        bind.push(rusqlite::types::Value::Text(arch.to_owned()));
+    }
+    for tag in tags {
+        sql.push_str(
+            " and exists (select 1 from json_each(case when json_valid(builder_jobs.tags) and json_type(builder_jobs.tags)='array' then builder_jobs.tags else '[]' end) where value=?)",
+        );
+        bind.push(rusqlite::types::Value::Text(tag.clone()));
+    }
+    if before > 0 {
+        sql.push_str(" and id<?");
+        bind.push(rusqlite::types::Value::Integer(before));
+    }
+    sql.push_str(" order by id desc limit ?");
+    bind.push(rusqlite::types::Value::Integer(limit + 1));
+
+    let mut stmt = db.prepare(&sql)?;
+    let mut ids = stmt
+        .query_map(rusqlite::params_from_iter(bind.iter()), |r| {
+            r.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = if ids.len() > limit as usize {
+        ids.truncate(limit as usize);
+        ids.last().copied()
+    } else {
+        None
+    };
+    Ok((ids, next))
+}
+
+struct ValidatedJob<'a> {
+    arch: &'a str,
+    profile: String,
+    kind: &'a str,
+    labels: Vec<String>,
+    name: Option<String>,
+    tags: Vec<String>,
 }
 
 pub fn serve(config: V) -> Result<()> {
@@ -711,12 +793,16 @@ impl Service {
         if !self.authenticate(request) {
             return Ok(Self::unauthorized());
         }
-        let params = query
-            .split('&')
-            .filter_map(|part| part.split_once('='))
-            .collect::<BTreeMap<_, _>>();
+        let params = parse_query_params(query)?;
+        let param = |name: &str| -> Option<&str> {
+            params
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
         let number = |name: &str, default: i64| -> ApiResult<i64> {
-            params.get(name).map_or(Ok(default), |value| {
+            param(name).map_or(Ok(default), |value| {
                 value
                     .parse::<i64>()
                     .ok()
@@ -804,20 +890,31 @@ impl Service {
                     .with_header(header("Location", &url))
             }
             ("GET", ["", "api", "v1", "jobs"]) => {
-                let db = self.db()?;
-                let mut rows = db.prepare(
-                    "select id from builder_jobs where (?1=0 or id<?1) order by id desc limit ?2",
-                )?;
+                let status = param("status")
+                    .map(|value| {
+                        valid_job_status(value).then_some(value).ok_or_else(|| {
+                            ApiError::new(400, "invalid_request", format!("invalid status {value}"))
+                        })
+                    })
+                    .transpose()?;
+                let arch = param("arch")
+                    .map(|value| {
+                        valid(value).then_some(value).ok_or_else(|| {
+                            ApiError::new(400, "invalid_request", format!("invalid arch {value}"))
+                        })
+                    })
+                    .transpose()?;
+                let raw_tags = params
+                    .iter()
+                    .filter_map(|(key, value)| (key == "tag").then_some(value.as_str()))
+                    .collect::<Vec<_>>();
+                let tags = normalize_tags(raw_tags).map_err(ApiError::input)?;
+                let before = number("before", 0)?;
                 let limit = number("limit", 50)?.clamp(1, 100);
-                let jobs = rows
-                    .query_map(params![number("before", 0)?, limit + 1], |r| {
-                        r.get::<_, i64>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let next = jobs.get(limit as usize).map(|_| jobs[limit as usize - 1]);
-                let jobs = jobs
+                let db = self.db()?;
+                let (ids, next) = list_job_ids(&db, status, arch, &tags, before, limit)?;
+                let jobs = ids
                     .into_iter()
-                    .take(limit as usize)
                     .map(|id| self.job(id))
                     .collect::<ApiResult<Vec<_>>>()?;
                 json_response(200, json!({"jobs":jobs,"next_before":next}))
@@ -1620,11 +1717,20 @@ impl Service {
                 return Ok((id, status));
             }
         }
-        let (arch, profile, kind, labels) = self.validate(spec).map_err(ApiError::input)?;
-        let labels_json = serde_json::to_string(&labels)?;
+        let validated = self.validate(spec).map_err(ApiError::input)?;
+        let labels_json = serde_json::to_string(&validated.labels)?;
+        let tags_json = serde_json::to_string(&validated.tags)?;
         let job: i64 = tx.query_row(
-            "insert into builder_jobs(arch,profile,spec,kind,labels) values(?,?,?,?,?) returning id",
-            params![arch, profile, body, kind, labels_json],
+            "insert into builder_jobs(arch,profile,spec,kind,labels,name,tags) values(?,?,?,?,?,?,?) returning id",
+            params![
+                validated.arch,
+                validated.profile,
+                body,
+                validated.kind,
+                labels_json,
+                validated.name,
+                tags_json
+            ],
             |r| r.get(0),
         )?;
         if let Some(request) = key {
@@ -1641,7 +1747,7 @@ impl Service {
         let db = self.db()?;
         let row = db
             .query_row(
-                "select arch,profile,status,created,started,finished,worker,error,artifacts,kind,labels,retries
+                "select arch,profile,status,created,started,finished,worker,error,artifacts,kind,labels,retries,name,tags
                  from builder_jobs where id=?",
                 [id],
                 |r| {
@@ -1658,6 +1764,8 @@ impl Service {
                         r.get::<_, String>(9)?,
                         r.get::<_, String>(10)?,
                         r.get::<_, i64>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
                     ))
                 },
             )
@@ -1674,12 +1782,21 @@ impl Service {
             ));
         }
         let labels: V = serde_json::from_str(&row.10).unwrap_or_else(|_| json!([]));
+        let name = row.12.filter(|value| !value.is_empty());
+        let tags: V = row
+            .13
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<V>(raw).ok())
+            .filter(V::is_array)
+            .unwrap_or_else(|| json!([]));
         Ok(json!({
             "id": id,
+            "name": name,
             "arch": row.0,
             "profile": row.1,
             "kind": row.9,
             "labels": labels,
+            "tags": tags,
             "status": row.2,
             "created": row.3,
             "started": row.4,
@@ -1691,7 +1808,7 @@ impl Service {
         }))
     }
 
-    fn validate<'a>(&self, spec: &'a V) -> Result<(&'a str, String, &'a str, Vec<String>)> {
+    fn validate<'a>(&self, spec: &'a V) -> Result<ValidatedJob<'a>> {
         ensure!(spec.is_object(), "expected an object");
         let arch = spec["arch"]
             .as_str()
@@ -1715,6 +1832,18 @@ impl Service {
         let labels = match spec.get("labels") {
             Some(v) => parse_labels(v)?,
             None => Vec::new(),
+        };
+        let name = match spec.get("name") {
+            Some(v) if !v.is_null() => Some(
+                v.as_str()
+                    .context("invalid job name")
+                    .and_then(parse_job_name)?,
+            ),
+            _ => None,
+        };
+        let tags = match spec.get("tags") {
+            Some(v) if !v.is_null() => parse_tags(v)?,
+            _ => Vec::new(),
         };
 
         let static_match = self.workers.iter().any(|w| {
@@ -1951,7 +2080,14 @@ impl Service {
                 "invalid recipe directory"
             );
         }
-        Ok((arch, profile, kind, labels))
+        Ok(ValidatedJob {
+            arch,
+            profile,
+            kind,
+            labels,
+            name,
+            tags,
+        })
     }
 }
 
@@ -1971,15 +2107,128 @@ mod tests {
             insert into builder_jobs(arch, profile, spec, status) values('x86_64', 'extra-x86_64', '{}', 'running');",
         )?;
         init_database(&db)?;
-        let (kind, labels, retries, status): (String, String, i64, String) = db.query_row(
-            "select kind, labels, retries, status from builder_jobs where id=1",
+        // Second call must be idempotent.
+        init_database(&db)?;
+        let (kind, labels, retries, status, name, tags): (
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            String,
+        ) = db.query_row(
+            "select kind, labels, retries, status, name, tags from builder_jobs where id=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
         assert_eq!(kind, "arch-pkg");
         assert_eq!(labels, "[]");
         assert_eq!(retries, 0);
         assert_eq!(status, "interrupted");
+        assert_eq!(name, None);
+        assert_eq!(tags, "[]");
+        Ok(())
+    }
+
+    #[test]
+    fn filters_jobs_before_cursor_and_limit_without_gaps_or_duplicates() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        init_database(&db)?;
+        let fixtures = [
+            // (arch, status, name, tags)
+            ("x86_64", "failed", Some("pkg-1"), r#"["nightly","core"]"#),
+            ("aarch64", "failed", Some("pkg-2"), r#"["nightly"]"#),
+            ("x86_64", "success", Some("pkg-3"), r#"["nightly"]"#),
+            ("x86_64", "failed", None, "[]"), // legacy-like row
+            ("x86_64", "failed", Some("pkg-5"), r#"["nightly-2"]"#), // must not match "nightly"
+            ("x86_64", "failed", Some("pkg-6"), r#"["nightly","core"]"#),
+            ("x86_64", "failed", Some("pkg-7"), r#"["nightly"]"#),
+            ("aarch64", "success", Some("pkg-8"), r#"["release"]"#),
+            ("x86_64", "failed", Some("pkg-9"), r#"["nightly","core"]"#),
+        ];
+        for (arch, status, name, tags) in fixtures {
+            db.execute(
+                "insert into builder_jobs(arch,profile,spec,status,name,tags) values(?,?,'{}',?,?,?)",
+                params![arch, format!("extra-{arch}"), status, name, tags],
+            )?;
+        }
+
+        // Filter: status=failed, arch=x86_64, tag=nightly -> matches IDs 9, 7, 6, 1 (desc).
+        let (page1, next1) = list_job_ids(
+            &db,
+            Some("failed"),
+            Some("x86_64"),
+            &["nightly".into()],
+            0,
+            2,
+        )?;
+        assert_eq!(page1, vec![9, 7]);
+        assert_eq!(next1, Some(7));
+
+        let (page2, next2) = list_job_ids(
+            &db,
+            Some("failed"),
+            Some("x86_64"),
+            &["nightly".into()],
+            next1.unwrap(),
+            2,
+        )?;
+        assert_eq!(page2, vec![6, 1]);
+        assert_eq!(next2, None);
+
+        // Multi-tag AND filter: tag=nightly + tag=core -> matches IDs 9, 6, 1.
+        let (multi1, mnext1) = list_job_ids(
+            &db,
+            Some("failed"),
+            Some("x86_64"),
+            &["nightly".into(), "core".into()],
+            0,
+            2,
+        )?;
+        assert_eq!(multi1, vec![9, 6]);
+        assert_eq!(mnext1, Some(6));
+        let (multi2, mnext2) = list_job_ids(
+            &db,
+            Some("failed"),
+            Some("x86_64"),
+            &["nightly".into(), "core".into()],
+            mnext1.unwrap(),
+            2,
+        )?;
+        assert_eq!(multi2, vec![1]);
+        assert_eq!(mnext2, None);
+
+        // Legacy row (id=4) appears when no tag filter is applied, and does not error.
+        let (all_failed_x86, _) = list_job_ids(&db, Some("failed"), Some("x86_64"), &[], 0, 20)?;
+        assert_eq!(all_failed_x86, vec![9, 7, 6, 5, 4, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_percent_encoded_and_repeated_query_params() -> Result<()> {
+        let parsed =
+            parse_query_params("status=failed&tag=env%3Dprod&tag=tier%3Acore&tag=raw=val&limit=10")
+                .expect("valid query");
+        assert_eq!(
+            parsed,
+            vec![
+                ("status".into(), "failed".into()),
+                ("tag".into(), "env=prod".into()),
+                ("tag".into(), "tier:core".into()),
+                ("tag".into(), "raw=val".into()),
+                ("limit".into(), "10".into()),
+            ]
+        );
+        assert!(parse_query_params("tag=%ZZ").is_err());
         Ok(())
     }
 
