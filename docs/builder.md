@@ -115,6 +115,8 @@ kilnc gc --dry-run
 
 `wait ID... [--timeout DURATION] [--json]` 静默轮询一个或多个任务（自动对重复 ID 去重）直至全部到达终态，随后输出简洁汇总表（含 ID、名称（无名称显示 `-`）、终态、架构、耗时及失败错误）或结构化 JSON（含 `ok`、`timed_out`、`unfinished`、`jobs`、`summary`）。`Ctrl-C` 仅退出本地等待，不会取消远端任务。`--timeout` 支持纯整数秒（如 `120`）或带单位时长（`ms`/`s`/`m`/`h`，如 `500ms`、`30s`、`5m`、`1h`、`1m30s`），最大上限 `365d`（`31536000s`）。退出码固定为：`0`（全部任务为 `success`）、`1`（存在任意非成功终态如 `failed`/`cancelled`/`interrupted`）、`124`（等待超时，并在 stderr 列出未完成任务 ID；加 `--json` 时仍向 stdout 输出完整状态汇总 JSON）、`2`（参数错误、未知任务 ID、认证失败或服务端查询错误，此时 stdout 为空）。
 
+等待时限覆盖首次查询、后续轮询请求和轮询间隔。超时时，`jobs` 保留截止前取得的最新状态，`unfinished` 包含全部未完成 ID（包括尚未取得状态的任务），`summary.total` 统计去重后的所有任务。超时只结束本地等待，远端任务继续运行。`submit --wait` 在提交受理后开始计时，超时且尚未取得查询结果时，`--json` 输出提交回执并标记 `timed_out` 为 `true`。
+
 `download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256；加 `--json` 待全部产物校验落盘后一次性输出 `{"id", "output", "artifacts": [...]}`（每项含 `name`、`path`、`size`、`sha256` 等），若部分下载失败仅向 stderr 报错并以非零码退出，不会向 stdout 输出半截 JSON。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
 
 `submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `pkgbase`、`pkgname`、`source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。

@@ -573,13 +573,11 @@ struct WaitOutcome {
     timed_out: bool,
 }
 
+fn wait_job_is_terminal(job: &V) -> bool {
+    job["status"].as_str().is_some_and(is_terminal)
+}
+
 fn wait_jobs(client: &Client, ids: &[i64], timeout: Option<Duration>) -> Result<WaitOutcome> {
-    let mut unique_ids = Vec::with_capacity(ids.len());
-    for &id in ids {
-        if !unique_ids.contains(&id) {
-            unique_ids.push(id);
-        }
-    }
     let deadline = match timeout {
         Some(d) => Some(
             Instant::now()
@@ -588,53 +586,49 @@ fn wait_jobs(client: &Client, ids: &[i64], timeout: Option<Duration>) -> Result<
         ),
         None => None,
     };
-    let mut states: Vec<(i64, Option<V>)> = unique_ids.into_iter().map(|id| (id, None)).collect();
-    loop {
-        let mut pending = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut states: Vec<(i64, Option<V>)> = ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .map(|id| (id, None))
+        .collect();
+    'poll: while deadline.is_none_or(|deadline| Instant::now() < deadline) {
+        let mut pending = false;
         for (id, slot) in &mut states {
-            let done = slot
-                .as_ref()
-                .and_then(|j| j["status"].as_str())
-                .is_some_and(is_terminal);
-            if done {
+            if slot.as_ref().is_some_and(wait_job_is_terminal) {
                 continue;
             }
-            let job = client
-                .status(*id)
-                .map_err(|e| exit_error(2, format!("querying job {id}: {e:#}")))?;
-            let terminal = job["status"].as_str().is_some_and(is_terminal);
+            let response = client.status_with_deadline(*id, deadline);
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break 'poll;
+            }
+            let job = response.map_err(|e| exit_error(2, format!("querying job {id}: {e:#}")))?;
+            pending |= !wait_job_is_terminal(&job);
             *slot = Some(job);
-            if !terminal {
-                pending.push(*id);
-            }
         }
-        if pending.is_empty() {
-            return Ok(WaitOutcome {
-                jobs: states
-                    .into_iter()
-                    .map(|(_, job)| job.expect("all jobs fetched"))
-                    .collect(),
-                unfinished: Vec::new(),
-                timed_out: false,
-            });
+        if !pending {
+            break;
         }
-        if let Some(deadline) = deadline {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(WaitOutcome {
-                    jobs: states
-                        .into_iter()
-                        .map(|(_, job)| job.expect("all jobs fetched"))
-                        .collect(),
-                    unfinished: pending,
-                    timed_out: true,
-                });
-            }
-            thread::sleep(Duration::from_millis(300).min(deadline.saturating_duration_since(now)));
-        } else {
-            thread::sleep(Duration::from_millis(300));
-        }
+        let interval = Duration::from_millis(300);
+        let delay = deadline.map_or(interval, |deadline| {
+            interval.min(deadline.saturating_duration_since(Instant::now()))
+        });
+        thread::sleep(delay);
     }
+    let mut jobs = Vec::new();
+    let mut unfinished = Vec::new();
+    for (id, job) in states {
+        if !job.as_ref().is_some_and(wait_job_is_terminal) {
+            unfinished.push(id);
+        }
+        jobs.extend(job);
+    }
+    Ok(WaitOutcome {
+        jobs,
+        timed_out: !unfinished.is_empty(),
+        unfinished,
+    })
 }
 
 fn enrich_wait_job(mut job: V) -> V {
@@ -658,7 +652,7 @@ fn build_wait_payload(outcome: WaitOutcome) -> (V, bool) {
     let mut failed = 0usize;
     let mut cancelled = 0usize;
     let mut interrupted = 0usize;
-    let mut pending = 0usize;
+    let pending = outcome.unfinished.len();
     let enriched: Vec<V> = outcome
         .jobs
         .into_iter()
@@ -668,12 +662,12 @@ fn build_wait_payload(outcome: WaitOutcome) -> (V, bool) {
                 Some("failed") => failed += 1,
                 Some("cancelled") => cancelled += 1,
                 Some("interrupted") => interrupted += 1,
-                _ => pending += 1,
+                _ => {}
             }
             enrich_wait_job(job)
         })
         .collect();
-    let total = enriched.len();
+    let total = succeeded + failed + cancelled + interrupted + pending;
     let ok = !outcome.timed_out && succeeded == total;
     let payload = json!({
         "ok": ok,
@@ -873,69 +867,7 @@ fn finish_submit(
         .filter(|i| *i > 0)
         .context("builder did not return a job ID")?;
     let url = accepted["url"].as_str().unwrap_or("").to_owned();
-    if wait {
-        let outcome = wait_jobs(client, &[id], wait_timeout)?;
-        let timed_out = outcome.timed_out;
-        let unfinished = outcome.unfinished.clone();
-        if timed_out {
-            if as_json {
-                let mut job = enrich_wait_job(
-                    outcome
-                        .jobs
-                        .into_iter()
-                        .next()
-                        .context("missing waited job")?,
-                );
-                if let Some(obj) = job.as_object_mut() {
-                    if !url.is_empty() && !obj.contains_key("url") {
-                        obj.insert("url".into(), json!(url));
-                    }
-                    obj.insert("timed_out".into(), json!(true));
-                }
-                let mut stdout = std::io::stdout().lock();
-                serde_json::to_writer_pretty(&mut stdout, &job)?;
-                writeln!(stdout)?;
-            }
-            return Err(exit_error(
-                124,
-                format!(
-                    "timed out waiting for unfinished job(s): {}",
-                    format_id_list(&unfinished)
-                ),
-            ));
-        }
-        let job = outcome
-            .jobs
-            .into_iter()
-            .next()
-            .context("missing waited job")?;
-        let ok = job["status"] == "success";
-        if as_json {
-            let mut job = enrich_wait_job(job);
-            if let Some(obj) = job.as_object_mut()
-                && !url.is_empty()
-                && !obj.contains_key("url")
-            {
-                obj.insert("url".into(), json!(url));
-            }
-            let mut stdout = std::io::stdout().lock();
-            serde_json::to_writer_pretty(&mut stdout, &job)?;
-            writeln!(stdout)?;
-        } else {
-            let (payload, _) = build_wait_payload(WaitOutcome {
-                jobs: vec![job],
-                unfinished: Vec::new(),
-                timed_out: false,
-            });
-            View::Wait.print(payload, false)?;
-        }
-        return Ok(if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
-        });
-    }
-    if as_json {
+    let submitted_job = || {
         let name_val = match accepted.get("name") {
             Some(v) => v.clone(),
             None => name.map_or(V::Null, |value| json!(value)),
@@ -944,7 +876,7 @@ fn finish_submit(
             Some(v) if v.is_array() => v.clone(),
             _ => json!(tags),
         };
-        let payload = json!({
+        json!({
             "id": id,
             "arch": accepted["arch"].as_str().unwrap_or(arch),
             "kind": accepted["kind"].as_str().unwrap_or(kind),
@@ -952,9 +884,55 @@ fn finish_submit(
             "url": url,
             "name": name_val,
             "tags": tags_val,
+        })
+    };
+    if wait {
+        let WaitOutcome {
+            jobs,
+            unfinished,
+            timed_out,
+        } = wait_jobs(client, &[id], wait_timeout)?;
+        let job = jobs.into_iter().next().unwrap_or_else(submitted_job);
+        let ok = job["status"] == "success";
+        if as_json {
+            let mut job = enrich_wait_job(job);
+            if let Some(obj) = job.as_object_mut() {
+                if !url.is_empty() && !obj.contains_key("url") {
+                    obj.insert("url".into(), json!(url));
+                }
+                if timed_out {
+                    obj.insert("timed_out".into(), json!(true));
+                }
+            }
+            let mut stdout = std::io::stdout().lock();
+            serde_json::to_writer_pretty(&mut stdout, &job)?;
+            writeln!(stdout)?;
+        } else if !timed_out {
+            let (payload, _) = build_wait_payload(WaitOutcome {
+                jobs: vec![job],
+                unfinished: Vec::new(),
+                timed_out: false,
+            });
+            View::Wait.print(payload, false)?;
+        }
+        if timed_out {
+            return Err(exit_error(
+                124,
+                format!(
+                    "timed out waiting for unfinished job(s): {}",
+                    format_id_list(&unfinished)
+                ),
+            ));
+        }
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
         });
+    }
+    if as_json {
         let mut stdout = std::io::stdout().lock();
-        serde_json::to_writer_pretty(&mut stdout, &payload)?;
+        serde_json::to_writer_pretty(&mut stdout, &submitted_job())?;
         writeln!(stdout)?;
     } else {
         println!("{id}");

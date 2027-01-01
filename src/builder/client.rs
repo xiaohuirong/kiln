@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Client {
@@ -28,17 +29,12 @@ impl Client {
         &self,
         method: &str,
         route: &str,
-        body: Option<&Path>,
+        body: Option<(&Path, &str)>,
         output: &Path,
-        content: &str,
         extra_headers: &[(&str, &str)],
+        deadline: Option<Instant>,
     ) -> Result<u16> {
         let output = output.canonicalize()?;
-        let timeout = if route.starts_with("/api/v1/blobs") || route.contains("/artifacts/") {
-            "1800"
-        } else {
-            "25"
-        };
         let mut curl = Command::new("curl");
         curl.args([
             "--disable",
@@ -47,8 +43,6 @@ impl Client {
             "--show-error",
             "--connect-timeout",
             "10",
-            "--max-time",
-            timeout,
             "--proto",
             "=http,https",
             "--config",
@@ -67,12 +61,30 @@ impl Client {
         for (name, val) in extra_headers {
             curl.args(["--header", &format!("{name}: {val}")]);
         }
-        if let Some(input) = body {
+        if let Some((input, content)) = body {
             let absolute = input.canonicalize()?;
             let name = absolute.to_str().context("upload path must be UTF-8")?;
             curl.args(["--header", content, "--data-binary", &format!("@{name}")]);
         }
+        let timeout_secs = if route.starts_with("/api/v1/blobs") || route.contains("/artifacts/") {
+            1800
+        } else {
+            25
+        };
+        let timeout = if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "builder HTTP request deadline elapsed"
+            );
+            // Curl accepts milliseconds, and a zero timeout disables its limit.
+            let millis = (remaining.as_millis() + 1).min(timeout_secs * 1000);
+            format!("{}.{:03}", millis / 1000, millis % 1000)
+        } else {
+            timeout_secs.to_string()
+        };
         let mut child = curl
+            .args(["--max-time", &timeout])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -83,6 +95,10 @@ impl Client {
             self.key
         );
         let result = child.wait_with_output()?;
+        ensure!(
+            deadline.is_none_or(|deadline| Instant::now() < deadline),
+            "builder HTTP request deadline elapsed"
+        );
         write?;
         ensure!(
             result.status.success(),
@@ -96,12 +112,12 @@ impl Client {
         &self,
         method: &str,
         route: &str,
-        body: Option<&Path>,
-        content: &str,
+        body: Option<(&Path, &str)>,
         extra_headers: &[(&str, &str)],
+        deadline: Option<Instant>,
     ) -> Result<(u16, V)> {
         let (tmp, _) = Temporary::new(&std::env::temp_dir())?;
-        let status = self.request(method, route, body, &tmp.0, content, extra_headers)?;
+        let status = self.request(method, route, body, &tmp.0, extra_headers, deadline)?;
         let mut bytes = Vec::new();
         fs::File::open(&tmp.0)?
             .take(8 * MIB + 1)
@@ -116,11 +132,11 @@ impl Client {
         &self,
         method: &str,
         route: &str,
-        body: Option<&Path>,
-        content: &str,
+        body: Option<(&Path, &str)>,
         extra_headers: &[(&str, &str)],
+        deadline: Option<Instant>,
     ) -> Result<V> {
-        let (status, response) = self.data_raw(method, route, body, content, extra_headers)?;
+        let (status, response) = self.data_raw(method, route, body, extra_headers, deadline)?;
         ensure!(
             (200..300).contains(&status),
             "builder HTTP {status}: {}",
@@ -132,7 +148,7 @@ impl Client {
     }
 
     pub fn get(&self, route: &str) -> Result<V> {
-        self.data("GET", route, None, "", &[])
+        self.data("GET", route, None, &[], None)
     }
 
     pub fn post(&self, route: &str, body: &V) -> Result<V> {
@@ -141,9 +157,9 @@ impl Client {
         self.data(
             "POST",
             route,
-            Some(&tmp.0),
-            "Content-Type: application/json",
+            Some((&tmp.0, "Content-Type: application/json")),
             &[],
+            None,
         )
     }
 
@@ -153,9 +169,9 @@ impl Client {
         self.data_raw(
             "POST",
             route,
-            Some(&tmp.0),
-            "Content-Type: application/json",
+            Some((&tmp.0, "Content-Type: application/json")),
             &[],
+            None,
         )
     }
 
@@ -172,9 +188,9 @@ impl Client {
         let res = self.data(
             "POST",
             "/api/v1/blobs",
-            Some(file),
-            "Content-Type: application/octet-stream",
+            Some((file, "Content-Type: application/octet-stream")),
             &[],
+            None,
         )?;
         let hash = res["sha256"]
             .as_str()
@@ -189,7 +205,7 @@ impl Client {
         fs::create_dir_all(dir)?;
         let (tmp, _) = Temporary::new(dir)?;
         let route = format!("/api/v1/blobs/{sha}");
-        let status = self.request("GET", &route, None, &tmp.0, "", &[])?;
+        let status = self.request("GET", &route, None, &tmp.0, &[], None)?;
         ensure!(status == 200, "blob download failed (HTTP {status})");
         ensure!(build::checksum(&tmp.0)? == sha, "blob checksum mismatch");
         if target.exists() {
@@ -206,9 +222,9 @@ impl Client {
         self.data(
             "POST",
             &format!("/api/v1/jobs/{job_id}/log/append"),
-            Some(&tmp.0),
-            "Content-Type: application/octet-stream",
+            Some((&tmp.0, "Content-Type: application/octet-stream")),
             &[("X-Worker-Id", worker_id)],
+            None,
         )
     }
 
@@ -226,9 +242,9 @@ impl Client {
         self.data(
             "POST",
             &format!("/api/v1/jobs/{job_id}/artifacts/upload/{name}"),
-            Some(file),
-            "Content-Type: application/octet-stream",
+            Some((file, "Content-Type: application/octet-stream")),
             &[("X-Worker-Id", worker_id)],
+            None,
         )
     }
 
@@ -301,7 +317,11 @@ impl Client {
     }
 
     pub fn status(&self, id: i64) -> Result<V> {
-        self.get(&format!("/api/v1/jobs/{id}"))
+        self.status_with_deadline(id, None)
+    }
+
+    pub fn status_with_deadline(&self, id: i64, deadline: Option<Instant>) -> Result<V> {
+        self.data("GET", &format!("/api/v1/jobs/{id}"), None, &[], deadline)
     }
 
     pub fn diagnose(&self, id: i64) -> Result<V> {
@@ -388,7 +408,7 @@ impl Client {
         }
         let (tmp, _) = Temporary::new(directory)?;
         let route = format!("/api/v1/jobs/{id}/artifacts/{name}");
-        let status = self.request("GET", &route, None, &tmp.0, "", &[])?;
+        let status = self.request("GET", &route, None, &tmp.0, &[], None)?;
         ensure!(status == 200, "artifact download failed (HTTP {status})");
         ensure!(
             tmp.0.metadata()?.len() == length && build::checksum(&tmp.0)? == hash,
