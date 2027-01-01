@@ -553,6 +553,8 @@ heartbeat_seconds = 2
         assert "image" in workers_map["img-kvm-01"]["kinds"]
 
         # Submit a multi-kind VM image job (qcow2 + iso) via kilnc!
+        # Also verify --tag is strictly isolated from --label worker routing:
+        # 'unmatched-display-tag' is NOT a worker label, yet img-kvm-01 must still claim this job.
         job_dir = root / "img-recipe"
         job_dir.mkdir()
         (job_dir / "image.conf").write_text("PROFILE=cloud\n")
@@ -568,6 +570,12 @@ heartbeat_seconds = 2
                 "x86_64",
                 "--label",
                 "kvm",
+                "--tag",
+                "release",
+                "--tag",
+                "unmatched-display-tag",
+                "--tag",
+                "release",
                 "--pkgbuild",
                 str(job_dir),
                 "--file",
@@ -588,7 +596,72 @@ heartbeat_seconds = 2
         )
         assert st["status"] == "success" and st["worker"] == "img-kvm-01", st
         assert st["kind"] == "image"
+        assert st["name"] is None, st
+        assert st["labels"] == ["kvm"], st
+        assert st["tags"] == ["release", "unmatched-display-tag"], st
+        img_status_txt = subprocess.check_output(
+            [kilnc, "-c", client_cfg, "status", img_job], text=True
+        )
+        assert any(line.startswith("Name") and line.endswith("  -") for line in img_status_txt.splitlines()), img_status_txt
+        assert "release, unmatched-display-tag" in img_status_txt, img_status_txt
+        assert "Hidden (use --verbose)" in img_status_txt and "token=" not in img_status_txt, img_status_txt
+        img_verbose_txt = subprocess.check_output(
+            [kilnc, "-c", client_cfg, "status", img_job, "--verbose"], text=True
+        )
+        filtered_img = json.loads(
+            subprocess.check_output(
+                [
+                    kilnc,
+                    "-c",
+                    client_cfg,
+                    "--json",
+                    "list",
+                    "--status",
+                    "success",
+                    "--arch",
+                    "x86_64",
+                    "--tag",
+                    "unmatched-display-tag",
+                    "--limit",
+                    "5",
+                ],
+                text=True,
+            )
+        )
+        assert [j["id"] for j in filtered_img["jobs"]] == [int(img_job)], filtered_img
+
+        # By contrast, passing the same value via --label MUST block matching against img-kvm-01.
+        unmatched_label_job = subprocess.check_output(
+            [
+                kilnc,
+                "-c",
+                client_cfg,
+                "submit",
+                "--kind",
+                "image",
+                "--arch",
+                "x86_64",
+                "--label",
+                "unmatched-display-tag",
+                "--pkgbuild",
+                str(job_dir),
+                "--file",
+                "image.conf",
+            ],
+            text=True,
+            timeout=15,
+        ).strip()
+        time.sleep(1.5)
+        unmatched_st = json.loads(
+            subprocess.check_output(
+                [kilnc, "-c", client_cfg, "--json", "status", unmatched_label_job], text=True
+            )
+        )
+        assert unmatched_st["status"] == "queued" and unmatched_st["worker"] is None, unmatched_st
+        subprocess.run([kilnc, "-c", client_cfg, "cancel", unmatched_label_job], check=True)
+
         arts = {a["name"]: a for a in st["artifacts"]}
+        assert arts["arch-cloud.qcow2"]["url"] in img_verbose_txt, img_verbose_txt
         assert "arch-cloud.qcow2" in arts and arts["arch-cloud.qcow2"]["media_type"] == "application/x-qemu-disk"
         assert "arch-live.iso" in arts and arts["arch-live.iso"]["media_type"] == "application/x-iso9660-image"
 
@@ -630,10 +703,14 @@ heartbeat_seconds = 2
                 "submit",
                 "--kind",
                 "custom",
+                "--name",
+                "custom-fail-job",
                 "--arch",
                 "aarch64",
                 "--label",
                 "native",
+                "--tag",
+                "stage=ci",
                 "--pkgbuild",
                 str(custom_dir),
                 "--entrypoint",
@@ -649,6 +726,7 @@ heartbeat_seconds = 2
             )
         )
         assert bdiag["status"] == "failed"
+        assert bdiag["job"]["name"] == "custom-fail-job" and bdiag["job"]["tags"] == ["stage=ci"], bdiag
         assert bdiag["analysis"]["category"] == "COMPILE_ERROR", bdiag
         assert bdiag["analysis"]["stage"] == "build", bdiag
         assert bdiag["analysis"]["failed_files"] == ["CMakeLists.txt"], bdiag

@@ -1,9 +1,17 @@
 use super::*;
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ListFilters {
+    pub status: Option<String>,
+    pub arch: Option<String>,
+    pub tags: Vec<String>,
+    pub limit: Option<u64>,
+}
+
 pub(super) enum View {
     Health,
     Workers,
-    List,
+    List(ListFilters),
     Job { show_download_urls: bool },
     Diagnosis,
     Gc,
@@ -27,7 +35,7 @@ impl View {
                 &[[cell(&data["status"]), cell(&data["api_version"])]],
             )?,
             Self::Workers => workers(out, data)?,
-            Self::List => jobs(out, data)?,
+            Self::List(filters) => jobs(out, data, &filters)?,
             Self::Job { show_download_urls } => job(out, data, show_download_urls)?,
             Self::Diagnosis => diagnosis_view(out, data)?,
             Self::Gc => gc_view(out, data)?,
@@ -208,7 +216,7 @@ fn workers(out: &mut impl Write, data: &V) -> Result<()> {
     Ok(())
 }
 
-fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
+fn jobs(out: &mut impl Write, data: &V, filters: &ListFilters) -> Result<()> {
     let jobs = data["jobs"].as_array().context("missing job list")?;
     if jobs.is_empty() {
         writeln!(out, "No jobs.")?;
@@ -221,10 +229,12 @@ fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
             let kind = job["kind"].as_str().unwrap_or("arch-pkg").to_owned();
             [
                 cell(&job["id"]),
+                cell(&job["name"]),
                 cell(&job["status"]),
                 kind,
                 cell(&job["arch"]),
                 cell(&job["worker"]),
+                list_cell(&job["tags"]),
                 age(job, now),
                 elapsed(job, now),
             ]
@@ -232,11 +242,31 @@ fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
         .collect::<Vec<_>>();
     table(
         out,
-        ["ID", "STATUS", "KIND", "ARCH", "WORKER", "AGE", "DURATION"],
+        [
+            "ID", "NAME", "STATUS", "KIND", "ARCH", "WORKER", "TAGS", "AGE", "DURATION",
+        ],
         &rows,
     )?;
     if let Some(before) = data["next_before"].as_u64() {
-        writeln!(out, "\nNext page: kilnc list --before {before}")?;
+        let mut cmd = String::from("kilnc list");
+        if let Some(status) = &filters.status {
+            cmd.push_str(&format!(" --status {status}"));
+        }
+        if let Some(arch) = &filters.arch {
+            cmd.push_str(&format!(" --arch {arch}"));
+        }
+        for tag in &filters.tags {
+            if tag.starts_with('-') {
+                cmd.push_str(&format!(" --tag={tag}"));
+            } else {
+                cmd.push_str(&format!(" --tag {tag}"));
+            }
+        }
+        if let Some(limit) = filters.limit {
+            cmd.push_str(&format!(" --limit {limit}"));
+        }
+        cmd.push_str(&format!(" --before {before}"));
+        writeln!(out, "\nNext page: {cmd}")?;
     }
     Ok(())
 }
@@ -246,11 +276,13 @@ fn job(out: &mut impl Write, job: &V, show_download_urls: bool) -> Result<()> {
     let kind = job["kind"].as_str().unwrap_or("arch-pkg").to_owned();
     let mut rows = vec![
         ["ID".into(), cell(&job["id"])],
+        ["Name".into(), cell(&job["name"])],
         ["Status".into(), cell(&job["status"])],
         ["Kind".into(), kind],
         ["Architecture".into(), cell(&job["arch"])],
         ["Profile".into(), cell(&job["profile"])],
         ["Worker".into(), cell(&job["worker"])],
+        ["Tags".into(), list_cell(&job["tags"])],
         ["Age".into(), age(job, now)],
         ["Duration".into(), elapsed(job, now)],
     ];
@@ -385,15 +417,81 @@ mod tests {
     #[test]
     fn lists_jobs_with_elapsed_time_and_a_page_cursor() -> Result<()> {
         let age = now();
-        let data = json!({"jobs":[{"id":42,"arch":"aarch64","status":"success","worker":"qemu",
-            "created":age-200,"started":age-130,"finished":age-5}],"next_before":42});
+        let data = json!({"jobs":[
+            {"id":42,"name":"linux-zen","arch":"aarch64","status":"success","worker":"qemu",
+             "tags":["release","arm"],"created":age-200,"started":age-130,"finished":age-5},
+            {"id":41,"name":null,"arch":"x86_64","status":"failed","worker":"native",
+             "tags":[],"created":age-300,"started":age-290,"finished":age-280}
+        ],"next_before":41});
         let mut out = Vec::new();
-        jobs(&mut out, &data)?;
+        jobs(&mut out, &data, &ListFilters::default())?;
         let output = String::from_utf8(out)?;
-        assert!(output.starts_with("ID  STATUS"));
+        assert!(output.starts_with("ID  NAME"));
+        assert!(output.contains("TAGS"));
+        assert!(output.contains("linux-zen"));
+        assert!(output.contains("release, arm"));
         assert!(output.contains("aarch64  qemu"));
         assert!(output.contains("2m 5s"));
-        assert!(output.contains("kilnc list --before 42"));
+        assert!(output.contains("kilnc list --before 41"));
+        let legacy_line = output
+            .lines()
+            .find(|line| line.starts_with("41 "))
+            .context("missing legacy row")?;
+        assert!(legacy_line.contains("41  - "));
+        assert!(legacy_line.contains("native  - "));
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_list_filters_in_next_page_hint_and_renders_status_name_and_tags() -> Result<()> {
+        let age = now();
+        let data = json!({"jobs":[
+            {"id":10,"name":"demo","arch":"x86_64","status":"running","worker":"native",
+             "tags":["nightly","ci"],"created":age-10,"started":age-5}
+        ],"next_before":10});
+        let filters = ListFilters {
+            status: Some("running".into()),
+            arch: Some("x86_64".into()),
+            tags: vec!["nightly".into()],
+            limit: Some(1),
+        };
+        let mut out = Vec::new();
+        jobs(&mut out, &data, &filters)?;
+        let list_text = String::from_utf8(out)?;
+        assert!(
+            list_text.contains(
+                "Next page: kilnc list --status running --arch x86_64 --tag nightly --limit 1 --before 10"
+            )
+        );
+
+        let mut status_out = Vec::new();
+        View::Job {
+            show_download_urls: false,
+        }
+        .write(&mut status_out, &data["jobs"][0], false)?;
+        let status_text = String::from_utf8(status_out)?;
+        assert!(status_text.contains("Name"));
+        assert!(status_text.contains("demo"));
+        assert!(status_text.contains("Tags"));
+        assert!(status_text.contains("nightly, ci"));
+
+        let legacy_job = json!({"id":5,"arch":"x86_64","status":"failed","artifacts":[]});
+        let mut legacy_out = Vec::new();
+        View::Job {
+            show_download_urls: false,
+        }
+        .write(&mut legacy_out, &legacy_job, false)?;
+        let legacy_text = String::from_utf8(legacy_out)?;
+        assert!(
+            legacy_text
+                .lines()
+                .any(|line| line.starts_with("Name") && line.ends_with("  -"))
+        );
+        assert!(
+            legacy_text
+                .lines()
+                .any(|line| line.starts_with("Tags") && line.ends_with("  -"))
+        );
         Ok(())
     }
 
