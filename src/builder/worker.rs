@@ -474,7 +474,13 @@ fn transfer(
         });
         let result = (|| -> Result<()> {
             loop {
-                let message = remote::read(&mut stream)?;
+                let message = remote::read(&mut stream).map_err(|error| {
+                    if error.is::<std::io::Error>() {
+                        error.context("read Worker socket frame")
+                    } else {
+                        error
+                    }
+                })?;
                 if let Some(line) = message["log"].as_str() {
                     (&*log).write_all(line.as_bytes())?;
                 } else if message["ready"] == true {

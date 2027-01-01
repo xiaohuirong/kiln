@@ -67,10 +67,7 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
     let missing_deps = extract_missing_deps(&lines);
     let failed_files = extract_failed_files(&lines);
     let combined_lower = format!("{}\n{}", error, clean).to_ascii_lowercase();
-    let compiler_error = lines
-        .iter()
-        .enumerate()
-        .find(|(_, line)| is_compiler_error(line));
+    let compiler_error = find_compiler_error(&lines);
 
     let (category, summary, actions) = classify(
         status,
@@ -79,16 +76,16 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
         stage,
         &missing_deps,
         &failed_files,
-        compiler_error.map(|(_, line)| line.trim()),
+        compiler_error.as_ref(),
     );
 
-    let excerpt = extract_error_excerpt(
-        &lines,
-        error,
-        compiler_error
-            .filter(|_| category == "COMPILE_ERROR")
-            .map(|(idx, _)| idx),
-    );
+    let excerpt = match (category, compiler_error) {
+        ("COMPILE_ERROR", Some(CompilerError::CmakePolicy(block))) => block.join("\n"),
+        ("COMPILE_ERROR", Some(CompilerError::Other { index, .. })) => {
+            extract_error_excerpt(&lines, error, Some(index))
+        }
+        _ => extract_error_excerpt(&lines, error, None),
+    };
 
     json!({
         "code": legacy_code,
@@ -268,15 +265,79 @@ fn is_compiler_error(line: &str) -> bool {
         })
 }
 
-fn is_transport_error(line: &str) -> bool {
+enum CompilerError<'a> {
+    CmakePolicy(&'a [&'a str]),
+    Other { index: usize, line: &'a str },
+}
+
+fn find_compiler_error<'a>(lines: &'a [&'a str]) -> Option<CompilerError<'a>> {
+    for (end, line) in lines.iter().enumerate().rev() {
+        if !line
+            .to_ascii_lowercase()
+            .contains("-dcmake_policy_version_minimum=")
+        {
+            continue;
+        }
+        let mut version_hint = None;
+        for (start, line) in lines[..end].iter().enumerate().rev().take(19) {
+            let line = line.trim_start();
+            if line.starts_with("CMake Error") {
+                return Some(CompilerError::CmakePolicy(&lines[start..=end]));
+            }
+            if is_error_signal(line) || line.starts_with("==>") || line.starts_with("-- ") {
+                break;
+            }
+            if line.starts_with("Update the VERSION argument") {
+                version_hint = Some(start);
+            }
+        }
+        if let Some(start) = version_hint {
+            return Some(CompilerError::CmakePolicy(&lines[start..=end]));
+        }
+    }
+    lines.iter().enumerate().find_map(|(index, line)| {
+        is_compiler_error(line).then(|| CompilerError::Other {
+            index,
+            line: line.trim(),
+        })
+    })
+}
+
+fn transport_message(line: &str) -> &str {
     let line = line.trim();
-    let line = line.strip_prefix("error: ").unwrap_or(line);
-    line == "connect worker socket"
+    let line = line.strip_prefix("==> ").unwrap_or(line);
+    line.strip_prefix("error: ").unwrap_or(line)
+}
+
+fn is_worker_transport_error(line: &str) -> bool {
+    let line = transport_message(line);
+    matches!(line, "connect worker socket" | "worker unavailable")
         || line.starts_with("connect worker socket:")
-        || line.starts_with("ssh: connect to host ")
+        || line.starts_with("read worker socket frame:")
+}
+
+fn is_ssh_auth_error(line: &str, ssh_exit: bool) -> bool {
+    let Some((target, methods)) = line.split_once("permission denied (") else {
+        return false;
+    };
+    let Some((methods, _)) = methods.split_once(')') else {
+        return false;
+    };
+    let target = target.trim_end_matches(": ");
+    methods.split(',').any(|method| method == "publickey")
+        && (line.starts_with("ssh: ")
+            || ssh_exit
+                && (target.is_empty()
+                    || target.contains('@') && !target.contains(char::is_whitespace)))
+}
+
+fn is_ssh_transport_error(line: &str, ssh_exit: bool) -> bool {
+    let line = transport_message(line);
+    line.starts_with("ssh: connect to host ")
         || line.starts_with("ssh: could not resolve hostname ")
         || line.starts_with("kex_exchange_identification: connection closed")
         || line.starts_with("kex_exchange_identification: read: connection reset")
+        || is_ssh_auth_error(line, ssh_exit)
 }
 
 fn is_source_fetch_failure(lower: &str) -> bool {
@@ -297,7 +358,7 @@ fn classify(
     stage: Option<&str>,
     missing_deps: &[String],
     failed_files: &[String],
-    compiler_error: Option<&str>,
+    compiler_error: Option<&CompilerError<'_>>,
 ) -> (&'static str, String, Vec<String>) {
     if status == "skipped" {
         return (
@@ -357,12 +418,19 @@ fn classify(
         );
     }
     let source_fetch_failed = is_source_fetch_failure(lower);
+    let error_lower = error.to_ascii_lowercase();
+    let ssh_exit = error_lower
+        .split(": ")
+        .any(|cause| cause == "ssh transport exited with status 255");
     // A remote process can also exit with 255. Require a connection diagnostic.
-    if compiler_error.is_none()
-        && missing_deps.is_empty()
-        && !source_fetch_failed
-        && !lower.contains("==> error: a failure occurred in ")
-        && lower.lines().any(is_transport_error)
+    if is_worker_transport_error(&error_lower)
+        || (compiler_error.is_none()
+            && missing_deps.is_empty()
+            && !source_fetch_failed
+            && !lower.contains("==> error: a failure occurred in ")
+            && lower.lines().any(|line| {
+                is_worker_transport_error(line) || is_ssh_transport_error(line, ssh_exit)
+            }))
     {
         return (
             "TRANSPORT_ERROR",
@@ -501,19 +569,21 @@ fn classify(
             vec!["Verify install paths and $pkgdir layout in package()".into()],
         );
     }
-    if lower.contains("-dcmake_policy_version_minimum=")
-        && (lower.contains("cmake error") || lower.contains("update the version argument"))
-    {
+    if matches!(compiler_error, Some(CompilerError::CmakePolicy(_))) {
         return (
             "COMPILE_ERROR",
             "CMake configuration failed because the project requests an unsupported policy version".into(),
             vec!["Update cmake_minimum_required() in the project or pass the CMAKE_POLICY_VERSION_MINIMUM value shown in the build log".into()],
         );
     }
-    if stage == Some("build") || compiler_error.is_some() {
+    let compiler_line = match compiler_error {
+        Some(CompilerError::Other { line, .. }) => Some(*line),
+        _ => None,
+    };
+    if stage == Some("build") || compiler_line.is_some() {
         return (
             "COMPILE_ERROR",
-            compiler_error.unwrap_or("Compilation failed during build()").into(),
+            compiler_line.unwrap_or("Compilation failed during build()").into(),
             vec![
                 "Review the compiler/linker diagnostics in error_excerpt".into(),
                 "Check toolchain version compatibility, missing headers, or build flags in PKGBUILD".into(),
@@ -552,6 +622,8 @@ fn is_error_signal(line: &str) -> bool {
         || lower.contains("hunk #")
         || lower.contains("failure while downloading")
         || lower.contains("command failed:")
+        || is_worker_transport_error(&lower)
+        || is_ssh_transport_error(&lower, true)
 }
 
 fn extract_error_excerpt(lines: &[&str], error: &str, compiler_error: Option<usize>) -> String {
@@ -685,6 +757,80 @@ mod tests {
             "SSH transport exited with status 255",
         ] {
             assert_eq!(analyze("failed", error, "")["category"], "BUILD_FAILED");
+        }
+    }
+
+    #[test]
+    fn diagnoses_worker_unavailability_and_supported_ssh_auth_failure() {
+        let build = "==> [kiln:stage=build]";
+        let ssh_exit =
+            "build demo: SSH transport exited with status 255: command failed: exit status: 255";
+        let auth = "builder@worker.example.invalid: Permission denied (publickey).";
+        for (error, log) in [
+            ("worker unavailable", build.to_owned()),
+            (
+                "worker failed",
+                format!("{build}\nError: worker unavailable"),
+            ),
+            (ssh_exit, format!("{build}\n{auth}")),
+            ("worker failed", format!("{build}\nssh: {auth}")),
+        ] {
+            assert_eq!(
+                analyze("failed", error, &log)["category"],
+                "TRANSPORT_ERROR",
+                "{error}: {log}"
+            );
+        }
+        for (error, log) in [
+            ("worker failed exit status: 1", format!("{build}\n{auth}")),
+            (ssh_exit, build.to_owned()),
+            (
+                "worker failed: local input unavailable",
+                format!("{build}\nworker unavailable for a feature probe"),
+            ),
+        ] {
+            assert_eq!(
+                analyze("failed", error, &log)["category"],
+                "COMPILE_ERROR",
+                "{error}: {log}"
+            );
+        }
+        let upstream =
+            format!("{build}\nssh: {auth}\nfatal: Could not read from remote repository.");
+        assert_eq!(
+            analyze("failed", "worker failed", &upstream)["category"],
+            "SOURCE_FETCH_FAILED"
+        );
+    }
+
+    #[test]
+    fn excerpt_selects_cmake_policy_error_after_a_recovered_probe() {
+        for intervening_lines in [2, 24] {
+            let log = format!(
+                concat!(
+                    "==> Starting build()...\n",
+                    "probe.c:2:1: fatal error: probe-only.h: No such file or directory\n",
+                    "{}",
+                    "CMake Error at CMakeLists.txt:2 (cmake_minimum_required):\n",
+                    "  Compatibility with CMake < 3.5 has been removed from CMake.\n\n",
+                    "  Update the VERSION argument <min> value.\n\n",
+                    "  Or, add -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to try configuring anyway.\n",
+                    "==> ERROR: A failure occurred in build().\n",
+                ),
+                "-- Trying fallback configuration\n".repeat(intervening_lines)
+            );
+            let result = analyze("failed", "worker failed exit status: 1", &log);
+            assert_eq!(result["category"], "COMPILE_ERROR");
+            assert!(
+                result["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("CMake configuration failed")
+            );
+            let excerpt = result["error_excerpt"].as_str().unwrap();
+            assert!(excerpt.contains("CMakeLists.txt:2"));
+            assert!(excerpt.contains("-DCMAKE_POLICY_VERSION_MINIMUM=3.5"));
+            assert!(!excerpt.contains("probe-only.h"));
         }
     }
 

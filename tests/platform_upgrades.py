@@ -611,6 +611,8 @@ heartbeat_seconds = 2
         fail_script.write_text(
             "#!/bin/sh\ncat <<'LOG'\n"
             "==> Starting build()...\n"
+            "configure-probe.c:12:4: fatal error: probe-only.h: No such file or directory\n"
+            + "-- Trying fallback configuration\n" * 24 +
             "patching file .clang-format\n"
             "CMake Error at CMakeLists.txt:2 (cmake_minimum_required):\n"
             "  Update the VERSION argument <min> value.\n"
@@ -649,9 +651,10 @@ heartbeat_seconds = 2
         assert bdiag["status"] == "failed"
         assert bdiag["analysis"]["category"] == "COMPILE_ERROR", bdiag
         assert bdiag["analysis"]["stage"] == "build", bdiag
-        assert bdiag["analysis"]["failed_files"] == ["CMakeLists.txt"], bdiag
+        assert bdiag["analysis"]["failed_files"] == ["CMakeLists.txt", "configure-probe.c"], bdiag
         assert "CMake configuration failed" in bdiag["analysis"]["summary"]
         assert "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" in bdiag["analysis"]["error_excerpt"]
+        assert "probe-only.h" not in bdiag["analysis"]["error_excerpt"]
 
         # Pause & resume remote worker
         http_req(f"{burl}/api/v1/workers/img-kvm-01/pause", api_key, body={}, expected=200)
