@@ -274,6 +274,9 @@ pub fn gc_builder_storage(
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let blobs_dir = storage.join("blobs");
     if blobs_dir.is_dir() {
+        // Serialize mtime checks and removal with publication and refresh of uploaded blobs.
+        let blob_dir = fs::File::open(&blobs_dir)?;
+        blob_dir.lock()?;
         for entry in entries(&blobs_dir)? {
             let Ok(name) = filename(&entry) else {
                 continue;

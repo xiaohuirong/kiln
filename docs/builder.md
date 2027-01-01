@@ -81,6 +81,7 @@ kilnc workers
 kilnc submit
 kilnc submit --json
 kilnc submit --wait --wait-timeout 10m
+kilnc submit --arch x86_64 --arch aarch64 --json
 kilnc submit --pkgbuild ./packages/demo --arch aarch64 \
   --name demo-rc --tag release --tag nightly \
   --file scripts/helper.sh \
@@ -110,6 +111,12 @@ kilnc gc --dry-run
 `status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token）。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。
 
 `submit` 在标准输出默认返回任务 ID；加 `--json` 返回 `{"id", "arch", "kind", "status", "url", "name", "tags"}` 结构化 JSON；加 `--wait` 可在提交后静默等待任务结束（可配合 `--wait-timeout <DURATION>`，退出码与 `wait` 保持一致；与 `--json` 组合时输出终态或超时快照任务 JSON）。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定构建超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。
+
+重复传入 `--arch` 会按参数顺序为各架构创建独立任务。每个 `--arch` 接受一个架构，重复架构和多架构搭配 `--profile` 会在上传前报错。在上传任何 Blob 前，客户端先检查全部架构的本地输入。客户端分别解析各架构的 `source_<arch>`，同一命令内按内容哈希复用 Blob。每个任务使用独立的幂等键，再次执行命令会创建新任务。多架构共用一份 `--dep` 列表，客户端会在 stderr 提醒确认依赖适用于所有目标。
+
+多架构文本输出每行是一个受理成功的任务，格式为 `<arch><TAB><id>`。加 `--json` 时，一旦开始提交，标准输出会收到一个完整的 `{"jobs":[...], "errors":[...]}` 对象。`jobs` 包含各架构的任务 ID、状态和回执信息，`errors` 各项含 `arch` 和 `error`。提交失败也会写入 stderr，已受理的任务继续执行，任一提交失败时退出码为 `1`。本地检查失败时标准输出为空。
+
+多架构 `--wait` 在所有提交尝试后轮询已受理的任务，共用一个 `--wait-timeout` 时限，即使部分提交失败也继续等待。文本模式仍输出受理任务 ID，等待失败写入 stderr。JSON 模式在等待结束后输出同一对象，更新 `jobs` 中的任务状态，并附加 `timed_out` 和 `unfinished` 字段。查询失败时附加 `wait_error` 并保留受理回执。查询失败退出码为 `2`，超时为 `124`，其他提交或构建失败为 `1`。
 
 `logs ID [--tail N] [-f|--follow]` 默认非阻塞读取任务日志末尾 `N` 行（默认 200 行，服务端单次尾读上限 1 MiB）并立即退出，无论任务处于运行中还是终态都不阻塞；支持 `--tail 0 -f` 从当前日志末尾开始跟随；加 `-f` / `--follow` 时先读取尾部快照并取得服务端返回的精确字节偏移 `next_offset`，再无缝续读至任务结束。`attach --offset 字节数` 从指定字节位置持续跟踪日志。
 
