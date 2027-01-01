@@ -8,6 +8,7 @@
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import socket
 import subprocess
@@ -131,7 +132,7 @@ publish = "manual"
     doc = subprocess.check_output([kiln, "doctor", kiln_cfg, "--json"], text=True)
     assert json.loads(doc)["ok"] is True
 
-    server = subprocess.Popen([kiln, "serve", kiln_cfg])
+    server = subprocess.Popen([kiln, "serve", kiln_cfg], env={**os.environ, "TZ": "Asia/Kathmandu"})
     try:
         admin_tok = await_until(
             lambda: (root / "kiln-state/token").read_text().strip()
@@ -363,6 +364,26 @@ publish = "manual"
             expected=200,
         )
         assert val_ok["ok"] is True and val_ok["parsed"]["workers"] == 3, val_ok
+        assert val_ok["schedule_preview"] is None, val_ok
+
+        validate = f"{base}/api/v1/settings/validate"
+        sparse = 'schedule = "0 7 29 2 *"\n' + orig_text
+        preview = http_req(validate, admin_tok, body={"text": sparse}, expected=200)
+        assert preview["text"] == sparse and preview["parsed"]["schedule"] == "0 7 29 2 *", preview
+        schedule = preview["schedule_preview"]
+        offset = timedelta(hours=5, minutes=45)
+        assert schedule["tz_offset_seconds"] == offset.total_seconds(), schedule
+        local_run = datetime.fromtimestamp(schedule["next_run"], timezone(offset))
+        assert (local_run.month, local_run.day, local_run.hour, local_run.minute) == (2, 29, 7, 0), schedule
+
+        no_run = http_req(validate, admin_tok, body={"patch": {"schedule": "0 0 31 2 *"}}, expected=200)
+        assert no_run["schedule_preview"] == {"next_run": None, "tz_offset_seconds": 20700}, no_run
+        no_cron = http_req(validate, admin_tok, body={"patch": {"schedule": None, "interval": 60}}, expected=200)
+        assert no_cron["schedule_preview"] is None, no_cron
+        invalid = http_req(validate, admin_tok, body={"patch": {"schedule": "0 25 * * *"}}, expected=400)
+        assert "invalid cron expression" in invalid["error"] and "schedule_preview" not in invalid, invalid
+        assert kiln_cfg.read_text() == orig_text
+
         saved = http_req(
             f"{base}/api/v1/settings",
             admin_tok,
