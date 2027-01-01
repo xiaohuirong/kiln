@@ -1091,7 +1091,7 @@ impl Service {
                 let (ids, next) = list_job_ids(&db, status, arch, &tags, before, limit)?;
                 let jobs = ids
                     .into_iter()
-                    .map(|id| self.job(id))
+                    .map(|id| self.read_job(id, false))
                     .collect::<ApiResult<Vec<_>>>()?;
                 json_response(200, json!({"jobs":jobs,"next_before":next}))
             }
@@ -1735,6 +1735,7 @@ impl Service {
                                 expected_version,
                                 &actual_sha,
                                 size,
+                                |message| self.append_job_log_note(job_id, message),
                             )?);
                         } else {
                             verified.push(json!({
@@ -1778,7 +1779,7 @@ impl Service {
                 worker_id
             ],
         )?;
-        Ok(json_response(200, self.job(job_id)?))
+        Ok(json_response(200, self.read_job(job_id, false)?))
     }
 
     fn diagnose_job(&self, id: i64) -> ApiResult<ResponseBox> {
@@ -1974,6 +1975,10 @@ impl Service {
     }
 
     fn job(&self, id: i64) -> ApiResult<V> {
+        self.read_job(id, true)
+    }
+
+    fn read_job(&self, id: i64, include_pkginfo: bool) -> ApiResult<V> {
         let db = self.db()?;
         let row = db
             .query_row(
@@ -2010,6 +2015,9 @@ impl Service {
                 "{}/api/v1/downloads/{id}/{name}?token={token}",
                 self.base_url
             ));
+            if !include_pkginfo && let Some(fields) = a.as_object_mut() {
+                fields.remove("pkginfo");
+            }
         }
         let labels: V = serde_json::from_str(&row.10).unwrap_or_else(|_| json!([]));
         let name = row.12.filter(|value| !value.is_empty());

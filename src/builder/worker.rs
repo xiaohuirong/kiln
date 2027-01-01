@@ -22,46 +22,59 @@ pub(super) fn inspect_arch_package(
     expected_version: Option<&str>,
     sha256: &str,
     size: u64,
+    warn: impl Fn(&str),
 ) -> Result<V> {
     let name = filename(path)?;
     ensure!(
         allowed_artifact_name(name, "arch-pkg") && path.symlink_metadata()?.is_file(),
         "invalid Worker output"
     );
-    let info = Command::new("bsdtar")
-        .arg("-xOf")
-        .arg(path)
-        .arg(".PKGINFO")
-        .output()?;
-    ensure!(info.status.success(), "invalid Arch package {name}");
-    let data = String::from_utf8(info.stdout)?;
-    let field = |prefix| data.lines().find_map(|line| line.strip_prefix(prefix));
-    let arch = field("arch = ").context("missing package architecture")?;
-    ensure!(
-        arch == "any" || arch == expected_arch,
-        "artifact architecture mismatch"
-    );
-    let pkgname = field("pkgname = ")
-        .filter(|n| valid(n))
-        .context("invalid package name")?;
-    let pkgver = field("pkgver = ").context("missing package version")?;
-    if let Some(expected) = expected_version {
+    let mut artifact = json!({
+        "name": name,
+        "arch": expected_arch,
+        "kind": "arch-pkg",
+        "media_type": artifact_media_type(name),
+        "sha256": sha256,
+        "size": size,
+    });
+    let note = |message: &str| warn(&format!("==> WARNING: {name}: .PKGINFO {message}"));
+    let fields = match pkginfo::read(path, note) {
+        Ok(fields) => fields,
+        Err(e) => {
+            note(&format!("summary omitted: {e:#}"));
+            return Ok(artifact);
+        }
+    };
+    if let Some(arch) = fields.get("arch").and_then(V::as_str) {
+        ensure!(
+            arch == "any" || arch == expected_arch,
+            "artifact architecture mismatch"
+        );
+    }
+    if let (Some(expected), Some(pkgver)) =
+        (expected_version, fields.get("pkgver").and_then(V::as_str))
+    {
+        let pkgname = fields.get("pkgname").and_then(V::as_str).unwrap_or(name);
         ensure!(
             recipes::pkgbuild::expected_version(expected)
                 == recipes::pkgbuild::expected_version(pkgver),
             "{pkgname}: expected package version {expected}, built {pkgver}"
         );
     }
-    Ok(json!({
-        "name": name,
-        "pkgname": pkgname,
-        "pkgver": pkgver,
-        "arch": arch,
-        "kind": "arch-pkg",
-        "media_type": artifact_media_type(name),
-        "sha256": sha256,
-        "size": size,
-    }))
+    for field in pkginfo::CORE_FIELDS {
+        if let Some(value) = fields.get(field) {
+            artifact[field] = value.clone();
+        }
+    }
+    if pkginfo::CORE_FIELDS
+        .iter()
+        .all(|key| fields.contains_key(*key))
+    {
+        artifact["pkginfo"] = V::Object(fields);
+    } else {
+        note("summary omitted: missing or invalid pkgname, pkgver, or arch");
+    }
+    Ok(artifact)
 }
 
 pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
@@ -275,6 +288,9 @@ fn execute(
                 spec["expected_version"].as_str(),
                 &sha,
                 size,
+                |message| {
+                    let _ = writeln!(&*log, "{message}");
+                },
             )?);
         } else {
             artifacts.push(json!({

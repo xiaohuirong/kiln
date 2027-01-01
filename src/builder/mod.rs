@@ -5,6 +5,7 @@ mod cli;
 mod client;
 mod display;
 pub use cli::main as client_main;
+mod pkginfo;
 mod server;
 mod worker;
 

@@ -319,6 +319,25 @@ fn job(out: &mut impl Write, job: &V, show_download_urls: bool) -> Result<()> {
             .collect::<Vec<_>>();
         writeln!(out)?;
         table(out, ["ARTIFACT", "SIZE", "DOWNLOAD URL"], &files)?;
+        if show_download_urls {
+            for file in artifacts {
+                if let Some(pkginfo) = file["pkginfo"].as_object() {
+                    let rows = pkginfo
+                        .iter()
+                        .map(|(key, value)| {
+                            let value = if value.is_array() {
+                                list_cell(value)
+                            } else {
+                                cell(value)
+                            };
+                            [cell(&json!(key)), value]
+                        })
+                        .collect::<Vec<_>>();
+                    writeln!(out, "\n.PKGINFO for {}", cell(&file["name"]))?;
+                    table(out, ["FIELD", "VALUE"], &rows)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -451,6 +470,27 @@ mod tests {
                 data
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn status_verbose_sanitizes_package_metadata() -> Result<()> {
+        let data = json!({"id":42,"status":"success","artifacts":[
+            {"name":"demo.pkg.tar.zst","size":2048,"pkginfo":{
+                "pkgdesc":"demo\u{1b}[31m\nline", "depend":["one\tline","two","two"]
+            }},
+        ]});
+        let render = |show_download_urls| -> Result<String> {
+            let mut out = Vec::new();
+            View::Job { show_download_urls }.write(&mut out, &data, false)?;
+            Ok(String::from_utf8(out)?)
+        };
+        assert!(!render(false)?.contains(".PKGINFO"));
+        let verbose = render(true)?;
+        assert!(verbose.contains(".PKGINFO for demo.pkg.tar.zst"));
+        assert!(verbose.contains("demo [31m line"));
+        assert!(verbose.contains("one line, two, two"));
+        assert!(!verbose.contains(['\u{1b}', '\t']));
         Ok(())
     }
 
