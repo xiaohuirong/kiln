@@ -357,6 +357,10 @@ struct SubmitArgs {
     #[arg(long, value_name = "SECONDS", value_parser = value_parser!(u64).range(1..=86400))]
     timeout: Option<u64>,
 
+    /// Worker-side namcap check mode for Arch packages (default: off or server policy).
+    #[arg(long, value_name = "MODE", value_parser = ["off", "warn", "strict"])]
+    namcap: Option<String>,
+
     /// Package/file path, HTTP(S) URL, or NAME=URL. Repeat for multiple dependencies.
     #[arg(long = "dep", visible_alias = "dependency", value_name = "PACKAGE")]
     dependencies: Vec<String>,
@@ -1025,6 +1029,17 @@ fn prepare_submit(args: &SubmitArgs) -> Result<Vec<SubmitJob>> {
     if let Some(timeout) = args.timeout {
         base.spec["timeout_seconds"] = json!(timeout);
     }
+    if let Some(mode) = &args.namcap {
+        let parsed =
+            namcap::NamcapMode::parse(mode).map_err(|e| exit_error(2, format!("{e:#}")))?;
+        if args.kind != "arch-pkg" && parsed != namcap::NamcapMode::Off {
+            return Err(exit_error(
+                2,
+                "--namcap warn/strict is only supported for arch-pkg jobs",
+            ));
+        }
+        base.spec["namcap"] = json!(parsed.as_str());
+    }
     if !args.labels.is_empty() {
         base.spec["labels"] = json!(args.labels);
         parse_labels(&base.spec["labels"])?;
@@ -1169,18 +1184,20 @@ fn submit_job(
     uploaded: &mut BTreeSet<String>,
     features: &mut BTreeSet<&'static str>,
 ) -> Result<V> {
-    let feature = if job.spec.get("kind").is_some() {
-        Some("job_kinds")
+    let mut needed = Vec::new();
+    if job.spec.get("kind").is_some() {
+        needed.push("job_kinds");
     } else if job.spec.get("files").is_some() {
-        Some("recipe_files")
-    } else {
-        None
-    };
-    if let Some(feature) = feature
-        && !features.contains(feature)
-    {
-        client.require_feature(feature)?;
-        features.insert(feature);
+        needed.push("recipe_files");
+    }
+    if matches!(job.spec["namcap"].as_str(), Some("warn" | "strict")) {
+        needed.push("namcap");
+    }
+    for feature in needed {
+        if !features.contains(feature) {
+            client.require_feature(feature)?;
+            features.insert(feature);
+        }
     }
     for (sha, path) in &job.blobs {
         if !uploaded.contains(sha) {

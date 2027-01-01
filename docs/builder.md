@@ -8,7 +8,7 @@
 
 1. `cargo build --locked --release` 生成 `target/release/kilnd`、`target/release/kilnc` 和仓库主管理器 `target/release/kiln`。
 2. 用 `kilnd keygen /安全目录/builder.key` 创建客户端密钥；若启用分布式 Worker，可另用 `kilnd keygen /安全目录/worker.key` 创建独立的 Worker 密钥（`worker_key_file` / `worker_key`；未配置时回退使用主密钥）。对外服务使用 HTTPS 入口，把 `public_url` 设置成客户端可访问的完整服务前缀。
-3. 从 [示例配置](../packaging/kiln-builder.toml) 填写监听地址、存储目录、密钥路径、Worker 配置以及可选的 `allow_remote_workers`、`lease_seconds`（15–3600，默认 90）、`max_retries`（0–5，默认 1）和 `[retention]`。放到 `/etc/kiln-builder/server.toml` 后执行 `kilnd`，也可用 `kilnd -c ./server.toml` 指定配置。静态套接字 Worker 的每个表对应一个并发槽位，可声明 `profiles`、`kinds`（默认 `["arch-pkg"]`）、`labels` 与 `weight`（1–10000，默认 100）。
+3. 从 [示例配置](../packaging/kiln-builder.toml) 填写监听地址、存储目录、密钥路径、Worker 配置以及可选的 `allow_remote_workers`、`lease_seconds`（15–3600，默认 90）、`max_retries`（0–5，默认 1）、`[retention]` 和 `[namcap]`（最低模式防降级策略：`min_mode` 与 `[namcap.profiles]`）。放到 `/etc/kiln-builder/server.toml` 后执行 `kilnd`，也可用 `kilnd -c ./server.toml` 指定配置。静态套接字 Worker 的每个表对应一个并发槽位，可声明 `profiles`、`kinds`（默认 `["arch-pkg"]`）、`labels` 与 `weight`（1–10000，默认 100）。
 4. 独立服务既可连接本地 Unix 套接字 Worker（`kilnd worker -c worker.toml`），也可接受远端 `kilnd agent -c worker.toml` 出站注册（未配置静态 `[workers]` 时 `allow_remote_workers` 默认为 `true`）。对使用 sudo 的独立原生 Worker，可在 Worker 配置中设 `native_helper = "/usr/bin/kilnd"`，并在 sudoers 规则中授权 `native-build` 或 `native-build-aarch64` 子命令。
 5. 部署前后可用运维子命令自检和清理：
    - `kilnd doctor [-c FILE] [--worker] [--json]`：校验服务端或 Worker 的配置 Schema、依赖工具、套接字、rootfs、QEMU binfmt 和驱动路径。
@@ -81,7 +81,7 @@ kilnc workers
 kilnc submit
 kilnc submit --json
 kilnc submit --wait --wait-timeout 10m
-kilnc submit --arch x86_64 --arch aarch64 --json
+kilnc submit --arch x86_64 --arch aarch64 --namcap warn --json
 kilnc submit --pkgbuild ./packages/demo --arch aarch64 \
   --name demo-rc --tag release --tag nightly \
   --file scripts/helper.sh \
@@ -108,9 +108,9 @@ kilnc gc --dry-run
 
 `list`、`status`、`cancel`、`wait`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要，`submit` 默认输出任务 ID，`download` 默认逐行输出本地文件路径，`logs` 默认非阻塞输出最近 200 行日志，`attach` 从指定偏移持续输出实时日志。`list`、`status` 与 `wait` 均展示任务 `name`（`list`/`status` 同时展示 `tags`；历史无 `name`/`tags` 的旧任务在 JSON 中分别返回 `null` 与 `[]`，表格中显示 `-`）。脚本可加 `--json` 获取稳定的结构化 JSON（适用于 `submit`、`download`、`logs` 快照、`wait`、`list`、`status`、`cancel`、`diagnose`、`gc`、`workers`、`health`；`logs -f` 不可与 `--json` 同用）。
 
-`status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token）。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。新完成的 Arch 包可通过 `status ID --verbose` 查看 `.PKGINFO` 摘要，`status ID --json` 将摘要放在 `artifacts[].pkginfo`。
+`status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token），仅在存在 `namcap` 检查结果时显示一行紧凑状态摘要。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。新完成的 Arch 包可通过 `status ID --verbose` 查看 `.PKGINFO` 与 `namcap` 完整摘要（全部文本经控制字符转义清洗），`status ID --json` 将摘要分别放在 `artifacts[].pkginfo` 与顶层 `namcap`。
 
-`submit` 在标准输出默认返回任务 ID；加 `--json` 返回 `{"id", "arch", "kind", "status", "url", "name", "tags"}` 结构化 JSON；加 `--wait` 可在提交后静默等待任务结束（可配合 `--wait-timeout <DURATION>`，退出码与 `wait` 保持一致；与 `--json` 组合时输出终态或超时快照任务 JSON）。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定构建超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。
+`submit` 在标准输出默认返回任务 ID；加 `--json` 返回 `{"id", "arch", "kind", "status", "url", "name", "tags"}` 结构化 JSON；加 `--wait` 可在提交后静默等待任务结束（可配合 `--wait-timeout <DURATION>`，退出码与 `wait` 保持一致；与 `--json` 组合时输出终态或超时快照任务 JSON）。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--namcap <off|warn|strict>` 指定 Worker 侧 Arch 包 `namcap` 检查模式（仅支持 `arch-pkg`，非法值或非 `arch-pkg` 传入 `warn`/`strict` 会在上传任何 Blob 前以退出码 `2` 拒绝；未显式传入时默认 `off` 或继承服务端/Profile 最低模式策略，显式低于策略下限时服务端返回 HTTP `400` 拒绝降级），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定构建超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。
 
 重复传入 `--arch` 会按参数顺序为各架构创建独立任务。每个 `--arch` 接受一个架构，重复架构和多架构搭配 `--profile` 会在上传前报错。在上传任何 Blob 前，客户端先检查全部架构的本地输入。客户端分别解析各架构的 `source_<arch>`，同一命令内按内容哈希复用 Blob。每个任务使用独立的幂等键，再次执行命令会创建新任务。多架构共用一份 `--dep` 列表，客户端会在 stderr 提醒确认依赖适用于所有目标。
 
@@ -160,11 +160,29 @@ kilnc gc --dry-run
 
 任务排队后可立即取消。运行中任务先进入 `cancelling`。支持取消协议的套接字 Worker 和通过心跳收到 `cancel_jobs` 的分布式 Agent 会终止构建。旧 Worker 会完成本次执行，Builder 丢弃该任务的返回产物并将任务记录为取消。重启 Builder 后，排队的任务保留，之前正在执行的任务登记为 `interrupted`。
 
-API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。`GET /health` 在 `features` 中列出 `["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail"]`，客户端在使用对应特性前可先检查能力声明。
+API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。`GET /health` 在 `features` 中列出 `["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail", "namcap"]`，客户端在使用对应特性前可先检查能力声明。
 
 产物清单的 `url` 包含单个产物的下载签名。持有完整链接即可下载该文件，无需登录或添加 HTTP 认证头。更换服务端密钥后，已有链接失效，可查询任务取得新链接。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
 
 任务详情和单任务产物清单可返回 `artifacts[].pkginfo`。其中 `pkgname`、`pkgver`、`arch`、`pkgdesc` 和 `url` 为字符串，`license`、`depend`、`optdepend`、`provides` 和 `conflicts`（映射自 `.PKGINFO` 中的 `conflict` 键）为按包内顺序保留重复项的字符串数组。包主页位于 `pkginfo.url`，下载链接位于 `artifacts[].url`，`artifacts[].size` 仍是产物文件的字节数。任务列表 `GET /jobs` 与完成回执 `POST /api/v1/jobs/{id}/complete` 省略摘要，旧记录和非打包产物也可能没有该字段。`.PKGINFO` 提取失败、超过 64 KiB 或 5 秒，缺失、重复或无效的核心字段（`pkgname`、`pkgver`、`arch`），以及架构或 `expected_version` 不匹配时，Builder 按 fail-closed 拒绝该产物并使任务失败；仅非核心扩展字段的值无效、超过 2048 字节或列表超过 128 项时，省略该字段并记录告警。
+
+## Worker 侧 `namcap` 产物检查
+
+对 `kind = "arch-pkg"` 任务，可在提交时指定 `namcap` 模式（`off` / `warn` / `strict`，默认 `off`），也可在服务端配置最低模式防降级策略（顺序 `off < warn < strict`）：
+
+~~~toml
+# server.toml
+[namcap]
+min_mode = "off"          # 全局最低模式（off | warn | strict）
+
+[namcap.profiles]
+extra-x86_64 = "warn"     # 按 profile 覆盖最低模式
+extra-aarch64 = "strict"
+~~~
+
+- **执行位置与沙箱隔离**：仅在 Worker 侧（Socket Worker 与 `kilnd agent` 统一覆盖）构建产出 `.pkg.tar.*` 后、上传/回报 `kilnd` 前执行，绝不在 `kilnd` 控制面同步 HTTP 线程、构建 chroot 内或以 `root` 身份运行，也不对 `PKGBUILD` 做无沙箱检查。运行前拒绝符号链接与非常规文件产物，并通过低权限运行账号 + `prlimit`（内存/文件大小/句柄限制）+ `timeout`（单包 30s、单任务多拆分包总预算 120s）+ 独立进程组强杀 + 断网只读 `bwrap`（`--unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv --setenv TMPDIR /tmp --size 268435456 --tmpfs /tmp`）只读挂载目标 chroot 的 `/var/lib/pacman`、`pacman.conf`、`makepkg.conf` 与单个产物路径，并以 `--` 分隔参数调用 `namcap`。`aarch64` 复用宿主机原生 `namcap` 并只读绑定 ARM chroot 的 `/var/lib/pacman`，禁止回退到宿主机 x86_64 数据库，无需 QEMU。
+- **模式与 fail-closed 语义**：`namcap` 检出 `E:` 或解析错误时退出码仍可能为 `0`，因此 Worker 按行解析 `E:` / `W:` / `I:` 并检测非 0 退出码、Python traceback 与 `Error:` 行。`warn` 模式下检出错误、工具缺失（`skipped`）、超时（`timeout`）或执行异常（`error`）均仅记录结构化摘要并放行构建；`strict` 模式下检出任一 `E:` 或上述任意异常均在上传产物前直接阻断（任务标记 `failed`、`artifacts = []`），但保留日志与 `namcap` 摘要便于排查。
+- **日志、诊断与摘要边界**：日志使用独立阶段标记 `==> [kiln:stage=namcap]`，原始输出按 UTF-8 字符边界截断在 256 KiB 内。结构化 `namcap` 摘要包含 `mode`、`status`（`passed`/`warnings`/`failed`/`skipped`/`timeout`/`error`）、`error_count`、`warning_count`、`info_count`、`truncated` 与 `messages`（优先保留 `E:`，再保留诊断与 `W:`/`I:`，最多 64 条、单条最长 512 字节，严守 Socket 16 KiB 单帧上限且保留完整计数）。服务端在 `POST /api/v1/jobs/{id}/complete` 与 Socket 通道均做严格白名单和边界校验，拒绝伪造或超限上报；仅单任务详情（`GET /api/v1/jobs/{id}`、`GET /api/v1/jobs/{id}/diagnosis`、`kilnc status --verbose`/`--json`）返回 `namcap` 摘要，`GET /api/v1/jobs` 列表与 `POST /api/v1/jobs/{id}/complete` 响应均省略以保护 8 MiB 客户端预算。诊断引擎隔离 `==> [kiln:stage=namcap]` 区块：`warn` 输出不污染编译错误摘录也不触发 `TIMEOUT`/`TRANSPORT_ERROR`，`strict` 失败准确归类为 `NAMCAP_FAILED`（`stage = "namcap"`）。
 
 ## 目录与 Kiln 接入
 

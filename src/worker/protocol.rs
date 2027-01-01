@@ -357,6 +357,19 @@ fn execute_worker(
     );
     let kind = header["kind"].as_str().unwrap_or("arch-pkg");
     ensure!(valid(kind), "invalid job kind");
+    let namcap_mode = match header.get("namcap").filter(|v| !v.is_null()) {
+        Some(val) => {
+            let text = val.as_str().context("invalid namcap mode")?;
+            namcap::NamcapMode::parse(text)?
+        }
+        None => namcap::NamcapMode::Off,
+    };
+    if kind != "arch-pkg" {
+        ensure!(
+            namcap_mode == namcap::NamcapMode::Off,
+            "namcap is only supported for arch-pkg jobs"
+        );
+    }
     receive(&mut input, &path, false)?;
     let out_dir = path.join("out");
     fs::create_dir(&out_dir)?;
@@ -392,11 +405,12 @@ fn execute_worker(
             .max(1)
             .to_string(),
     ]);
+    let default_profile = format!("extra-{}", app.arch);
+    let active_profile = header["profile"].as_str().unwrap_or(&default_profile);
     let artifact_dir: &Path = if kind == "arch-pkg" {
-        let default = format!("extra-{}", app.arch);
-        let profile = header["profile"].as_str().unwrap_or(&default);
+        let profile = active_profile;
         ensure!(
-            profile == default || native && app.allowed("profiles", profile),
+            profile == default_profile || native && app.allowed("profiles", profile),
             "worker profile not enabled"
         );
         if native {
@@ -501,10 +515,58 @@ fn execute_worker(
         }
         let status = status?;
         ensure!(status.success(), "worker failed {status}");
+        if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
+            let emit_frame_log = |text: &str| {
+                if !connected {
+                    return;
+                }
+                let mut rest = text;
+                while !rest.is_empty() {
+                    let piece = namcap::truncate_utf8_bytes(rest, 4096);
+                    if piece.is_empty() {
+                        break;
+                    }
+                    if frame(output, json!({"log": piece})).is_err() {
+                        connected = false;
+                        break;
+                    }
+                    rest = &rest[piece.len()..];
+                }
+            };
+            let namcap_res = namcap::run_for_directory(
+                &app.config,
+                &app.arch,
+                active_profile,
+                artifact_dir,
+                namcap_mode,
+                None,
+                emit_frame_log,
+            )?;
+            if connected {
+                frame(output, json!({"namcap": namcap_res.summary}))?;
+            }
+            if let Some(err) = namcap_res.strict_error {
+                bail!("{err}");
+            }
+        }
         frame(output, json!({"ready":true}))?;
     } else {
         let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
         ensure!(status.success(), "worker failed {status}");
+        if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
+            let namcap_res = namcap::run_for_directory(
+                &app.config,
+                &app.arch,
+                active_profile,
+                artifact_dir,
+                namcap_mode,
+                None,
+                |text| eprint!("{text}"),
+            )?;
+            if let Some(err) = namcap_res.strict_error {
+                bail!("{err}");
+            }
+        }
     }
     send_kind(output, artifact_dir, "", Some(kind))?;
     frame(output, V::Null)

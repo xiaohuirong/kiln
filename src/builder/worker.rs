@@ -83,9 +83,9 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
     }
     let mut db = service.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let candidates: Vec<(i64, String, String, String, String)> = {
+    let candidates: Vec<(i64, String, String, String, String, String)> = {
         let mut stmt = tx.prepare(
-            "select id, kind, profile, labels, spec from builder_jobs
+            "select id, kind, profile, labels, spec, namcap_mode from builder_jobs
              where status='queued' and arch=?1 order by id asc limit 200",
         )?;
         let rows = stmt.query_map([&worker.arch], |r| {
@@ -95,13 +95,14 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let chosen = candidates
         .into_iter()
-        .find(|(_, kind, profile, labels_raw, _)| {
+        .find(|(_, kind, profile, labels_raw, _, _)| {
             let labels: Vec<String> = serde_json::from_str(labels_raw).unwrap_or_default();
             worker_matches(
                 &worker.arch,
@@ -114,9 +115,11 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
                 &worker.labels,
             )
         });
-    let Some((job, kind, profile, _labels_raw, spec)) = chosen else {
+    let Some((job, kind, profile, _labels_raw, spec, namcap_mode_raw)) = chosen else {
         return Ok(false);
     };
+    let namcap_mode =
+        namcap::NamcapMode::parse(&namcap_mode_raw).unwrap_or(namcap::NamcapMode::Off);
     let changed = tx.execute(
         "update builder_jobs set status='running', started=unixepoch(), worker=?1
          where id=?2 and status='queued'",
@@ -130,6 +133,7 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
     busy["busy"] = json!(true);
     service.sample(worker, busy);
     let dir = service.job_dir(job);
+    let mut namcap_summary: Option<V> = None;
     let result = (|| -> Result<V> {
         fs::create_dir_all(&dir)?;
         let log = fs::File::options()
@@ -138,7 +142,17 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
             .open(dir.join("build.log"))?;
         writeln!(&log, "==> Worker {} ({})", worker.id, worker.arch)?;
         let spec: V = serde_json::from_str(&spec)?;
-        let result = execute(service, worker, job, &kind, &profile, &spec, &log);
+        let result = execute(
+            service,
+            worker,
+            job,
+            &kind,
+            &profile,
+            &spec,
+            namcap_mode,
+            &mut namcap_summary,
+            &log,
+        );
         if let Err(e) = &result {
             writeln!(&log, "==> {e:#}")?;
         }
@@ -148,12 +162,14 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
         Ok(files) => ("success", None, files),
         Err(e) => ("failed", Some(format!("{e:#}")), json!([])),
     };
+    let namcap_json = namcap_summary.as_ref().map(V::to_string);
     db.execute(
         "update builder_jobs set status=case status when 'cancelling' then 'cancelled' else ?1 end,
           error=case status when 'cancelling' then null else ?2 end,
           artifacts=case status when 'cancelling' then '[]' else ?3 end,
-          finished=unixepoch(), lease_until=null where id=?4",
-        params![state, error, artifacts.to_string(), job],
+          namcap=case status when 'cancelling' then null else ?4 end,
+          finished=unixepoch(), lease_until=null where id=?5",
+        params![state, error, artifacts.to_string(), namcap_json, job],
     )?;
     for path in [dir.join("work"), dir.join("deps"), dir.join("recipe.git")] {
         if path.exists() {
@@ -163,6 +179,7 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute(
     service: &Service,
     worker: &Worker,
@@ -170,6 +187,8 @@ fn execute(
     kind: &str,
     profile: &str,
     spec: &V,
+    namcap_mode: namcap::NamcapMode,
+    namcap_summary: &mut Option<V>,
     log: &fs::File,
 ) -> Result<V> {
     ensure!(!service.cancelled(id)?, "build cancelled");
@@ -264,9 +283,55 @@ fn execute(
     fs::create_dir_all(&output)?;
     let timeout = spec["timeout_seconds"].as_u64().unwrap_or(3600);
     writeln!(&*log, "==> [kiln:stage=build]")?;
-    transfer(
-        service, worker, id, kind, profile, spec, &work, &deps, &output, timeout, log,
-    )?;
+    let mut raw_namcap: Option<V> = None;
+    let transfer_res = transfer(
+        service,
+        worker,
+        id,
+        kind,
+        profile,
+        spec,
+        namcap_mode,
+        &work,
+        &deps,
+        &output,
+        timeout,
+        &mut raw_namcap,
+        log,
+    );
+    if let Some(raw) = raw_namcap {
+        match namcap::validate_summary(&raw, namcap_mode) {
+            Ok(valid) => *namcap_summary = Some(valid),
+            Err(e) => {
+                transfer_res?;
+                bail!("invalid worker namcap summary: {e:#}");
+            }
+        }
+    }
+    transfer_res?;
+    if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
+        match namcap_summary.as_ref() {
+            Some(summary) => {
+                if namcap_mode == namcap::NamcapMode::Strict && !namcap::strict_passed(summary) {
+                    bail!("namcap check failed: worker reported non-passing strict summary");
+                }
+            }
+            None => {
+                if namcap_mode == namcap::NamcapMode::Strict {
+                    *namcap_summary = Some(namcap::skipped_summary(
+                        namcap_mode,
+                        "worker did not report a namcap summary",
+                    ));
+                    bail!("namcap check failed: worker did not report a namcap summary");
+                }
+                *namcap_summary = Some(namcap::skipped_summary(
+                    namcap_mode,
+                    "worker did not report a namcap summary",
+                ));
+            }
+        }
+        writeln!(&*log, "==> [kiln:stage=verify]")?;
+    }
     let mut artifacts = Vec::new();
     for path in entries(&output)? {
         let name = filename(&path)?;
@@ -441,14 +506,21 @@ fn transfer(
     kind: &str,
     profile: &str,
     spec: &V,
+    namcap_mode: namcap::NamcapMode,
     work: &Path,
     deps: &Path,
     output: &Path,
     timeout: u64,
+    namcap_out: &mut Option<V>,
     log: &fs::File,
 ) -> Result<()> {
     let mut stream = UnixStream::connect(&worker.socket).context("connect Worker socket")?;
-    stream.set_read_timeout(Some(Duration::from_secs(timeout + 60)))?;
+    let namcap_budget = if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
+        namcap::DEFAULT_TOTAL_TIMEOUT_SECS + 30
+    } else {
+        0
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(timeout + 60 + namcap_budget)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     remote::frame(&mut stream, json!("build"))?;
     let mut header = if kind == "arch-pkg" {
@@ -456,6 +528,9 @@ fn transfer(
     } else {
         json!({"protocol":2,"arch":worker.arch,"kind":kind,"profile":profile,"timeout":timeout,"cancel":true})
     };
+    if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
+        header["namcap"] = json!(namcap_mode.as_str());
+    }
     if kind != "arch-pkg" {
         for field in ["entrypoint", "args", "env"] {
             if let Some(val) = spec.get(field) {
@@ -494,6 +569,8 @@ fn transfer(
                 })?;
                 if let Some(line) = message["log"].as_str() {
                     (&*log).write_all(line.as_bytes())?;
+                } else if let Some(summary) = message.get("namcap") {
+                    *namcap_out = Some(summary.clone());
                 } else if message["ready"] == true {
                     break;
                 } else {

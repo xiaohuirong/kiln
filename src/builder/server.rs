@@ -38,6 +38,8 @@ pub(super) struct Service {
     pub max_retries: u64,
     pub retention_keep_jobs: usize,
     pub retention_blobs_days: u64,
+    pub namcap_min_mode: namcap::NamcapMode,
+    pub namcap_profile_min_modes: BTreeMap<String, namcap::NamcapMode>,
     db_path: PathBuf,
     access_key: [u8; 32],
     worker_key: [u8; 32],
@@ -318,7 +320,8 @@ fn init_database(db: &Connection) -> Result<()> {
             started integer, finished integer, worker text, error text, artifacts text not null default '[]',
             kind text not null default 'arch-pkg', labels text not null default '[]',
             lease_until integer, retries integer not null default 0,
-            name text, tags text not null default '[]'
+            name text, tags text not null default '[]',
+            namcap_mode text not null default 'off', namcap text
         );
         create table if not exists builder_requests (
             request_key text primary key, fingerprint text not null, job integer not null
@@ -365,6 +368,15 @@ fn init_database(db: &Connection) -> Result<()> {
             "alter table builder_jobs add column tags text not null default '[]'",
             [],
         )?;
+    }
+    if !cols.contains("namcap_mode") {
+        db.execute(
+            "alter table builder_jobs add column namcap_mode text not null default 'off'",
+            [],
+        )?;
+    }
+    if !cols.contains("namcap") {
+        db.execute("alter table builder_jobs add column namcap text", [])?;
     }
     db.execute_batch(
         "create index if not exists builder_queue_kind on builder_jobs(status,kind,arch,id);
@@ -444,6 +456,7 @@ struct ValidatedJob<'a> {
     labels: Vec<String>,
     name: Option<String>,
     tags: Vec<String>,
+    namcap_mode: namcap::NamcapMode,
 }
 
 struct SubmittedJob {
@@ -534,6 +547,22 @@ pub fn serve(config: V) -> Result<()> {
         .as_u64()
         .unwrap_or(100) as usize;
     let retention_blobs_days = config["retention"]["blobs_days"].as_u64().unwrap_or(14);
+    let namcap_min_mode = match config["namcap"].get("min_mode") {
+        Some(v) => namcap::NamcapMode::parse(
+            v.as_str()
+                .context("namcap.min_mode must be off, warn, or strict")?,
+        )?,
+        None => namcap::NamcapMode::Off,
+    };
+    let mut namcap_profile_min_modes = BTreeMap::new();
+    if let Some(profiles) = config["namcap"].get("profiles").and_then(V::as_object) {
+        for (profile, mode) in profiles {
+            let text = mode
+                .as_str()
+                .with_context(|| format!("namcap.profiles.{profile} must be a string"))?;
+            namcap_profile_min_modes.insert(profile.clone(), namcap::NamcapMode::parse(text)?);
+        }
+    }
 
     let mut workers = Vec::new();
     let mut sockets = BTreeSet::new();
@@ -660,6 +689,8 @@ pub fn serve(config: V) -> Result<()> {
         max_retries,
         retention_keep_jobs,
         retention_blobs_days,
+        namcap_min_mode,
+        namcap_profile_min_modes,
         db_path,
         access_key,
         worker_key,
@@ -762,6 +793,13 @@ impl Service {
 
     pub fn is_static_paused(&self, id: &str) -> bool {
         self.paused_static.read().is_ok_and(|set| set.contains(id))
+    }
+
+    fn effective_min_namcap(&self, profile: &str) -> namcap::NamcapMode {
+        self.namcap_profile_min_modes
+            .get(profile)
+            .copied()
+            .unwrap_or(self.namcap_min_mode)
     }
 
     pub fn cancelled(&self, id: i64) -> Result<bool> {
@@ -981,7 +1019,7 @@ impl Service {
                 json!({
                     "api_version": 1,
                     "status": "ok",
-                    "features": ["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail"]
+                    "features": ["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail", "namcap"]
                 }),
             ),
             ("GET", ["", "api", "v1", "workers"]) => self.list_workers()?,
@@ -1442,9 +1480,9 @@ impl Service {
         }
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let candidates: Vec<(i64, String, String, String, String)> = {
+        let candidates: Vec<(i64, String, String, String, String, String)> = {
             let mut stmt = tx.prepare(
-                "select id, kind, profile, labels, spec from builder_jobs
+                "select id, kind, profile, labels, spec, namcap_mode from builder_jobs
                  where status='queued' and arch=?1 order by id asc limit 200",
             )?;
             let rows = stmt.query_map([&rw.arch], |r| {
@@ -1454,13 +1492,14 @@ impl Service {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let chosen = candidates
             .into_iter()
-            .find(|(_, kind, profile, labels_raw, _)| {
+            .find(|(_, kind, profile, labels_raw, _, _)| {
                 let labels: Vec<String> = serde_json::from_str(labels_raw).unwrap_or_default();
                 worker_matches(
                     &rw.arch,
@@ -1473,7 +1512,7 @@ impl Service {
                     &rw.labels,
                 )
             });
-        let Some((job_id, kind, profile, _labels_raw, spec_raw)) = chosen else {
+        let Some((job_id, kind, profile, _labels_raw, spec_raw, namcap_mode)) = chosen else {
             return Ok(json_response(200, json!({"job": V::Null})));
         };
         let changed = tx.execute(
@@ -1503,6 +1542,7 @@ impl Service {
                     "profile": profile,
                     "spec": spec,
                     "timeout_seconds": timeout_seconds,
+                    "namcap_mode": namcap_mode,
                 }
             }),
         ))
@@ -1668,14 +1708,23 @@ impl Service {
         let reported_error = body["error"].as_str().map(str::to_owned);
 
         let db = self.db()?;
-        let row: Option<(String, Option<String>, String, String, String)> = db
+        let row: Option<(String, Option<String>, String, String, String, String)> = db
             .query_row(
-                "select status, worker, arch, kind, spec from builder_jobs where id=?",
+                "select status, worker, arch, kind, spec, namcap_mode from builder_jobs where id=?",
                 [job_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((db_status, assigned, arch, kind, spec_raw)) = row else {
+        let Some((db_status, assigned, arch, kind, spec_raw, namcap_mode_raw)) = row else {
             return Err(ApiError::missing("job"));
         };
         if !matches!(db_status.as_str(), "running" | "cancelling") {
@@ -1693,15 +1742,39 @@ impl Service {
             ));
         }
 
-        let (final_status, final_error, final_artifacts) =
+        let expected_namcap =
+            namcap::NamcapMode::parse(&namcap_mode_raw).unwrap_or(namcap::NamcapMode::Off);
+        let validated_namcap = match body.get("namcap").filter(|v| !v.is_null()) {
+            Some(val) => {
+                Some(namcap::validate_summary(val, expected_namcap).map_err(ApiError::input)?)
+            }
+            None => None,
+        };
+
+        let (final_status, final_error, final_artifacts, final_namcap) =
             if db_status == "cancelling" || reported_status == "cancelled" {
-                ("cancelled", None, json!([]))
+                ("cancelled", None, json!([]), None)
             } else if reported_status == "failed" {
                 (
                     "failed",
                     reported_error.or_else(|| Some("remote worker reported failure".into())),
                     json!([]),
+                    validated_namcap,
                 )
+            } else if kind == "arch-pkg"
+                && expected_namcap == namcap::NamcapMode::Strict
+                && !validated_namcap.as_ref().is_some_and(namcap::strict_passed)
+            {
+                let msg = "namcap check failed: worker did not report a passing strict summary"
+                    .to_owned();
+                self.append_job_log_note(job_id, &format!("==> {msg}"));
+                let summary = validated_namcap.or_else(|| {
+                    Some(namcap::skipped_summary(
+                        expected_namcap,
+                        "worker did not report a namcap summary",
+                    ))
+                });
+                ("failed", Some(msg), json!([]), summary)
             } else {
                 // Verify uploaded artifacts on disk
                 let spec: V = serde_json::from_str(&spec_raw).unwrap_or_else(|_| json!({}));
@@ -1755,31 +1828,44 @@ impl Service {
                     }
                     Ok(json!(verified))
                 })();
+                let summary = if kind == "arch-pkg" && expected_namcap != namcap::NamcapMode::Off {
+                    validated_namcap.or_else(|| {
+                        Some(namcap::skipped_summary(
+                            expected_namcap,
+                            "worker did not report a namcap summary",
+                        ))
+                    })
+                } else {
+                    validated_namcap
+                };
                 match verify {
-                    Ok(manifest) => ("success", None, manifest),
+                    Ok(manifest) => ("success", None, manifest, summary),
                     Err(e) => {
                         let msg = format!("{e:#}");
                         self.append_job_log_note(
                             job_id,
                             &format!("==> Artifact verification failed: {msg}"),
                         );
-                        ("failed", Some(msg), json!([]))
+                        ("failed", Some(msg), json!([]), summary)
                     }
                 }
             };
 
+        let namcap_json = final_namcap.as_ref().map(V::to_string);
         db.execute(
             "update builder_jobs
              set status=case status when 'cancelling' then 'cancelled' else ?1 end,
                  error=case status when 'cancelling' then null else ?2 end,
                  artifacts=case status when 'cancelling' then '[]' else ?3 end,
+                 namcap=case status when 'cancelling' then null else ?4 end,
                  finished=unixepoch(),
                  lease_until=null
-             where id=?4 and worker=?5",
+             where id=?5 and worker=?6",
             params![
                 final_status,
                 final_error,
                 final_artifacts.to_string(),
+                namcap_json,
                 job_id,
                 worker_id
             ],
@@ -1950,7 +2036,7 @@ impl Service {
         let labels_json = serde_json::to_string(&validated.labels)?;
         let tags_json = serde_json::to_string(&validated.tags)?;
         let job: i64 = tx.query_row(
-            "insert into builder_jobs(arch,profile,spec,kind,labels,name,tags) values(?,?,?,?,?,?,?) returning id",
+            "insert into builder_jobs(arch,profile,spec,kind,labels,name,tags,namcap_mode) values(?,?,?,?,?,?,?,?) returning id",
             params![
                 validated.arch,
                 validated.profile,
@@ -1958,7 +2044,8 @@ impl Service {
                 validated.kind,
                 labels_json,
                 validated.name,
-                tags_json
+                tags_json,
+                validated.namcap_mode.as_str()
             ],
             |r| r.get(0),
         )?;
@@ -1983,11 +2070,11 @@ impl Service {
         self.read_job(id, true)
     }
 
-    fn read_job(&self, id: i64, include_pkginfo: bool) -> ApiResult<V> {
+    fn read_job(&self, id: i64, include_details: bool) -> ApiResult<V> {
         let db = self.db()?;
         let row = db
             .query_row(
-                "select arch,profile,status,created,started,finished,worker,error,artifacts,kind,labels,retries,name,tags
+                "select arch,profile,status,created,started,finished,worker,error,artifacts,kind,labels,retries,name,tags,namcap
                  from builder_jobs where id=?",
                 [id],
                 |r| {
@@ -2006,6 +2093,7 @@ impl Service {
                         r.get::<_, i64>(11)?,
                         r.get::<_, Option<String>>(12)?,
                         r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
                     ))
                 },
             )
@@ -2020,7 +2108,7 @@ impl Service {
                 "{}/api/v1/downloads/{id}/{name}?token={token}",
                 self.base_url
             ));
-            if !include_pkginfo && let Some(fields) = a.as_object_mut() {
+            if !include_details && let Some(fields) = a.as_object_mut() {
                 fields.remove("pkginfo");
             }
         }
@@ -2032,7 +2120,7 @@ impl Service {
             .and_then(|raw| serde_json::from_str::<V>(raw).ok())
             .filter(V::is_array)
             .unwrap_or_else(|| json!([]));
-        Ok(json!({
+        let mut payload = json!({
             "id": id,
             "name": name,
             "arch": row.0,
@@ -2048,7 +2136,15 @@ impl Service {
             "error": row.7,
             "retries": row.11,
             "artifacts": artifacts,
-        }))
+        });
+        if include_details
+            && let Some(raw) = row.14.as_deref()
+            && let Ok(namcap_val) = serde_json::from_str::<V>(raw)
+            && namcap_val.is_object()
+        {
+            payload["namcap"] = namcap_val;
+        }
+        Ok(payload)
     }
 
     fn validate<'a>(&self, spec: &'a V) -> Result<ValidatedJob<'a>> {
@@ -2087,6 +2183,34 @@ impl Service {
         let tags = match spec.get("tags") {
             Some(v) if !v.is_null() => parse_tags(v)?,
             _ => Vec::new(),
+        };
+        let requested_namcap = match spec.get("namcap") {
+            Some(v) if !v.is_null() => {
+                let text = v
+                    .as_str()
+                    .context("invalid namcap mode (expected off, warn, or strict)")?;
+                Some(namcap::NamcapMode::parse(text)?)
+            }
+            _ => None,
+        };
+        let namcap_mode = if kind == "arch-pkg" {
+            let min_mode = self.effective_min_namcap(&profile);
+            match requested_namcap {
+                Some(mode) => {
+                    ensure!(
+                        mode >= min_mode,
+                        "namcap mode '{mode}' is below minimum policy '{min_mode}' for profile '{profile}'"
+                    );
+                    mode
+                }
+                None => min_mode,
+            }
+        } else {
+            ensure!(
+                requested_namcap.is_none_or(|m| m == namcap::NamcapMode::Off),
+                "namcap is only supported for arch-pkg jobs"
+            );
+            namcap::NamcapMode::Off
         };
 
         let static_match = self.workers.iter().any(|w| {
@@ -2330,6 +2454,7 @@ impl Service {
             labels,
             name,
             tags,
+            namcap_mode,
         })
     }
 }
@@ -2352,15 +2477,17 @@ mod tests {
         init_database(&db)?;
         // Second call must be idempotent.
         init_database(&db)?;
-        let (kind, labels, retries, status, name, tags): (
+        let (kind, labels, retries, status, name, tags, namcap_mode, namcap): (
             String,
             String,
             i64,
             String,
             Option<String>,
             String,
+            String,
+            Option<String>,
         ) = db.query_row(
-            "select kind, labels, retries, status, name, tags from builder_jobs where id=1",
+            "select kind, labels, retries, status, name, tags, namcap_mode, namcap from builder_jobs where id=1",
             [],
             |r| {
                 Ok((
@@ -2370,6 +2497,8 @@ mod tests {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )?;
@@ -2379,6 +2508,8 @@ mod tests {
         assert_eq!(status, "interrupted");
         assert_eq!(name, None);
         assert_eq!(tags, "[]");
+        assert_eq!(namcap_mode, "off");
+        assert_eq!(namcap, None);
         Ok(())
     }
 

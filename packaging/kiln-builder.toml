@@ -20,6 +20,14 @@ key_file = "/etc/kiln-builder/key"
 # blobs_days = 14
 # interval_hours = 24
 
+# Optional worker-side namcap minimum mode policy (off < warn < strict):
+# Clients omitting --namcap inherit this floor; explicit downgrade below the floor is rejected with HTTP 400.
+# [namcap]
+# min_mode = "off"
+# [namcap.profiles]
+# extra-x86_64 = "warn"
+# extra-aarch64 = "strict"
+
 [workers.native]
 arch = "x86_64"
 socket = "/run/kiln-native/worker.sock"
