@@ -79,12 +79,15 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
         compiler_error.as_ref(),
     );
 
-    let excerpt = match (category, compiler_error) {
-        ("COMPILE_ERROR", Some(CompilerError::CmakePolicy(block))) => block.join("\n"),
-        ("COMPILE_ERROR", Some(CompilerError::Other { index, .. })) => {
-            extract_error_excerpt(&lines, error, Some(index))
+    let (excerpt, failed_files) = match (category, compiler_error) {
+        ("COMPILE_ERROR", Some(CompilerError::CmakePolicy(block))) => {
+            (block.join("\n"), extract_failed_files(block))
         }
-        _ => extract_error_excerpt(&lines, error, None),
+        ("COMPILE_ERROR", Some(CompilerError::Other { index, .. })) => (
+            extract_error_excerpt(&lines, error, Some(index)),
+            failed_files,
+        ),
+        _ => (extract_error_excerpt(&lines, error, None), failed_files),
     };
 
     json!({
@@ -821,6 +824,7 @@ mod tests {
             );
             let result = analyze("failed", "worker failed exit status: 1", &log);
             assert_eq!(result["category"], "COMPILE_ERROR");
+            assert_eq!(result["failed_files"], json!(["CMakeLists.txt"]));
             assert!(
                 result["summary"]
                     .as_str()

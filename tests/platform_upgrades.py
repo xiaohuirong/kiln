@@ -651,7 +651,7 @@ heartbeat_seconds = 2
         assert bdiag["status"] == "failed"
         assert bdiag["analysis"]["category"] == "COMPILE_ERROR", bdiag
         assert bdiag["analysis"]["stage"] == "build", bdiag
-        assert bdiag["analysis"]["failed_files"] == ["CMakeLists.txt", "configure-probe.c"], bdiag
+        assert bdiag["analysis"]["failed_files"] == ["CMakeLists.txt"], bdiag
         assert "CMake configuration failed" in bdiag["analysis"]["summary"]
         assert "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" in bdiag["analysis"]["error_excerpt"]
         assert "probe-only.h" not in bdiag["analysis"]["error_excerpt"]
