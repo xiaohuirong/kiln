@@ -109,6 +109,162 @@ fn json_response(status: u16, v: V) -> ResponseBox {
         .boxed()
 }
 
+const LOG_TAIL_CHUNK_BYTES: usize = 8192;
+const LOG_TAIL_DEFAULT_LIMIT: i64 = 1024 * 1024;
+const LOG_TAIL_MAX_LIMIT: i64 = 1024 * 1024;
+
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let len = bytes.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if b & 0b1000_0000 == 0 {
+            break;
+        }
+        if b & 0b1100_0000 == 0b1100_0000 {
+            let expected_len = if b & 0b1110_0000 == 0b1100_0000 {
+                2
+            } else if b & 0b1111_0000 == 0b1110_0000 {
+                3
+            } else if b & 0b1111_1000 == 0b1111_0000 {
+                4
+            } else {
+                break;
+            };
+            if len - i < expected_len && i > 0 {
+                bytes.truncate(i);
+            }
+            break;
+        }
+    }
+}
+
+fn read_log_offset_file(path: &Path, offset: u64, limit: u64) -> Result<(u64, u64, String)> {
+    let mut bytes = Vec::new();
+    let mut has_more = false;
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            let file_len = file.seek(SeekFrom::End(0)).context("log seek failed")?;
+            if offset < file_len {
+                file.seek(SeekFrom::Start(offset))
+                    .context("log seek failed")?;
+                let capped = limit.min(file_len - offset);
+                file.take(capped)
+                    .read_to_end(&mut bytes)
+                    .context("log read failed")?;
+                has_more = offset + (bytes.len() as u64) < file_len;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    if has_more {
+        trim_incomplete_utf8_tail(&mut bytes);
+    }
+    let next_offset = offset + bytes.len() as u64;
+    Ok((
+        offset,
+        next_offset,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
+}
+
+fn read_log_tail_file(
+    path: &Path,
+    tail_lines: usize,
+    max_bytes: u64,
+) -> Result<(u64, u64, String)> {
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            read_log_tail_with_chunk(&mut file, tail_lines, max_bytes, LOG_TAIL_CHUNK_BYTES)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, 0, String::new())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_log_tail_with_chunk(
+    file: &mut fs::File,
+    tail_lines: usize,
+    max_bytes: u64,
+    chunk_size: usize,
+) -> Result<(u64, u64, String)> {
+    let chunk_size = chunk_size.max(1);
+    let snapshot_end = file.seek(SeekFrom::End(0)).context("log seek failed")?;
+    if snapshot_end == 0 || tail_lines == 0 {
+        return Ok((snapshot_end, snapshot_end, String::new()));
+    }
+
+    // A single trailing newline terminates the final line rather than starting an empty line.
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::Start(snapshot_end - 1))
+        .context("log seek failed")?;
+    file.read_exact(&mut last).context("log read failed")?;
+    let scan_end = if last[0] == b'\n' {
+        snapshot_end - 1
+    } else {
+        snapshot_end
+    };
+
+    let floor = snapshot_end.saturating_sub(max_bytes);
+    let mut pos = scan_end;
+    let mut newlines_found = 0usize;
+    let mut start_offset = floor;
+    let mut found_line_boundary = false;
+    let mut buf = vec![0u8; chunk_size];
+
+    while pos > floor {
+        let chunk_start = pos.saturating_sub(chunk_size as u64).max(floor);
+        let to_read = (pos - chunk_start) as usize;
+        file.seek(SeekFrom::Start(chunk_start))
+            .context("log seek failed")?;
+        file.read_exact(&mut buf[..to_read])
+            .context("log read failed")?;
+        for idx in (0..to_read).rev() {
+            if buf[idx] == b'\n' {
+                newlines_found += 1;
+                if newlines_found == tail_lines {
+                    start_offset = chunk_start + idx as u64 + 1;
+                    found_line_boundary = true;
+                    break;
+                }
+            }
+        }
+        if found_line_boundary {
+            break;
+        }
+        pos = chunk_start;
+    }
+
+    if !found_line_boundary {
+        start_offset = floor;
+    }
+
+    // Read strictly within the single snapshot [start_offset, snapshot_end).
+    let read_len = (snapshot_end - start_offset) as usize;
+    let mut out = vec![0u8; read_len];
+    file.seek(SeekFrom::Start(start_offset))
+        .context("log seek failed")?;
+    file.read_exact(&mut out).context("log read failed")?;
+
+    // If truncated by max_bytes mid-file, skip any leading UTF-8 continuation bytes so we
+    // begin on a valid character boundary.
+    if !found_line_boundary && start_offset > 0 {
+        let skip = out
+            .iter()
+            .take(3)
+            .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+            .count();
+        if skip > 0 {
+            out.drain(..skip);
+            start_offset += skip as u64;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&out).into_owned();
+    Ok((start_offset, snapshot_end, text))
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -286,6 +442,15 @@ struct ValidatedJob<'a> {
     profile: String,
     kind: &'a str,
     labels: Vec<String>,
+    name: Option<String>,
+    tags: Vec<String>,
+}
+
+struct SubmittedJob {
+    id: i64,
+    status: String,
+    arch: String,
+    kind: String,
     name: Option<String>,
     tags: Vec<String>,
 }
@@ -816,7 +981,7 @@ impl Service {
                 json!({
                     "api_version": 1,
                     "status": "ok",
-                    "features": ["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc"]
+                    "features": ["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail"]
                 }),
             ),
             ("GET", ["", "api", "v1", "workers"]) => self.list_workers()?,
@@ -884,10 +1049,21 @@ impl Service {
                     .iter()
                     .find(|h| h.field.equiv("Idempotency-Key"))
                     .map(|h| h.value.as_str());
-                let (job, status) = self.submit(&spec, key)?;
-                let url = format!("{}/api/v1/jobs/{job}", self.base_url);
-                json_response(202, json!({"id":job,"status":status,"url":url}))
-                    .with_header(header("Location", &url))
+                let submitted = self.submit(&spec, key)?;
+                let url = format!("{}/api/v1/jobs/{}", self.base_url, submitted.id);
+                json_response(
+                    202,
+                    json!({
+                        "id": submitted.id,
+                        "arch": submitted.arch,
+                        "kind": submitted.kind,
+                        "status": submitted.status,
+                        "url": url,
+                        "name": submitted.name,
+                        "tags": submitted.tags,
+                    }),
+                )
+                .with_header(header("Location", &url))
             }
             ("GET", ["", "api", "v1", "jobs"]) => {
                 let status = param("status")
@@ -947,25 +1123,35 @@ impl Service {
             ("GET", ["", "api", "v1", "jobs", job, "log"]) => {
                 let job = id(job)?;
                 let info = self.job(job)?;
-                let offset = number("offset", 0)? as u64;
-                let limit = number("limit", 65536)?.clamp(1, 262144) as u64;
-                let path = self.job_dir(job).join("build.log");
-                let mut bytes = Vec::new();
-                match fs::File::open(path) {
-                    Ok(mut file) => {
-                        file.seek(SeekFrom::Start(offset))
-                            .context("log seek failed")?;
-                        file.take(limit)
-                            .read_to_end(&mut bytes)
-                            .context("log read failed")?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(anyhow::Error::from(e).into()),
+                let has_tail = param("tail").is_some();
+                let has_offset = param("offset").is_some();
+                if has_tail && has_offset {
+                    return Err(ApiError::new(
+                        400,
+                        "invalid_request",
+                        "cannot specify both offset and tail",
+                    ));
                 }
+                let path = self.job_dir(job).join("build.log");
+                let (offset, next_offset, text) = if has_tail {
+                    let tail = number("tail", 0)? as usize;
+                    let limit = number("limit", LOG_TAIL_DEFAULT_LIMIT)?
+                        .clamp(1, LOG_TAIL_MAX_LIMIT) as u64;
+                    read_log_tail_file(&path, tail, limit)?
+                } else {
+                    let offset = number("offset", 0)? as u64;
+                    let limit = number("limit", 65536)?.clamp(1, 262144) as u64;
+                    read_log_offset_file(&path, offset, limit)?
+                };
                 json_response(
                     200,
-                    json!({"id":job,"status":info["status"],"offset":offset,"next_offset":offset+bytes.len() as u64,
-                    "text":String::from_utf8_lossy(&bytes)}),
+                    json!({
+                        "id": job,
+                        "status": info["status"],
+                        "offset": offset,
+                        "next_offset": next_offset,
+                        "text": text,
+                    }),
                 )
             }
             ("GET" | "HEAD", ["", "api", "v1", "jobs", job, "artifacts", name]) => {
@@ -1689,7 +1875,7 @@ impl Service {
         )
     }
 
-    fn submit(&self, spec: &V, key: Option<&str>) -> ApiResult<(i64, String)> {
+    fn submit(&self, spec: &V, key: Option<&str>) -> ApiResult<SubmittedJob> {
         if key.is_some_and(|key| !valid(key) || key.len() > 128) {
             return Err(ApiError::new(
                 400,
@@ -1702,19 +1888,56 @@ impl Service {
         let body = spec.to_string();
         let fingerprint = format!("{:x}", Sha256::digest(&body));
         if let Some(request) = key {
-            let previous: Option<(i64, String, String)> = tx.query_row(
-                "select j.id,r.fingerprint,j.status from builder_requests r join builder_jobs j on j.id=r.job
-                 where r.request_key=?", [request], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-            ).optional()?;
-            if let Some((id, old, status)) = previous {
-                if old != fingerprint {
+            struct PreviousSubmission {
+                id: i64,
+                fingerprint: String,
+                status: String,
+                arch: String,
+                kind: String,
+                name: Option<String>,
+                tags_json: Option<String>,
+            }
+
+            let previous = tx
+                .query_row(
+                    "select j.id,r.fingerprint,j.status,j.arch,j.kind,j.name,j.tags
+                     from builder_requests r join builder_jobs j on j.id=r.job
+                     where r.request_key=?",
+                    [request],
+                    |r| {
+                        Ok(PreviousSubmission {
+                            id: r.get(0)?,
+                            fingerprint: r.get(1)?,
+                            status: r.get(2)?,
+                            arch: r.get(3)?,
+                            kind: r.get(4)?,
+                            name: r.get(5)?,
+                            tags_json: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(previous) = previous {
+                if previous.fingerprint != fingerprint {
                     return Err(ApiError::new(
                         409,
                         "idempotency_conflict",
                         "request key is bound to a different job input",
                     ));
                 }
-                return Ok((id, status));
+                let tags = previous
+                    .tags_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                    .unwrap_or_default();
+                return Ok(SubmittedJob {
+                    id: previous.id,
+                    status: previous.status,
+                    arch: previous.arch,
+                    kind: previous.kind,
+                    name: previous.name.filter(|v| !v.is_empty()),
+                    tags,
+                });
             }
         }
         let validated = self.validate(spec).map_err(ApiError::input)?;
@@ -1740,7 +1963,14 @@ impl Service {
             )?;
         }
         tx.commit()?;
-        Ok((job, "queued".to_owned()))
+        Ok(SubmittedJob {
+            id: job,
+            status: "queued".to_owned(),
+            arch: validated.arch.to_owned(),
+            kind: validated.kind.to_owned(),
+            name: validated.name,
+            tags: validated.tags,
+        })
     }
 
     fn job(&self, id: i64) -> ApiResult<V> {
@@ -2278,5 +2508,273 @@ mod tests {
             &kinds,
             &labels
         ));
+    }
+
+    #[test]
+    fn reads_log_tail_edge_cases_and_missing_file() -> Result<()> {
+        let dir = std::env::temp_dir();
+        let (tmp, mut file) = Temporary::new(&dir)?;
+
+        // Empty log
+        assert_eq!(
+            read_log_tail_with_chunk(&mut file, 10, 4096, 8)?,
+            (0, 0, String::new())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut file, 0, 4096, 8)?,
+            (0, 0, String::new())
+        );
+
+        // Missing file returns zero offsets and empty text
+        let missing = dir.join(format!(
+            ".kiln-missing-log-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        assert_eq!(
+            read_log_tail_file(&missing, 200, 4096)?,
+            (0, 0, String::new())
+        );
+
+        // Trailing newline vs no trailing newline
+        let content = "alpha\nbeta\ngamma\n";
+        fs::write(&tmp.0, content)?;
+        let mut r = fs::File::open(&tmp.0)?;
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 0, 4096, 4)?,
+            (content.len() as u64, content.len() as u64, String::new())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 1, 4096, 4)?,
+            (11, 17, "gamma\n".to_owned())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 2, 4096, 4)?,
+            (6, 17, "beta\ngamma\n".to_owned())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 5, 4096, 4)?,
+            (0, 17, content.to_owned())
+        );
+
+        let no_nl = "alpha\nbeta\ngamma";
+        fs::write(&tmp.0, no_nl)?;
+        let mut r = fs::File::open(&tmp.0)?;
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 1, 4096, 4)?,
+            (11, 16, "gamma".to_owned())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 2, 4096, 4)?,
+            (6, 16, "beta\ngamma".to_owned())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 3, 4096, 4)?,
+            (0, 16, no_nl.to_owned())
+        );
+
+        // Blank lines only
+        fs::write(&tmp.0, "\n\n")?;
+        let mut r = fs::File::open(&tmp.0)?;
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 1, 4096, 2)?,
+            (1, 2, "\n".to_owned())
+        );
+        assert_eq!(
+            read_log_tail_with_chunk(&mut r, 2, 4096, 2)?,
+            (0, 2, "\n\n".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_across_chunks_and_byte_limits() -> Result<()> {
+        let dir = std::env::temp_dir();
+        let (tmp, _) = Temporary::new(&dir)?;
+        let lines = [
+            "第一行-αβγ-🚀\n",
+            "第二行-编译开始-🔧\n",
+            "第三行-打包完成-✅\n",
+            "第四行-无换行-🎉",
+        ];
+        let full = lines.concat();
+        fs::write(&tmp.0, &full)?;
+
+        // Backwards chunk size of 5 bytes splits multi-byte UTF-8 across chunks
+        let mut r = fs::File::open(&tmp.0)?;
+        let (off, next, text) = read_log_tail_with_chunk(&mut r, 2, 4096, 5)?;
+        assert_eq!(text, format!("{}{}", lines[2], lines[3]));
+        assert_eq!(next, full.len() as u64);
+        assert_eq!(off as usize, full.len() - text.len());
+
+        // Byte cap landing in the middle of a multi-byte UTF-8 character skips continuation bytes
+        // instead of producing U+FFFD
+        let (off_cap, next_cap, text_cap) = read_log_tail_with_chunk(&mut r, 10, 10, 5)?;
+        assert_eq!(next_cap, full.len() as u64);
+        assert!(
+            !text_cap.contains('\u{FFFD}'),
+            "got replacement char: {text_cap:?}"
+        );
+        assert!(full.ends_with(&text_cap));
+        assert_eq!(off_cap as usize + text_cap.len(), full.len());
+
+        // Forward offset pagination across small page size preserves multi-byte UTF-8 cleanly
+        let mut assembled = String::new();
+        let mut offset = 0u64;
+        loop {
+            let (page_off, page_next, chunk) = read_log_offset_file(&tmp.0, offset, 7)?;
+            assert_eq!(page_off, offset);
+            assert!(
+                !chunk.contains('\u{FFFD}'),
+                "split UTF-8 in offset mode: {chunk:?}"
+            );
+            assembled.push_str(&chunk);
+            if page_next == offset {
+                break;
+            }
+            offset = page_next;
+        }
+        assert_eq!(assembled, full);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_large_log_tail_without_loading_whole_file() -> Result<()> {
+        let dir = std::env::temp_dir();
+        let (tmp, mut file) = Temporary::new(&dir)?;
+        let total_lines = 4000usize;
+        for i in 0..total_lines {
+            writeln!(file, "line-{i:05}-{}", "x".repeat(80))?;
+        }
+        file.flush()?;
+        let total_len = file.metadata()?.len();
+        assert!(total_len > 262_144, "expected log larger than one page");
+
+        let mut r = fs::File::open(&tmp.0)?;
+        let (off, next, text) =
+            read_log_tail_with_chunk(&mut r, 15, LOG_TAIL_DEFAULT_LIMIT as u64, 8192)?;
+        assert_eq!(next, total_len);
+        let returned: Vec<&str> = text.lines().collect();
+        assert_eq!(returned.len(), 15);
+        assert!(returned[0].starts_with("line-03985-"));
+        assert!(returned[14].starts_with("line-03999-"));
+        assert_eq!(off + text.len() as u64, total_len);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_append_preserves_tail_to_offset_continuity() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir();
+        let (tmp, _) = Temporary::new(&dir)?;
+        let path = tmp.0.clone();
+
+        // Seed initial 50 lines
+        {
+            let mut f = fs::File::options().create(true).append(true).open(&path)?;
+            for i in 0..50 {
+                writeln!(f, "seq:{i:04}:中文日志")?;
+            }
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = done.clone();
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || -> Result<()> {
+            let mut f = fs::File::options().append(true).open(&writer_path)?;
+            for i in 50..600 {
+                writeln!(f, "seq:{i:04}:中文日志")?;
+                f.flush()?;
+                if i % 10 == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        // Take a tail snapshot while writer is concurrently appending, then resume via offset.
+        let (_, mut offset, mut combined) =
+            read_log_tail_file(&path, 10, LOG_TAIL_DEFAULT_LIMIT as u64)?;
+        loop {
+            let (_, next, chunk) = read_log_offset_file(&path, offset, 512)?;
+            combined.push_str(&chunk);
+            if next == offset {
+                if done.load(Ordering::Acquire) {
+                    // One final drain after writer completed
+                    let (_, final_next, final_chunk) = read_log_offset_file(&path, offset, 65536)?;
+                    combined.push_str(&final_chunk);
+                    offset = final_next;
+                    let (_, check_next, check_chunk) = read_log_offset_file(&path, offset, 65536)?;
+                    assert_eq!(check_next, offset);
+                    assert!(check_chunk.is_empty());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            offset = next;
+        }
+        writer.join().expect("writer thread panicked")?;
+
+        assert!(!combined.contains('\u{FFFD}'));
+        let seqs: Vec<usize> = combined
+            .lines()
+            .map(|line| {
+                let parts: Vec<&str> = line.split(':').collect();
+                assert_eq!(parts.len(), 3, "malformed line: {line:?}");
+                assert_eq!(parts[0], "seq");
+                assert_eq!(parts[2], "中文日志");
+                parts[1].parse::<usize>().unwrap()
+            })
+            .collect();
+        assert!(!seqs.is_empty());
+        let first = seqs[0];
+        let expected: Vec<usize> = (first..600).collect();
+        assert_eq!(seqs, expected, "detected duplicate or missing lines");
+        Ok(())
+    }
+
+    #[test]
+    fn caps_tail_limit_at_1_mib_so_worst_case_json_fits_client_8_mib_budget() -> Result<()> {
+        assert_eq!(LOG_TAIL_MAX_LIMIT, 1024 * 1024);
+        let dir = std::env::temp_dir();
+        let (tmp, mut file) = Temporary::new(&dir)?;
+        // Write > 2 MiB of worst-case bytes: ESC (\x1b -> \u001b = 6x), quotes (\" = 2x),
+        // and invalid UTF-8 0xFF (lossy U+FFFD = 3x).
+        let mut pattern = Vec::with_capacity(4096);
+        for _ in 0..1024 {
+            pattern.extend_from_slice(&[0x1b, b'"', 0xff, 0x1b]);
+        }
+        for _ in 0..600 {
+            file.write_all(&pattern)?;
+            file.write_all(b"\n")?;
+        }
+        file.flush()?;
+        let total_len = file.metadata()?.len();
+        assert!(total_len > 2 * MIB);
+
+        let clamped = 4_194_304i64.clamp(1, LOG_TAIL_MAX_LIMIT) as u64;
+        assert_eq!(clamped, MIB);
+        let (offset, next_offset, text) = read_log_tail_file(&tmp.0, 10_000, clamped)?;
+        assert_eq!(next_offset, total_len);
+        assert!(next_offset - offset <= MIB);
+
+        let payload = json!({
+            "id": 1,
+            "status": "success",
+            "offset": offset,
+            "next_offset": next_offset,
+            "text": text,
+        });
+        let encoded = serde_json::to_vec(&payload)?;
+        assert!(
+            (encoded.len() as u64) < 8 * MIB,
+            "encoded JSON {} bytes exceeded 8 MiB client limit",
+            encoded.len()
+        );
+        let decoded: V = serde_json::from_slice(&encoded)?;
+        assert_eq!(decoded["next_offset"], total_len);
+        Ok(())
     }
 }
