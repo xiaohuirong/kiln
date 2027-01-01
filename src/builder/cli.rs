@@ -1287,6 +1287,11 @@ fn finish_multi_submit(
             Err(err) => {
                 let reason = format!("{err:#}");
                 eprintln!("Error: {reason}");
+                unfinished = jobs
+                    .iter()
+                    .filter(|job| !wait_job_is_terminal(job))
+                    .filter_map(|job| job["id"].as_i64())
+                    .collect();
                 wait_error = Some(reason);
                 code = 2;
             }

@@ -203,6 +203,7 @@ def check_submit():
             payload = json.loads(result.stdout)
             assert result.returncode == 2 and "status unavailable" in payload["wait_error"], result
             assert [job["id"] for job in payload["jobs"]] == [11, 12], result
+            assert payload["timed_out"] is False and payload["unfinished"] == [11, 12], result
 
             rejected_blobs.add(sha256(inputs["x86.patch"]))
             result = submit(*ARCHES, "--json")
