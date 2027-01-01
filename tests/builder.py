@@ -286,7 +286,10 @@ key_file="{root / 'key'}"
         cli("download", job, "--output", "downloads")
         artifact = result["artifacts"][0]
         details = cli("status", job)
-        assert details.startswith("FIELD") and "DOWNLOAD URL" in details and artifact["url"] in details
+        assert details.startswith("FIELD") and artifact["name"] in details
+        assert "Hidden (use --verbose)" in details and "token=" not in details
+        assert artifact["url"] in cli("status", job, "--verbose")
+        assert cli_json("status", job, "--verbose") == result
         assert hashlib.sha256((root / "downloads" / artifact["name"]).read_bytes()).hexdigest() == artifact["sha256"]
         url = artifact["url"]
         with urllib.request.urlopen(url, timeout=5) as response:

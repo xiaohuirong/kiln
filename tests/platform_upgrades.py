@@ -609,7 +609,15 @@ heartbeat_seconds = 2
         custom_dir.mkdir()
         fail_script = custom_dir / "fail.sh"
         fail_script.write_text(
-            "#!/bin/sh\necho '==> [kiln:stage=build]'\necho 'main.c:4:1: fatal error: missing.h: No such file or directory'\nexit 1\n"
+            "#!/bin/sh\ncat <<'LOG'\n"
+            "==> Starting build()...\n"
+            "patching file .clang-format\n"
+            "CMake Error at CMakeLists.txt:2 (cmake_minimum_required):\n"
+            "  Update the VERSION argument <min> value.\n"
+            "  Or, add -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to try configuring anyway.\n"
+            "==> ERROR: A failure occurred in build().\n"
+            "Error: makechrootpkg: exit status: 255\n"
+            "LOG\nexit 1\n"
         )
         fail_script.chmod(0o755)
         fail_job = subprocess.check_output(
@@ -641,6 +649,9 @@ heartbeat_seconds = 2
         assert bdiag["status"] == "failed"
         assert bdiag["analysis"]["category"] == "COMPILE_ERROR", bdiag
         assert bdiag["analysis"]["stage"] == "build", bdiag
+        assert bdiag["analysis"]["failed_files"] == ["CMakeLists.txt"], bdiag
+        assert "CMake configuration failed" in bdiag["analysis"]["summary"]
+        assert "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" in bdiag["analysis"]["error_excerpt"]
 
         # Pause & resume remote worker
         http_req(f"{burl}/api/v1/workers/img-kvm-01/pause", api_key, body={}, expected=200)

@@ -54,6 +54,10 @@ enum CommandLine {
         /// Job ID returned by submit.
         #[arg(value_name = "ID", value_parser = value_parser!(i64).range(1..))]
         id: i64,
+
+        /// Show full artifact download URLs, including their access tokens.
+        #[arg(long)]
+        verbose: bool,
     },
 
     /// List recent jobs, newest first.
@@ -253,8 +257,14 @@ fn run(client: &Client, command: CommandLine, json: bool) -> Result<()> {
             );
             View::List.print(client.get(&route)?, json)
         }
-        CommandLine::Status { id } => View::Job.print(client.status(id)?, json),
-        CommandLine::Cancel { id } => View::Job.print(client.cancel(id)?, json),
+        CommandLine::Status { id, verbose } => View::Job {
+            show_download_urls: verbose,
+        }
+        .print(client.status(id)?, json),
+        CommandLine::Cancel { id } => View::Job {
+            show_download_urls: true,
+        }
+        .print(client.cancel(id)?, json),
         CommandLine::Diagnose { id } => View::Diagnosis.print(client.diagnose(id)?, json),
         CommandLine::Gc { dry_run } => View::Gc.print(client.gc(dry_run)?, json),
         CommandLine::Attach { id, offset } => attach(client, id, offset),

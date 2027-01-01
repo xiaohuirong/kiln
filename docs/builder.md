@@ -102,6 +102,8 @@ kilnc gc --dry-run
 
 `submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定超时秒数。`list --before ID` 继续分页，`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
 
+`status ID` 的表格默认折叠产物下载链接。`status ID --verbose` 和 `status ID --json` 输出包含访问签名的完整链接。
+
 `submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
 
 也可以在服务端 `[recipe_sources]` 登记配方 Git 仓库，然后提交 `--source demorepo --revision 完整提交哈希 --directory packages/包名`。Builder 从指定提交取配方文件，并以本次上传的 PKGBUILD 和附带文件覆盖同路径的内容。

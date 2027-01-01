@@ -4,30 +4,33 @@ pub(super) enum View {
     Health,
     Workers,
     List,
-    Job,
+    Job { show_download_urls: bool },
     Diagnosis,
     Gc,
 }
 
 impl View {
     pub(super) fn print(self, data: V, json: bool) -> Result<()> {
-        let mut out = std::io::stdout().lock();
+        self.write(&mut std::io::stdout().lock(), &data, json)
+    }
+
+    fn write(self, out: &mut impl Write, data: &V, json: bool) -> Result<()> {
         if json {
-            serde_json::to_writer_pretty(&mut out, &data)?;
+            serde_json::to_writer_pretty(&mut *out, data)?;
             writeln!(out)?;
             return Ok(());
         }
         match self {
             Self::Health => table(
-                &mut out,
+                out,
                 ["STATUS", "API VERSION"],
                 &[[cell(&data["status"]), cell(&data["api_version"])]],
             )?,
-            Self::Workers => workers(&mut out, &data)?,
-            Self::List => jobs(&mut out, &data)?,
-            Self::Job => job(&mut out, &data)?,
-            Self::Diagnosis => diagnosis_view(&mut out, &data)?,
-            Self::Gc => gc_view(&mut out, &data)?,
+            Self::Workers => workers(out, data)?,
+            Self::List => jobs(out, data)?,
+            Self::Job { show_download_urls } => job(out, data, show_download_urls)?,
+            Self::Diagnosis => diagnosis_view(out, data)?,
+            Self::Gc => gc_view(out, data)?,
         }
         Ok(())
     }
@@ -238,7 +241,7 @@ fn jobs(out: &mut impl Write, data: &V) -> Result<()> {
     Ok(())
 }
 
-fn job(out: &mut impl Write, job: &V) -> Result<()> {
+fn job(out: &mut impl Write, job: &V, show_download_urls: bool) -> Result<()> {
     let now = now();
     let kind = job["kind"].as_str().unwrap_or("arch-pkg").to_owned();
     let mut rows = vec![
@@ -272,7 +275,11 @@ fn job(out: &mut impl Write, job: &V) -> Result<()> {
                 [
                     cell(&file["name"]),
                     size(file["size"].as_u64()),
-                    cell(&file["url"]),
+                    match file["url"].as_str() {
+                        Some(url) if !url.is_empty() && show_download_urls => cell(&file["url"]),
+                        Some(url) if !url.is_empty() => "Hidden (use --verbose)".into(),
+                        _ => "-".into(),
+                    },
                 ]
             })
             .collect::<Vec<_>>();
@@ -338,6 +345,42 @@ fn gc_view(out: &mut impl Write, data: &V) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_hides_download_urls_unless_verbose_or_json() -> Result<()> {
+        let url = "https://example.invalid/downloads/42/demo.pkg.tar.zst?token=fake-token";
+        let data = json!({"id":42,"status":"success","artifacts":[
+            {"name":"demo.pkg.tar.zst","size":2048,"url":url},
+            {"name":"unlinked.pkg.tar.zst","size":512},
+            {"name":"empty.pkg.tar.zst","size":512,"url":""},
+        ]});
+        let render = |show_download_urls, json| -> Result<String> {
+            let mut out = Vec::new();
+            View::Job { show_download_urls }.write(&mut out, &data, json)?;
+            Ok(String::from_utf8(out)?)
+        };
+        let default = render(false, false)?;
+        assert!(default.contains("demo.pkg.tar.zst") && default.contains("2.0 KiB"));
+        assert!(default.contains("Hidden (use --verbose)"));
+        assert!(!default.contains("example.invalid") && !default.contains("fake-token"));
+        let verbose = render(true, false)?;
+        assert!(verbose.contains(url));
+        for text in [&default, &verbose] {
+            for name in ["unlinked.pkg.tar.zst", "empty.pkg.tar.zst"] {
+                assert!(
+                    text.lines()
+                        .any(|line| line.starts_with(name) && line.ends_with("  -"))
+                );
+            }
+        }
+        for show_download_urls in [false, true] {
+            assert_eq!(
+                serde_json::from_str::<V>(&render(show_download_urls, true)?)?,
+                data
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn lists_jobs_with_elapsed_time_and_a_page_cursor() -> Result<()> {

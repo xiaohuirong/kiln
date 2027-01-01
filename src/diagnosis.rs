@@ -67,18 +67,28 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
     let missing_deps = extract_missing_deps(&lines);
     let failed_files = extract_failed_files(&lines);
     let combined_lower = format!("{}\n{}", error, clean).to_ascii_lowercase();
+    let compiler_error = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| is_compiler_error(line));
 
     let (category, summary, actions) = classify(
         status,
         error,
-        &clean,
         &combined_lower,
-        stage.as_deref(),
+        stage,
         &missing_deps,
         &failed_files,
+        compiler_error.map(|(_, line)| line.trim()),
     );
 
-    let excerpt = extract_error_excerpt(&lines, error);
+    let excerpt = extract_error_excerpt(
+        &lines,
+        error,
+        compiler_error
+            .filter(|_| category == "COMPILE_ERROR")
+            .map(|(idx, _)| idx),
+    );
 
     json!({
         "code": legacy_code,
@@ -92,57 +102,65 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
     })
 }
 
-fn detect_stage(lines: &[&str]) -> Option<String> {
-    let mut current: Option<String> = None;
+fn makepkg_function_stage(function: &str) -> Option<&'static str> {
+    let (name, _) = function.split_once("()")?;
+    match name {
+        "prepare" => Some("prepare"),
+        "pkgver" => Some("pkgver"),
+        "build" => Some("build"),
+        "check" => Some("check"),
+        "package" => Some("package"),
+        _ if name.starts_with("package_") => Some("package"),
+        _ => None,
+    }
+}
+
+fn detect_stage<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    let mut current = None;
+    let mut failed_stage = None;
     for line in lines {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("==> [kiln:stage=")
             && let Some(stage) = rest.strip_suffix(']')
             && !stage.is_empty()
         {
-            current = Some(stage.to_owned());
-            continue;
-        }
-        if trimmed.contains("A failure occurred in prepare()")
-            || trimmed.contains("Starting prepare()...")
-        {
-            current = Some("prepare".into());
-        } else if trimmed.contains("A failure occurred in pkgver()")
-            || trimmed.contains("Starting pkgver()...")
-        {
-            current = Some("pkgver".into());
-        } else if trimmed.contains("A failure occurred in build()")
-            || trimmed.contains("Starting build()...")
-        {
-            current = Some("build".into());
-        } else if trimmed.contains("A failure occurred in check()")
-            || trimmed.contains("Starting check()...")
-        {
-            current = Some("check".into());
-        } else if trimmed.contains("A failure occurred in package")
-            || trimmed.contains("Starting package")
-        {
-            current = Some("package".into());
-        } else if trimmed.contains("Retrieving sources...")
-            || trimmed.contains("Downloading ")
-            || trimmed.contains("Cloning into ")
-        {
-            current = Some("fetch".into());
-        } else if trimmed.contains("Validating source")
-            || trimmed.contains("Verifying source file signatures")
-        {
-            current = Some("verify".into());
-        } else if trimmed.contains("Extracting sources...") {
-            current = Some("extract".into());
-        } else if trimmed.contains("Installing missing dependencies...")
-            || trimmed.contains("Checking buildtime dependencies...")
-            || trimmed.contains("Checking runtime dependencies...")
-            || trimmed.contains("Installing missing ARM build dependencies")
-        {
-            current = Some("deps".into());
+            current = Some(stage);
+        } else if let Some(message) = trimmed.strip_prefix("==> ") {
+            if let Some(stage) = message
+                .strip_prefix("ERROR: A failure occurred in ")
+                .and_then(makepkg_function_stage)
+            {
+                failed_stage = Some(stage);
+            } else if let Some(stage) = message
+                .strip_prefix("Starting ")
+                .and_then(makepkg_function_stage)
+            {
+                current = Some(stage);
+            } else if message.starts_with("Retrieving sources...") {
+                current = Some("fetch");
+            } else if is_source_verification(trimmed) {
+                current = Some("verify");
+            } else if message.starts_with("Extracting sources...") {
+                current = Some("extract");
+            } else if [
+                "Installing missing dependencies...",
+                "Checking buildtime dependencies...",
+                "Checking runtime dependencies...",
+                "Installing missing ARM build dependencies",
+            ]
+            .iter()
+            .any(|prefix| message.starts_with(prefix))
+            {
+                current = Some("deps");
+            }
         }
     }
-    current
+    failed_stage.or(current)
+}
+
+fn is_source_verification(line: &str) -> bool {
+    line.starts_with("==> Validating source")
+        || line.starts_with("==> Verifying source file signatures")
 }
 
 fn extract_missing_deps(lines: &[&str]) -> Vec<String> {
@@ -181,38 +199,105 @@ fn extract_missing_deps(lines: &[&str]) -> Vec<String> {
 
 fn extract_failed_files(lines: &[&str]) -> Vec<String> {
     let mut files = BTreeSet::new();
+    let mut verifying = false;
+    let mut patch_file = None;
+    let mut after_rust_error = false;
     for line in lines {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_suffix(" ... FAILED") {
-            let name = rest.trim();
-            if !name.is_empty() && !name.contains(' ') {
-                files.insert(name.to_owned());
-            }
-        } else if let Some(idx) = trimmed.find(" ... FAILED (") {
-            let name = trimmed[..idx].trim();
-            if !name.is_empty() && !name.contains(' ') {
-                files.insert(name.to_owned());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("can't find file to patch at input line") {
-            let _ = rest;
-        } else if let Some(rest) = trimmed.strip_prefix("patching file ") {
-            let name = rest.trim().trim_matches(['\'', '"']);
-            if !name.is_empty() {
-                files.insert(name.to_owned());
-            }
+        if trimmed.starts_with("==>") {
+            verifying = is_source_verification(trimmed);
+            patch_file = None;
         }
+        if let Some(path) = trimmed.strip_prefix("patching file ") {
+            patch_file = Some(path.trim_matches(['\'', '"']));
+        }
+        let path = if verifying {
+            trimmed
+                .strip_suffix(" ... FAILED")
+                .or_else(|| trimmed.split_once(" ... FAILED (").map(|(path, _)| path))
+        } else if trimmed.starts_with("Hunk #") && trimmed.contains(" FAILED at ") {
+            patch_file
+        } else if let Some(location) = trimmed.strip_prefix("CMake Error at ") {
+            let (pos, _) = location.split_once(" (").unwrap_or((location, ""));
+            source_path(pos.trim_end_matches(':'))
+        } else if let Some(path) = trimmed.strip_prefix("CMake Error in ") {
+            path.strip_suffix(':')
+        } else if let Some(location) = trimmed.strip_prefix("error: patch failed: ") {
+            source_path(location)
+        } else if after_rust_error && let Some(location) = trimmed.strip_prefix("--> ") {
+            source_path(location)
+        } else {
+            trimmed.split_once(": ").and_then(|(location, message)| {
+                (message.starts_with("error:")
+                    || message.starts_with("error[E")
+                    || message.starts_with("fatal error:"))
+                .then(|| source_path(location))
+                .flatten()
+            })
+        };
+        if let Some(path) = path.filter(|p| !p.is_empty()) {
+            files.insert(path.to_owned());
+        }
+        after_rust_error = trimmed.starts_with("error[") || trimmed.starts_with("error:");
     }
     files.into_iter().collect()
+}
+
+fn source_path(location: &str) -> Option<&str> {
+    let (path, line_or_column) = location.rsplit_once(':')?;
+    line_or_column.parse::<u32>().ok()?;
+    Some(match path.rsplit_once(':') {
+        Some((path, line)) if line.parse::<u32>().is_ok() => path,
+        _ => path,
+    })
+}
+
+fn is_compiler_error(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("CMake Error")
+        || line.starts_with("error[E")
+        || line.starts_with("error: could not compile ")
+        || line.starts_with("error: failed to run custom build command ")
+        || line.starts_with("error: failed to select a version for ")
+        || line.starts_with("error: no matching package named ")
+        || line.contains("undefined reference to")
+        || line.contains("fatal error:")
+        || line.split_once(": ").is_some_and(|(location, message)| {
+            (message.starts_with("error:") || message.starts_with("error[E"))
+                && source_path(location).is_some()
+        })
+}
+
+fn is_transport_error(line: &str) -> bool {
+    let line = line.trim();
+    let line = line.strip_prefix("error: ").unwrap_or(line);
+    line == "connect worker socket"
+        || line.starts_with("connect worker socket:")
+        || line.starts_with("ssh: connect to host ")
+        || line.starts_with("ssh: could not resolve hostname ")
+        || line.starts_with("kex_exchange_identification: connection closed")
+        || line.starts_with("kex_exchange_identification: read: connection reset")
+}
+
+fn is_source_fetch_failure(lower: &str) -> bool {
+    lower.contains("failure while downloading")
+        || lower.contains("could not resolve host:")
+        || lower.contains("could not resolve host ")
+        || lower.contains("the requested url returned error")
+        || lower.contains("unable to access 'http")
+        || lower.contains("fatal: repository '")
+        || lower.contains("fatal: could not read from remote repository")
+        || lower.contains("failed to connect to ")
 }
 
 fn classify(
     status: &str,
     error: &str,
-    clean: &str,
     lower: &str,
     stage: Option<&str>,
     missing_deps: &[String],
     failed_files: &[String],
+    compiler_error: Option<&str>,
 ) -> (&'static str, String, Vec<String>) {
     if status == "skipped" {
         return (
@@ -271,10 +356,13 @@ fn classify(
             ],
         );
     }
-    if lower.contains("ssh transport")
-        || lower.contains("worker unavailable")
-        || lower.contains("connect worker socket")
-        || lower.contains("worker 探测失败")
+    let source_fetch_failed = is_source_fetch_failure(lower);
+    // A remote process can also exit with 255. Require a connection diagnostic.
+    if compiler_error.is_none()
+        && missing_deps.is_empty()
+        && !source_fetch_failed
+        && !lower.contains("==> error: a failure occurred in ")
+        && lower.lines().any(is_transport_error)
     {
         return (
             "TRANSPORT_ERROR",
@@ -367,13 +455,7 @@ fn classify(
             ],
         );
     }
-    if lower.contains("failure while downloading")
-        || lower.contains("could not resolve host")
-        || lower.contains("the requested url returned error")
-        || lower.contains("unable to access 'http")
-        || lower.contains("fatal: repository '")
-        || lower.contains("failed to connect to ")
-    {
+    if source_fetch_failed {
         return (
             "SOURCE_FETCH_FAILED",
             "Failed to fetch upstream source or dependency over the network".into(),
@@ -383,10 +465,12 @@ fn classify(
             ],
         );
     }
-    if lower.contains("hunk #")
-        || lower.contains("can't find file to patch")
+    if lower.lines().any(|line| {
+        let line = line.trim_start();
+        (line.starts_with("hunk #") && line.contains(" failed at "))
+            || line.starts_with("error: patch failed: ")
+    }) || lower.contains("can't find file to patch")
         || lower.contains("patch: ****")
-        || lower.contains("failed at ")
     {
         return (
             "PATCH_FAILED",
@@ -397,7 +481,7 @@ fn classify(
             ],
         );
     }
-    if stage == Some("check") || clean.contains("A failure occurred in check()") {
+    if stage == Some("check") {
         return (
             "TEST_CHECK_FAILED",
             "Package test suite failed in check()".into(),
@@ -408,26 +492,28 @@ fn classify(
         );
     }
     if stage == Some("package")
-        || clean.contains("A failure occurred in package")
         || lower.contains("returned no packages")
         || lower.contains("no artifacts")
     {
         return (
             "PACKAGE_ERROR",
-            "Packaging step failed or produced no valid artifacts".into(),
+            "Packaging failed in package() or produced no valid artifacts".into(),
             vec!["Verify install paths and $pkgdir layout in package()".into()],
         );
     }
-    if stage == Some("build")
-        || clean.contains("A failure occurred in build()")
-        || lower.contains("undefined reference to")
-        || lower.contains("fatal error:")
-        || lower.contains("error[e")
-        || lower.contains("cmake error")
+    if lower.contains("-dcmake_policy_version_minimum=")
+        && (lower.contains("cmake error") || lower.contains("update the version argument"))
     {
         return (
             "COMPILE_ERROR",
-            "Compilation failed during build()".into(),
+            "CMake configuration failed because the project requests an unsupported policy version".into(),
+            vec!["Update cmake_minimum_required() in the project or pass the CMAKE_POLICY_VERSION_MINIMUM value shown in the build log".into()],
+        );
+    }
+    if stage == Some("build") || compiler_error.is_some() {
+        return (
+            "COMPILE_ERROR",
+            compiler_error.unwrap_or("Compilation failed during build()").into(),
             vec![
                 "Review the compiler/linker diagnostics in error_excerpt".into(),
                 "Check toolchain version compatibility, missing headers, or build flags in PKGBUILD".into(),
@@ -437,7 +523,9 @@ fn classify(
 
     (
         "BUILD_FAILED",
-        if error.is_empty() {
+        if stage == Some("prepare") {
+            "Source preparation failed in prepare stage".into()
+        } else if error.is_empty() {
             format!(
                 "Build failed{}",
                 stage.map_or(String::new(), |s| format!(" in stage {s}"))
@@ -466,12 +554,12 @@ fn is_error_signal(line: &str) -> bool {
         || lower.contains("command failed:")
 }
 
-fn extract_error_excerpt(lines: &[&str], error: &str) -> String {
+fn extract_error_excerpt(lines: &[&str], error: &str, compiler_error: Option<usize>) -> String {
     if lines.is_empty() {
         return error.to_owned();
     }
-    let last_signal = lines.iter().rposition(|line| is_error_signal(line));
-    let (start, end) = match last_signal {
+    let signal = compiler_error.or_else(|| lines.iter().rposition(|line| is_error_signal(line)));
+    let (start, end) = match signal {
         Some(idx) => {
             let s = idx.saturating_sub(12);
             let e = (idx + 20).min(lines.len());
@@ -523,6 +611,7 @@ mod tests {
         let res = analyze("failed", "build failed", compile_log);
         assert_eq!(res["category"], "COMPILE_ERROR");
         assert_eq!(res["stage"], "build");
+        assert_eq!(res["failed_files"], json!(["src/main.rs"]));
 
         let oom_log = "==> Starting build()...\n\
                        virtual memory exhausted: Cannot allocate memory\n";
@@ -536,6 +625,130 @@ mod tests {
         );
         assert_eq!(timeout_res["category"], "TIMEOUT");
         assert_eq!(timeout_res["stage"], "check");
+    }
+
+    #[test]
+    fn cmake_policy_failure_beats_exit_wrappers_and_ignores_ordinary_files() {
+        let log = "==> Starting build()...\n\
+                   patching file .clang-format\n\
+                   .clang-format ... FAILED\n\
+                   CMake Error at CMakeLists.txt:2 (cmake_minimum_required):\n\
+                     Compatibility with CMake < 3.5 has been removed from CMake.\n\
+                     Update the VERSION argument <min> value.\n\
+                     Or, add -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to try configuring anyway.\n\
+                   ==> ERROR: A failure occurred in build().\n\
+                   Error: makechrootpkg: exit status: 255\n\
+                   ==> worker failed exit status: 1";
+        for error in [
+            "worker failed exit status: 1",
+            "SSH transport exited with status 255: command failed: exit status: 255",
+        ] {
+            let result = analyze("failed", error, log);
+            assert_eq!(result["code"], "BUILD_FAILED");
+            assert_eq!(result["category"], "COMPILE_ERROR");
+            assert_eq!(result["stage"], "build");
+            assert_eq!(result["failed_files"], json!(["CMakeLists.txt"]));
+            assert!(result["summary"].as_str().unwrap().contains("CMake"));
+            assert!(
+                result["error_excerpt"]
+                    .as_str()
+                    .unwrap()
+                    .contains("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+            );
+        }
+    }
+
+    #[test]
+    fn transport_requires_connection_evidence() {
+        for (error, log) in [
+            (
+                "SSH transport exited with status 255: command failed: exit status: 255",
+                "ssh: connect to host worker.example.invalid port 22: Connection timed out",
+            ),
+            (
+                "connect Worker socket: Connection refused (os error 111)",
+                "==> [kiln:stage=build]",
+            ),
+        ] {
+            assert_eq!(analyze("failed", error, log)["category"], "TRANSPORT_ERROR");
+        }
+        let source_log = "==> Retrieving sources...\n\
+                          ssh: Could not resolve hostname upstream.example.invalid\n\
+                          fatal: Could not read from remote repository.";
+        assert_eq!(
+            analyze("failed", "worker failed", source_log)["category"],
+            "SOURCE_FETCH_FAILED"
+        );
+        for error in [
+            "worker failed exit status: 1",
+            "makechrootpkg: exit status: 255",
+            "SSH transport exited with status 255",
+        ] {
+            assert_eq!(analyze("failed", error, "")["category"], "BUILD_FAILED");
+        }
+    }
+
+    #[test]
+    fn diagnoses_makepkg_function_failures_with_generic_worker_error() {
+        for (function, stage, category) in [
+            ("prepare", "prepare", "BUILD_FAILED"),
+            ("build", "build", "COMPILE_ERROR"),
+            ("check", "check", "TEST_CHECK_FAILED"),
+            ("package", "package", "PACKAGE_ERROR"),
+            ("package_demo", "package", "PACKAGE_ERROR"),
+        ] {
+            let log = format!(
+                "==> Starting {function}()...\n\
+                               ==> ERROR: A failure occurred in {function}().\n\
+                               Downloading unrelated cache entry"
+            );
+            let result = analyze("failed", "worker failed exit status: 1", &log);
+            assert_eq!(result["category"], category);
+            assert_eq!(result["stage"], stage);
+            assert!(result["summary"].as_str().unwrap().contains(stage));
+        }
+    }
+
+    #[test]
+    fn preserves_gcc_and_cargo_diagnostics_with_source_paths() {
+        for (diagnostics, file, message) in [
+            (
+                "src/main.c:12:3: error: incompatible pointer type",
+                "src/main.c",
+                "incompatible pointer type",
+            ),
+            (
+                "    Downloading crates ...\n\
+                 error[E0425]: cannot find value `x` in this scope\n\
+                 --> src/main.rs:10:5\n\
+                 warning: unused import\n\
+                 --> src/other.rs:1:1\n\
+                 error: could not compile `demo`",
+                "src/main.rs",
+                "cannot find value",
+            ),
+        ] {
+            let log = format!("==> Starting build()...\n{diagnostics}");
+            let result = analyze("failed", "worker failed exit status: 1", &log);
+            assert_eq!(result["category"], "COMPILE_ERROR");
+            assert_eq!(result["stage"], "build");
+            assert_eq!(result["failed_files"], json!([file]));
+            assert!(result["summary"].as_str().unwrap().contains(message));
+        }
+    }
+
+    #[test]
+    fn records_only_failed_patch_files() {
+        let log = "==> Starting prepare()...\n\
+                   patching file .clang-format\n\
+                   Hunk #1 succeeded at 1 with fuzz 1.\n\
+                   patching file src/main.c\n\
+                   Hunk #1 FAILED at 4.\n\
+                   ==> ERROR: A failure occurred in prepare().";
+        let result = analyze("failed", "worker failed exit status: 1", log);
+        assert_eq!(result["category"], "PATCH_FAILED");
+        assert_eq!(result["stage"], "prepare");
+        assert_eq!(result["failed_files"], json!(["src/main.c"]));
     }
 
     #[test]

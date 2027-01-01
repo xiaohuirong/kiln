@@ -436,7 +436,7 @@ fn transfer(
     timeout: u64,
     log: &fs::File,
 ) -> Result<()> {
-    let mut stream = UnixStream::connect(&worker.socket)?;
+    let mut stream = UnixStream::connect(&worker.socket).context("connect Worker socket")?;
     stream.set_read_timeout(Some(Duration::from_secs(timeout + 60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     remote::frame(&mut stream, json!("build"))?;
