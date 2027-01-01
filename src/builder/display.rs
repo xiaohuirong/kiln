@@ -319,6 +319,45 @@ fn job(out: &mut impl Write, job: &V, show_download_urls: bool) -> Result<()> {
             .collect::<Vec<_>>();
         writeln!(out)?;
         table(out, ["ARTIFACT", "SIZE", "DOWNLOAD URL"], &files)?;
+        if show_download_urls {
+            const PKGINFO_FIELD_ORDER: [&str; 10] = [
+                "pkgname",
+                "pkgver",
+                "pkgdesc",
+                "url",
+                "arch",
+                "license",
+                "depend",
+                "optdepend",
+                "provides",
+                "conflicts",
+            ];
+            let format_row = |key: &str, value: &V| {
+                let value = if value.is_array() {
+                    list_cell(value)
+                } else {
+                    cell(value)
+                };
+                [cell(&json!(key)), value]
+            };
+            for file in artifacts {
+                if let Some(pkginfo) = file["pkginfo"].as_object().filter(|m| !m.is_empty()) {
+                    let mut rows = Vec::with_capacity(pkginfo.len());
+                    for key in PKGINFO_FIELD_ORDER {
+                        if let Some(value) = pkginfo.get(key) {
+                            rows.push(format_row(key, value));
+                        }
+                    }
+                    for (key, value) in pkginfo {
+                        if !PKGINFO_FIELD_ORDER.contains(&key.as_str()) {
+                            rows.push(format_row(key, value));
+                        }
+                    }
+                    writeln!(out, "\n.PKGINFO for {}", cell(&file["name"]))?;
+                    table(out, ["FIELD", "VALUE"], &rows)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -451,6 +490,64 @@ mod tests {
                 data
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn status_verbose_sanitizes_package_metadata() -> Result<()> {
+        let data = json!({"id":42,"status":"success","artifacts":[
+            {"name":"empty.pkg.tar.zst","size":512,"pkginfo":{}},
+            {"name":"demo.pkg.tar.zst","size":2048,"pkginfo":{
+                "conflicts":["old-demo"],
+                "provides":["demo-api=2"],
+                "optdepend":["bash: shell"],
+                "depend":["one\tline","two","two"],
+                "license":["MIT"],
+                "arch":"x86_64",
+                "url":"https://example.org/demo",
+                "pkgdesc":"demo\u{1b}[31m\nline",
+                "pkgver":"2:1.4-3",
+                "pkgname":"demo",
+                "extra_field":"tail",
+            }},
+        ]});
+        let render = |show_download_urls| -> Result<String> {
+            let mut out = Vec::new();
+            View::Job { show_download_urls }.write(&mut out, &data, false)?;
+            Ok(String::from_utf8(out)?)
+        };
+        assert!(!render(false)?.contains(".PKGINFO"));
+        let verbose = render(true)?;
+        assert!(!verbose.contains(".PKGINFO for empty.pkg.tar.zst"));
+        assert!(verbose.contains(".PKGINFO for demo.pkg.tar.zst"));
+        assert!(verbose.contains("demo [31m line"));
+        assert!(verbose.contains("one line, two, two"));
+        assert!(!verbose.contains(['\u{1b}', '\t']));
+        let section = verbose
+            .split(".PKGINFO for demo.pkg.tar.zst\n")
+            .nth(1)
+            .context("missing pkginfo section")?;
+        let rendered_fields = section
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered_fields,
+            vec![
+                "pkgname",
+                "pkgver",
+                "pkgdesc",
+                "url",
+                "arch",
+                "license",
+                "depend",
+                "optdepend",
+                "provides",
+                "conflicts",
+                "extra_field",
+            ]
+        );
         Ok(())
     }
 

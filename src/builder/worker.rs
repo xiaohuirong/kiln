@@ -22,35 +22,42 @@ pub(super) fn inspect_arch_package(
     expected_version: Option<&str>,
     sha256: &str,
     size: u64,
+    warn: impl Fn(&str),
 ) -> Result<V> {
     let name = filename(path)?;
     ensure!(
         allowed_artifact_name(name, "arch-pkg") && path.symlink_metadata()?.is_file(),
         "invalid Worker output"
     );
-    let info = Command::new("bsdtar")
-        .arg("-xOf")
-        .arg(path)
-        .arg(".PKGINFO")
-        .output()?;
-    ensure!(info.status.success(), "invalid Arch package {name}");
-    let data = String::from_utf8(info.stdout)?;
-    let field = |prefix| data.lines().find_map(|line| line.strip_prefix(prefix));
-    let arch = field("arch = ").context("missing package architecture")?;
+    let parsed = pkginfo::read(path).with_context(|| format!("invalid Arch package {name}"))?;
+    let arch = parsed
+        .fields
+        .get("arch")
+        .and_then(V::as_str)
+        .context("missing package architecture")?;
     ensure!(
         arch == "any" || arch == expected_arch,
         "artifact architecture mismatch"
     );
-    let pkgname = field("pkgname = ")
-        .filter(|n| valid(n))
+    let pkgname = parsed
+        .fields
+        .get("pkgname")
+        .and_then(V::as_str)
         .context("invalid package name")?;
-    let pkgver = field("pkgver = ").context("missing package version")?;
+    let pkgver = parsed
+        .fields
+        .get("pkgver")
+        .and_then(V::as_str)
+        .context("missing package version")?;
     if let Some(expected) = expected_version {
         ensure!(
             recipes::pkgbuild::expected_version(expected)
                 == recipes::pkgbuild::expected_version(pkgver),
             "{pkgname}: expected package version {expected}, built {pkgver}"
         );
+    }
+    for message in &parsed.warnings {
+        warn(&format!("==> WARNING: {name}: .PKGINFO {message}"));
     }
     Ok(json!({
         "name": name,
@@ -61,6 +68,7 @@ pub(super) fn inspect_arch_package(
         "media_type": artifact_media_type(name),
         "sha256": sha256,
         "size": size,
+        "pkginfo": V::Object(parsed.fields),
     }))
 }
 
@@ -275,6 +283,9 @@ fn execute(
                 spec["expected_version"].as_str(),
                 &sha,
                 size,
+                |message| {
+                    let _ = writeln!(&*log, "{message}");
+                },
             )?);
         } else {
             artifacts.push(json!({

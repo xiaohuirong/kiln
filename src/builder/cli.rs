@@ -166,7 +166,7 @@ enum CommandLine {
         #[arg(value_name = "ID", value_parser = value_parser!(i64).range(1..))]
         id: i64,
 
-        /// Show full artifact download URLs, including their access tokens.
+        /// Show package metadata and full download URLs, including their access tokens.
         #[arg(long)]
         verbose: bool,
     },

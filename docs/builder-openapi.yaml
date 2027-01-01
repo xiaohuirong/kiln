@@ -327,7 +327,7 @@ paths:
           schema: {type: integer, minimum: 1, maximum: 100, default: 50}
       responses:
         '200':
-          description: Jobs in descending ID order
+          description: Jobs in descending ID order. Artifact entries omit pkginfo.
           content:
             application/json:
               schema:
@@ -531,7 +531,11 @@ paths:
                       sha256: {$ref: '#/components/schemas/Sha256'}
                       size: {type: integer, minimum: 0}
       responses:
-        '200': {$ref: '#/components/responses/Job'}
+        '200':
+          description: Completed job details. Artifact entries omit pkginfo.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Error'}
@@ -788,6 +792,23 @@ components:
         sha256: {$ref: '#/components/schemas/Sha256'}
         size: {type: integer, minimum: 1}
         url: {type: string, format: uri-reference, description: Shareable browser download link}
+        pkginfo: {$ref: '#/components/schemas/PkgInfo'}
+    PkgInfo:
+      type: object
+      description: Optional package summary in job details. List responses (GET /jobs) and job completion responses (POST /jobs/{id}/complete) omit it.
+      required: [pkgname, pkgver, arch]
+      additionalProperties: false
+      properties:
+        pkgname: {type: string}
+        pkgver: {type: string}
+        arch: {type: string}
+        pkgdesc: {type: string}
+        url: {type: string, description: Package homepage}
+        license: {type: array, items: {type: string}}
+        depend: {type: array, items: {type: string}}
+        optdepend: {type: array, items: {type: string}}
+        provides: {type: array, items: {type: string}}
+        conflicts: {type: array, items: {type: string}, description: Mapped from the .PKGINFO conflict key}
     Job:
       type: object
       required: [id, name, arch, profile, kind, labels, tags, status, created, started, finished, worker, error, retries, artifacts]

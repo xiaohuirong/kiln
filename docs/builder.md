@@ -108,7 +108,7 @@ kilnc gc --dry-run
 
 `list`、`status`、`cancel`、`wait`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要，`submit` 默认输出任务 ID，`download` 默认逐行输出本地文件路径，`logs` 默认非阻塞输出最近 200 行日志，`attach` 从指定偏移持续输出实时日志。`list`、`status` 与 `wait` 均展示任务 `name`（`list`/`status` 同时展示 `tags`；历史无 `name`/`tags` 的旧任务在 JSON 中分别返回 `null` 与 `[]`，表格中显示 `-`）。脚本可加 `--json` 获取稳定的结构化 JSON（适用于 `submit`、`download`、`logs` 快照、`wait`、`list`、`status`、`cancel`、`diagnose`、`gc`、`workers`、`health`；`logs -f` 不可与 `--json` 同用）。
 
-`status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token）。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。
+`status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token）。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。新完成的 Arch 包可通过 `status ID --verbose` 查看 `.PKGINFO` 摘要，`status ID --json` 将摘要放在 `artifacts[].pkginfo`。
 
 `submit` 在标准输出默认返回任务 ID；加 `--json` 返回 `{"id", "arch", "kind", "status", "url", "name", "tags"}` 结构化 JSON；加 `--wait` 可在提交后静默等待任务结束（可配合 `--wait-timeout <DURATION>`，退出码与 `wait` 保持一致；与 `--json` 组合时输出终态或超时快照任务 JSON）。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定构建超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。
 
@@ -163,6 +163,8 @@ kilnc gc --dry-run
 API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。`GET /health` 在 `features` 中列出 `["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail"]`，客户端在使用对应特性前可先检查能力声明。
 
 产物清单的 `url` 包含单个产物的下载签名。持有完整链接即可下载该文件，无需登录或添加 HTTP 认证头。更换服务端密钥后，已有链接失效，可查询任务取得新链接。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
+
+任务详情和单任务产物清单可返回 `artifacts[].pkginfo`。其中 `pkgname`、`pkgver`、`arch`、`pkgdesc` 和 `url` 为字符串，`license`、`depend`、`optdepend`、`provides` 和 `conflicts`（映射自 `.PKGINFO` 中的 `conflict` 键）为按包内顺序保留重复项的字符串数组。包主页位于 `pkginfo.url`，下载链接位于 `artifacts[].url`，`artifacts[].size` 仍是产物文件的字节数。任务列表 `GET /jobs` 与完成回执 `POST /api/v1/jobs/{id}/complete` 省略摘要，旧记录和非打包产物也可能没有该字段。`.PKGINFO` 提取失败、超过 64 KiB 或 5 秒，缺失、重复或无效的核心字段（`pkgname`、`pkgver`、`arch`），以及架构或 `expected_version` 不匹配时，Builder 按 fail-closed 拒绝该产物并使任务失败；仅非核心扩展字段的值无效、超过 2048 字节或列表超过 128 项时，省略该字段并记录告警。
 
 ## 目录与 Kiln 接入
 
