@@ -582,7 +582,16 @@ fn transfer(
                     );
                 }
             }
-            remote::receive_kind(&mut stream, output, Some(kind))
+            if namcap_mode != namcap::NamcapMode::Off {
+                writeln!(&*log, "==> [kiln:stage=transfer]")?;
+            }
+            remote::receive_kind(&mut stream, output, Some(kind)).map_err(|error| {
+                if error.is::<std::io::Error>() {
+                    error.context("read Worker socket frame")
+                } else {
+                    error
+                }
+            })
         })();
         done.store(true, Ordering::Relaxed);
         result

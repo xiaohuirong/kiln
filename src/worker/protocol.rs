@@ -1,17 +1,35 @@
 use crate::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 const LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 16 * 1024;
+const LOG_CHUNK_BYTES: usize = 2048;
+
+fn write_log_frames(w: &mut impl Write, mut text: &str) -> Result<()> {
+    while !text.is_empty() {
+        // JSON escape sequences can expand single-byte characters to six bytes.
+        let chunk = namcap::truncate_utf8_bytes(text, LOG_CHUNK_BYTES);
+        let data = serde_json::to_vec(&json!({"log": chunk}))?;
+        ensure!(data.len() < MAX_FRAME_BYTES, "log frame too long");
+        write_frame(w, &data)?;
+        text = &text[chunk.len()..];
+    }
+    Ok(())
+}
+
 pub(crate) fn frame(w: &mut impl Write, v: V) -> Result<()> {
-    let data = serde_json::to_vec(&v)?;
+    write_frame(w, &serde_json::to_vec(&v)?)
+}
+
+fn write_frame(w: &mut impl Write, data: &[u8]) -> Result<()> {
     w.write_all(&(u32::try_from(data.len())?).to_be_bytes())?;
-    w.write_all(&data)?;
+    w.write_all(data)?;
     Ok(())
 }
 pub(crate) fn read(r: &mut impl Read) -> Result<V> {
     let mut size = [0; 4];
     r.read_exact(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
-    ensure!(len < 16384, "frame too long");
+    ensure!(len < MAX_FRAME_BYTES, "frame too long");
     let mut data = vec![0; len];
     r.read_exact(&mut data)?;
     Ok(serde_json::from_slice(&data)?)
@@ -95,7 +113,7 @@ pub(crate) fn receive_kind(
         let mut file = fs::File::create_new(&p)?;
         ensure!(
             std::io::copy(&mut r.take(size), &mut file)? == size,
-            "incomplete file"
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete file")
         );
         if artifact_kind.is_none() {
             file.set_permissions(fs::Permissions::from_mode(
@@ -517,20 +535,8 @@ fn execute_worker(
         ensure!(status.success(), "worker failed {status}");
         if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
             let emit_frame_log = |text: &str| {
-                if !connected {
-                    return;
-                }
-                let mut rest = text;
-                while !rest.is_empty() {
-                    let piece = namcap::truncate_utf8_bytes(rest, 4096);
-                    if piece.is_empty() {
-                        break;
-                    }
-                    if frame(output, json!({"log": piece})).is_err() {
-                        connected = false;
-                        break;
-                    }
-                    rest = &rest[piece.len()..];
+                if connected && write_log_frames(output, text).is_err() {
+                    connected = false;
                 }
             };
             let namcap_res = namcap::run_for_directory(
@@ -751,5 +757,29 @@ impl App {
             return Err(error);
         }
         receive(&mut fs::File::open(output)?, work, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_control_char_heavy_logs_within_16kib_socket_frame_limit() -> Result<()> {
+        // 4000 ESC bytes expand 6x in JSON (\u001b = 6 bytes) to 24,000+ bytes if unsplit.
+        let payload = "\x1b".repeat(4000) + "中文🚀" + &"\x01\x00\x07".repeat(1200);
+        let mut wire = Vec::new();
+        write_log_frames(&mut wire, &payload)?;
+        let mut frames = wire.as_slice();
+        let mut reassembled = String::new();
+        let mut frame_count = 0usize;
+        while !frames.is_empty() {
+            let decoded = read(&mut frames)?;
+            reassembled.push_str(decoded["log"].as_str().unwrap());
+            frame_count += 1;
+        }
+        assert!(frame_count >= 2);
+        assert_eq!(reassembled, payload);
+        Ok(())
     }
 }

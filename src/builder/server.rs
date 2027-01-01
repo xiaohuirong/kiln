@@ -1877,21 +1877,31 @@ impl Service {
         let info = self.job(id)?;
         let status = info["status"].as_str().unwrap_or("");
         let error = info["error"].as_str().unwrap_or("");
+        let namcap_mode: String = self.db()?.query_row(
+            "select namcap_mode from builder_jobs where id=?",
+            [id],
+            |row| row.get(0),
+        )?;
         let log_path = self.job_dir(id).join("build.log");
         let log_text = match fs::File::open(log_path) {
             Ok(mut file) => {
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                let tail: u64 = 128 * 1024;
-                if len > tail {
-                    let _ = file.seek(SeekFrom::Start(len - tail));
-                }
+                // Leave room for the build log alongside up to 256 KiB of namcap output.
+                let tail: u64 = 512 * 1024;
+                let _ = file.seek(SeekFrom::Start(len.saturating_sub(tail)));
                 let mut buf = Vec::new();
                 let _ = file.take(tail).read_to_end(&mut buf);
                 String::from_utf8_lossy(&buf).into_owned()
             }
             Err(_) => String::new(),
         };
-        let analysis = diagnosis::analyze(status, error, &log_text);
+        let analysis = diagnosis::analyze_with_namcap(
+            status,
+            error,
+            &log_text,
+            &namcap_mode,
+            info.get("namcap"),
+        );
         Ok(json_response(
             200,
             json!({

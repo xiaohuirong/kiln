@@ -692,7 +692,7 @@ components:
       properties:
         code: {type: string}
         category: {type: string, examples: [DEPENDENCY_MISSING, CHECKSUM_MISMATCH, COMPILE_ERROR, OOM_KILLED, TIMEOUT, NAMCAP_FAILED]}
-        stage: {type: [string, 'null'], examples: [deps, verify, prepare, build, check, package, namcap]}
+        stage: {type: [string, 'null'], examples: [deps, verify, prepare, build, check, package, namcap, transfer]}
         summary: {type: string}
         missing_dependencies: {type: array, items: {type: string}}
         failed_files: {type: array, items: {type: string}}
@@ -836,7 +836,7 @@ components:
         messages:
           type: array
           maxItems: 64
-          description: 'Prioritized namcap findings (E: first, then diagnostics and W:/I:), capped at 64 entries and 512 bytes per entry within a 16 KiB serialized summary budget.'
+          description: 'Prioritized namcap findings (E: first, then diagnostics and W:/I:), capped at 64 entries and 512 bytes per entry within a 16 KiB serialized summary budget. Any Unicode control character in a message makes the completion request invalid (HTTP 400).'
           items: {type: string, minLength: 1, maxLength: 512}
     Job:
       type: object

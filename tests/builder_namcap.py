@@ -7,8 +7,10 @@ from pathlib import Path
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -197,6 +199,33 @@ case "$base" in
     echo "CMake Error at fake.txt:1 (project):"
     exit 0
     ;;
+  case-esc-flood-*)
+    # P1-1: Emit 3500+ raw ESC bytes in a single write to stress JSON 6x escaping against 16 KiB frame limit.
+    python3 -c 'import sys; sys.stdout.write("case-esc-flood W: " + "\x1b" * 3600 + " end\n")'
+    exit 0
+    ;;
+  case-ctrl-inject-*)
+    # P1-5: Emit OSC 52, NUL, CR, TAB, and C1 CSI controls; worker must sanitize before reporting.
+    python3 -c 'import sys; sys.stdout.write("case-ctrl-inject W: \x1b]52;c;c2VjcmV0\x07nul\x00tab\tcr\rc1\u009b31mclean\n")'
+    exit 0
+    ;;
+  case-cross-*)
+    if [[ -e /etc/pacman.d || -e /etc/makepkg.conf.d ]]; then
+      echo "case-cross E: mounted a host configuration directory"
+    elif [[ "$(cat /etc/ld.so.cache)" != "target cache fixture" ]]; then
+      echo "case-cross E: mounted the wrong shared-library cache"
+    else
+      echo "case-cross I: target cache and isolated configuration directories"
+    fi
+    ;;
+  case-over128k-warn-*)
+    # P1-2: Emit >160 KiB of warn output containing timeout/transport keywords before a post-namcap failure.
+    python3 -c '
+for i in range(1800):
+    print(f"case-over128k-warn I: filler line {i:04d} timed out exit status: 124 connect worker socket " + "x" * 20)
+'
+    exit 0
+    ;;
   *)
     echo "case-default I: ok"
     exit 0
@@ -219,6 +248,71 @@ def run_core_suite():
         sock_real = root / "sock-real.sock"
         sock_stub = root / "sock-stub.sock"
         sock_missing = root / "sock-missing.sock"
+        sock_symlink_db = root / "sock-symlink-db.sock"
+        sock_drop = root / "sock-drop.sock"
+
+        # P1-4: Symlink pacman_db pointing to host /var/lib/pacman must be rejected.
+        symlink_pacman_db = root / "pacman-db-link"
+        os.symlink("/var/lib/pacman", symlink_pacman_db)
+
+        # P1-3: Mock socket worker that completes warn namcap then drops socket mid-artifact transfer.
+        def _send_frame(out, value):
+            raw = json.dumps(value).encode()
+            out.write(struct.pack(">I", len(raw)) + raw)
+            out.flush()
+
+        def _read_frame(inp):
+            hdr = inp.read(4)
+            if len(hdr) < 4:
+                return None
+            return json.loads(inp.read(struct.unpack(">I", hdr)[0]))
+
+        drop_listener = socket.socket(socket.AF_UNIX)
+        drop_listener.bind(str(sock_drop))
+        drop_listener.listen()
+
+        def _handle_drop(conn):
+            try:
+                with conn, conn.makefile("rb") as inp, conn.makefile("wb") as out:
+                    if _read_frame(inp) == "status":
+                        return _send_frame(
+                            out,
+                            {"online": True, "protocol": 1, "arch": ARCH, "busy": False, "cancel": True},
+                        )
+                    _header = _read_frame(inp)
+                    while (part := _read_frame(inp)) is not None:
+                        inp.read(part["len"])
+                    _send_frame(out, {"log": "==> [kiln:stage=namcap]\ndemo W: minor\n==> [kiln:stage=namcap:end]\n"})
+                    _send_frame(
+                        out,
+                        {
+                            "namcap": {
+                                "mode": "warn",
+                                "status": "warnings",
+                                "error_count": 0,
+                                "warning_count": 1,
+                                "info_count": 0,
+                                "truncated": False,
+                                "messages": ["demo W: minor"],
+                            }
+                        },
+                    )
+                    _send_frame(out, {"ready": True})
+                    _send_frame(out, {"path": f"drop-1-1-{ARCH}.pkg.tar.zst", "len": 4096})
+                    out.write(b"partial")
+                    out.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _accept_drop():
+            while True:
+                try:
+                    conn, _ = drop_listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=_handle_drop, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=_accept_drop, daemon=True).start()
 
         # 1. Socket worker with REAL /usr/bin/namcap
         cfg_sock_real = root / "w-sock-real.toml"
@@ -256,6 +350,18 @@ def run_core_suite():
             '[namcap]\n'
             f'binary = "{root / "does-not-exist-namcap"}"\n'
         )
+        # 3b. Socket worker with symlink pacman_db (P1-4)
+        cfg_sock_symlink_db = root / "w-sock-symlink-db.toml"
+        cfg_sock_symlink_db.write_text(
+            f'id = "sock-symlink-db"\n'
+            f'arch = "{ARCH}"\n'
+            'executor = "sandbox"\n'
+            'rootfs = "/"\n'
+            f'socket = "{sock_symlink_db}"\n'
+            'timeout = 120\n'
+            '[namcap]\n'
+            f'pacman_db = "{symlink_pacman_db}"\n'
+        )
 
         # Builder server config
         server_cfg = root / "server.toml"
@@ -280,6 +386,16 @@ def run_core_suite():
             f'arch = "{ARCH}"\n'
             f'socket = "{sock_missing}"\n'
             'labels = ["sock-missing"]\n'
+            '\n'
+            '[workers.sock-symlink-db]\n'
+            f'arch = "{ARCH}"\n'
+            f'socket = "{sock_symlink_db}"\n'
+            'labels = ["sock-symlink-db"]\n'
+            '\n'
+            '[workers.sock-drop]\n'
+            f'arch = "{ARCH}"\n'
+            f'socket = "{sock_drop}"\n'
+            'labels = ["sock-drop"]\n'
         )
 
         client_cfg = root / "client.toml"
@@ -320,9 +436,9 @@ def run_core_suite():
 
         procs = []
         try:
-            for wcfg in (cfg_sock_real, cfg_sock_stub, cfg_sock_missing):
+            for wcfg in (cfg_sock_real, cfg_sock_stub, cfg_sock_missing, cfg_sock_symlink_db):
                 procs.append(subprocess.Popen([BUILDER, "worker", "-c", wcfg]))
-            for spath in (sock_real, sock_stub, sock_missing):
+            for spath in (sock_real, sock_stub, sock_missing, sock_symlink_db, sock_drop):
                 for _ in range(100):
                     if spath.exists():
                         break
@@ -447,6 +563,57 @@ def run_core_suite():
                 assert diag["analysis"]["code"] == "NAMCAP_FAILED", (label, diag)
                 assert diag["analysis"]["stage"] == "namcap", (label, diag)
                 assert diag["job"]["namcap"] == det_s["namcap"], diag
+
+            # --- 2b. P0-1: Real ELF packages with real /usr/bin/namcap + /etc/ld.so.cache ---
+            gcc = shutil.which("gcc") or shutil.which("cc")
+            assert gcc, "gcc/cc required on host to run real ELF namcap regression tests"
+            elf_missing_dep_pb = (
+                "pkgname=real-elf-missing-dep\n"
+                "pkgver=1.0\n"
+                "pkgrel=1\n"
+                f"arch=({ARCH})\n"
+                "license=('MIT')\n"
+                "depends=()\n"
+                "build() {\n"
+                '  printf "int main(void){return 0;}\\n" > main.c\n'
+                "  cc -O2 -Wl,-z,relro,-z,now -o elf-demo main.c\n"
+                "}\n"
+                "package() {\n"
+                '  install -Dm755 elf-demo "$pkgdir/usr/bin/elf-demo"\n'
+                '  install -Dm644 /dev/null "$pkgdir/usr/share/licenses/$pkgname/LICENSE"\n'
+                "}\n"
+            )
+            elf_valid_dep_pb = elf_missing_dep_pb.replace(
+                "pkgname=real-elf-missing-dep", "pkgname=real-elf-valid-dep"
+            ).replace("depends=()", "depends=('glibc')")
+
+            for label in ("sock-real", "agent-real"):
+                # Missing shared library dependency -> real namcap emits E: (requires /etc/ld.so.cache)
+                # and strict mode blocks build!
+                code, acc_em = submit_pkgbuild(base, elf_missing_dep_pb, [label], namcap="strict")
+                assert code == 202, (label, code, acc_em)
+                det_em = wait_job(base, acc_em["id"])
+                assert det_em["status"] == "failed" and det_em["artifacts"] == [], (label, det_em)
+                nc_em = det_em["namcap"]
+                assert nc_em["status"] == "failed" and nc_em["error_count"] >= 1, (label, nc_em)
+                assert any(
+                    "E:" in m and "glibc" in m and "not included" in m for m in nc_em["messages"]
+                ), (label, nc_em)
+                _, diag_em = http_req(base, f"jobs/{acc_em['id']}/diagnosis")
+                assert diag_em["analysis"]["category"] == "NAMCAP_FAILED", (label, diag_em)
+
+                # Properly declared depends=('glibc') -> real namcap passes with 0 errors and 0 warnings!
+                code, acc_ok = submit_pkgbuild(base, elf_valid_dep_pb, [label], namcap="strict")
+                assert code == 202, (label, code, acc_ok)
+                det_ok = wait_job(base, acc_ok["id"])
+                assert det_ok["status"] == "success" and len(det_ok["artifacts"]) == 1, (label, det_ok)
+                nc_ok = det_ok["namcap"]
+                assert (
+                    nc_ok["status"] == "passed"
+                    and nc_ok["error_count"] == 0
+                    and nc_ok["warning_count"] == 0
+                ), (label, nc_ok)
+            print("real ELF namcap regression passed (sock-real + agent-real: missing dep blocked with E:, valid dep passed with 0 warnings)")
 
             # --- 3. Stub namcap matrix across BOTH socket worker and remote agent ---
             for label in ("sock-stub", "agent-stub"):
@@ -602,7 +769,118 @@ def run_core_suite():
                 _, diag_p = http_req(base, f"jobs/{acc_p['id']}/diagnosis")
                 assert diag_p["analysis"]["category"] == "VERSION_MISMATCH", (label, diag_p)
 
-            # --- 4. Missing binary -> skipped in warn, fail-closed in strict ---
+                # 3k. P1-1: Control-char-heavy namcap log (3600+ ESC bytes) does not overflow 16 KiB frame!
+                code, acc_esc = submit_pkgbuild(base, make_pkgbuild("case-esc-flood"), [label], namcap="warn")
+                assert code == 202
+                det_esc = wait_job(base, acc_esc["id"])
+                assert det_esc["status"] == "success" and len(det_esc["artifacts"]) == 1, (label, det_esc)
+                assert det_esc["namcap"]["status"] == "warnings" and det_esc["namcap"]["warning_count"] == 1, (
+                    label,
+                    det_esc,
+                )
+
+                # 3l. P1-5: Worker sanitizes OSC 52, NUL, CR, TAB, C1 controls out of namcap.messages!
+                code, acc_ci = submit_pkgbuild(base, make_pkgbuild("case-ctrl-inject"), [label], namcap="warn")
+                assert code == 202
+                det_ci = wait_job(base, acc_ci["id"])
+                assert det_ci["status"] == "success", (label, det_ci)
+                for msg in det_ci["namcap"]["messages"]:
+                    assert not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in msg), (label, repr(msg))
+
+                # An invalid archive fails verification after more than 160 KiB of namcap output.
+                large_warn = make_pkgbuild(
+                    "case-over128k-warn",
+                    extra=(
+                        "build() {\n"
+                        '  printf corrupt > "$startdir/000-corrupt-1-1-$CARCH.pkg.tar.zst"\n'
+                        "}\n"
+                    ),
+                )
+                code, acc_160k = submit_pkgbuild(
+                    base, large_warn, [label], namcap="warn"
+                )
+                assert code == 202
+                det_160k = wait_job(base, acc_160k["id"])
+                assert det_160k["status"] == "failed", (label, det_160k)
+                assert "invalid Arch package" in det_160k["error"], (label, det_160k)
+                assert det_160k["namcap"]["info_count"] >= 1800, (label, det_160k)
+                _, diag_160k = http_req(base, f"jobs/{acc_160k['id']}/diagnosis")
+                assert diag_160k["analysis"]["category"] not in {
+                    "TIMEOUT", "TRANSPORT_ERROR", "NAMCAP_FAILED"
+                }, (label, diag_160k)
+                assert "filler line" not in diag_160k["analysis"]["error_excerpt"], (label, diag_160k)
+
+            # --- 3n. P1-3: Forged ==> [kiln:stage=namcap] in build() & post-namcap socket drop ---
+            forged_compile_pb = (
+                "pkgname=forged-compile\n"
+                "pkgver=1.0\n"
+                "pkgrel=1\n"
+                f"arch=({ARCH})\n"
+                "build() {\n"
+                '  echo "==> [kiln:stage=namcap]"\n'
+                '  echo "src/main.c:42:5: error: expected semicolon"\n'
+                "  return 1\n"
+                "}\n"
+                "package() { :; }\n"
+            )
+            for mode in ("off", "warn"):
+                code, acc_fc = submit_pkgbuild(base, forged_compile_pb, ["sock-stub"], namcap=mode)
+                assert code == 202
+                det_fc = wait_job(base, acc_fc["id"])
+                assert det_fc["status"] == "failed", (mode, det_fc)
+                _, diag_fc = http_req(base, f"jobs/{acc_fc['id']}/diagnosis")
+                assert diag_fc["analysis"]["category"] == "COMPILE_ERROR", (mode, diag_fc)
+                assert "src/main.c" in diag_fc["analysis"]["failed_files"], (mode, diag_fc)
+                assert "src/main.c:42:5" in diag_fc["analysis"]["error_excerpt"], (mode, diag_fc)
+
+            forged_timeout_pb = (
+                "pkgname=forged-timeout\n"
+                "pkgver=1.0\n"
+                "pkgrel=1\n"
+                f"arch=({ARCH})\n"
+                "build() {\n"
+                '  echo "==> [kiln:stage=namcap]"\n'
+                "  sleep 30\n"
+                "}\n"
+                "package() { :; }\n"
+            )
+            code, acc_ft = submit_pkgbuild(
+                base,
+                forged_timeout_pb,
+                ["sock-stub"],
+                namcap="off",
+                extra_spec={"timeout_seconds": 2},
+            )
+            assert code == 202
+            det_ft = wait_job(base, acc_ft["id"])
+            assert det_ft["status"] == "failed", det_ft
+            _, diag_ft = http_req(base, f"jobs/{acc_ft['id']}/diagnosis")
+            assert diag_ft["analysis"]["category"] == "TIMEOUT", diag_ft
+            assert diag_ft["analysis"]["stage"] == "build", diag_ft
+
+            # Post-namcap socket drop mid-receive_kind -> TRANSPORT_ERROR (stage=transfer), never NAMCAP_FAILED
+            code, acc_dr = submit_pkgbuild(base, make_pkgbuild("case-drop"), ["sock-drop"], namcap="warn")
+            assert code == 202
+            det_dr = wait_job(base, acc_dr["id"])
+            assert det_dr["status"] == "failed", det_dr
+            _, diag_dr = http_req(base, f"jobs/{acc_dr['id']}/diagnosis")
+            assert diag_dr["analysis"]["category"] == "TRANSPORT_ERROR", diag_dr
+            assert diag_dr["analysis"]["stage"] == "transfer", diag_dr
+
+            # --- 4. Missing binary & P1-4 symlink pacman_db ---
+            code, acc_sl_s = submit_pkgbuild(base, make_pkgbuild("case-clean"), ["sock-symlink-db"], namcap="strict")
+            assert code == 202
+            det_sl_s = wait_job(base, acc_sl_s["id"])
+            assert det_sl_s["status"] == "failed" and det_sl_s["artifacts"] == [], det_sl_s
+            assert det_sl_s["namcap"]["status"] == "error", det_sl_s
+            assert any("non-symlink directory" in m for m in det_sl_s["namcap"]["messages"]), det_sl_s
+            _, diag_sl_s = http_req(base, f"jobs/{acc_sl_s['id']}/diagnosis")
+            assert diag_sl_s["analysis"]["category"] == "NAMCAP_FAILED", diag_sl_s
+
+            code, acc_sl_w = submit_pkgbuild(base, make_pkgbuild("case-clean"), ["sock-symlink-db"], namcap="warn")
+            assert code == 202
+            det_sl_w = wait_job(base, acc_sl_w["id"])
+            assert det_sl_w["status"] == "success" and det_sl_w["namcap"]["status"] == "error", det_sl_w
             code, acc_mw = submit_pkgbuild(base, make_pkgbuild("case-clean"), ["sock-missing"], namcap="warn")
             assert code == 202
             det_mw = wait_job(base, acc_mw["id"])
@@ -694,6 +972,27 @@ def run_core_suite():
                     "warning_count": 0, "info_count": 0, "truncated": False,
                     "messages": ["m E: bad"],
                 },
+                # P1-5: Control characters (OSC 52, NUL, CR/LF, TAB, C1) rejected with HTTP 400
+                {
+                    "mode": "strict", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": False,
+                    "messages": ["m W: \x1b]52;c;Zm9v\x07evil"],
+                },
+                {
+                    "mode": "strict", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": False,
+                    "messages": ["m W: nul\x00byte"],
+                },
+                {
+                    "mode": "strict", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": False,
+                    "messages": ["m W: line1\r\nline2"],
+                },
+                {
+                    "mode": "strict", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": False,
+                    "messages": ["m W: c1\u009b31mred"],
+                },
             ]
             for bad in bad_summaries:
                 code, err = http_req(
@@ -702,6 +1001,9 @@ def run_core_suite():
                     {"worker": manual_worker, "status": "success", "artifacts": [receipt], "namcap": bad},
                 )
                 assert code == 400, (bad, code, err)
+            _, uncompleted = http_req(base, f"jobs/{job_v}")
+            assert uncompleted["status"] == "running" and uncompleted["artifacts"] == [], uncompleted
+            assert "namcap" not in uncompleted, uncompleted
 
             # Valid complete returns 200 AND omits namcap & pkginfo from complete response!
             valid_nc = {
@@ -781,6 +1083,7 @@ def run_core_suite():
             )
             assert "Namcap" not in legacy_out, legacy_out
         finally:
+            drop_listener.close()
             for p in procs:
                 p.terminate()
             for p in procs:
@@ -789,6 +1092,80 @@ def run_core_suite():
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait(timeout=5)
+
+
+def run_cross_arch_suite():
+    # Use host tools to build an arch=any fixture while exercising the cross-architecture
+    # namcap path resolution. No target executables are involved.
+    arch = "x86_64" if ARCH == "aarch64" else "aarch64"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        rootfs = root / "target"
+        (rootfs / "etc").mkdir(parents=True)
+        (rootfs / "var/lib/pacman/local").mkdir(parents=True)
+        (rootfs / "usr").symlink_to("/usr", target_is_directory=True)
+        (rootfs / "etc/pacman.conf").write_text("[options]\n")
+        makepkg_conf = Path("/etc/makepkg.conf").read_text()
+        (rootfs / "etc/makepkg.conf").write_text(f'{makepkg_conf}\nCARCH="{arch}"\n')
+        cache = rootfs / "etc/ld.so.cache"
+
+        stub = root / "namcap-stub"
+        stub.write_text(STUB_NAMCAP)
+        stub.chmod(0o755)
+        worker_socket = root / "cross.sock"
+        worker_cfg = root / "worker.toml"
+        worker_cfg.write_text(
+            f'arch = "{arch}"\n'
+            'executor = "sandbox"\n'
+            f'rootfs = "{rootfs}"\n'
+            f'socket = "{worker_socket}"\n'
+            '[namcap]\n'
+            f'binary = "{stub}"\n'
+        )
+        port = free_port()
+        base = f"http://127.0.0.1:{port}"
+        server_cfg = root / "server.toml"
+        server_cfg.write_text(
+            f'listen = "127.0.0.1:{port}"\n'
+            f'storage = "{root / "storage"}"\n'
+            f'key = "{KEY}"\n'
+            '[workers.cross]\n'
+            f'arch = "{arch}"\n'
+            f'socket = "{worker_socket}"\n'
+        )
+        worker = subprocess.Popen([BUILDER, "worker", "-c", worker_cfg])
+        server = subprocess.Popen([BUILDER, "serve", "-c", server_cfg])
+        try:
+            wait_health(base, server)
+            pkgbuild = make_pkgbuild("case-cross").replace(f"arch=({ARCH})", "arch=(any)")
+            for mode, expected_status in (("warn", "success"), ("strict", "failed")):
+                code, accepted = submit_pkgbuild(
+                    base, pkgbuild, [], namcap=mode, extra_spec={"arch": arch}
+                )
+                assert code == 202, (code, accepted)
+                job = wait_job(base, accepted["id"])
+                assert job["status"] == expected_status, job
+                assert bool(job["artifacts"]) == (mode == "warn"), job
+                summary = job["namcap"]
+                assert summary["status"] == "error", summary
+                assert any("refusing to fall back to host ld.so.cache" in msg for msg in summary["messages"]), summary
+
+            cache.write_text("target cache fixture")
+            code, accepted = submit_pkgbuild(
+                base, pkgbuild, [], namcap="strict", extra_spec={"arch": arch}
+            )
+            assert code == 202, (code, accepted)
+            job = wait_job(base, accepted["id"])
+            assert job["status"] == "success", job
+            assert job["namcap"]["status"] == "passed", job
+            assert job["namcap"]["messages"] == [
+                "case-cross I: target cache and isolated configuration directories"
+            ], job
+        finally:
+            server.terminate()
+            worker.terminate()
+            server.wait(timeout=10)
+            worker.wait(timeout=10)
 
 
 def run_policy_suite():
@@ -906,5 +1283,6 @@ def run_policy_suite():
 
 if __name__ == "__main__":
     run_core_suite()
+    run_cross_arch_suite()
     run_policy_suite()
     print("builder namcap ok")

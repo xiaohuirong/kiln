@@ -106,6 +106,7 @@ pub(crate) struct NamcapPaths {
     pub pacman_db: PathBuf,
     pub pacman_conf: PathBuf,
     pub makepkg_conf: PathBuf,
+    pub ld_so_cache: PathBuf,
     pub pacman_d: Option<PathBuf>,
     pub makepkg_conf_d: Option<PathBuf>,
     pub per_package_timeout_secs: u64,
@@ -129,15 +130,35 @@ pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+fn sanitize_message_text(text: &str) -> String {
+    let stripped = diagnosis::strip_ansi(&text.replace('\r', " "));
+    let replaced: String = stripped
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn truncate_message(text: &str, max_bytes: usize) -> (String, bool) {
-    let trimmed = text.trim();
-    if trimmed.len() <= max_bytes {
-        return (trimmed.to_owned(), false);
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
     }
     let ellipsis = "...";
     let body_budget = max_bytes.saturating_sub(ellipsis.len());
-    let prefix = truncate_utf8_bytes(trimmed, body_budget);
+    let prefix = truncate_utf8_bytes(text, body_budget);
     (format!("{prefix}{ellipsis}"), true)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_symlink() && m.is_dir())
+}
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_symlink() && m.is_file())
 }
 
 fn effective_uid() -> Option<u32> {
@@ -239,9 +260,12 @@ pub(crate) fn resolve_paths(cfg: &V, arch: &str, profile: &str) -> Result<Namcap
             policy_makepkg_conf = Some(m_conf);
             let profile_root = chroots_dir.join(profile).join("root");
             let flat_root = chroots_dir.join("root");
-            if profile_root.join("var/lib/pacman").is_dir() {
-                chroot_root = Some(profile_root);
-            } else if is_host_arch && flat_root.join("var/lib/pacman").is_dir() {
+            let profile_db = profile_root.join("var/lib/pacman");
+            if is_host_arch
+                && !is_symlink(&profile_db)
+                && !is_non_symlink_dir(&profile_db)
+                && is_non_symlink_dir(&flat_root.join("var/lib/pacman"))
+            {
                 chroot_root = Some(flat_root);
             } else {
                 // Keep profile_root path for clear error diagnostics if DB is missing.
@@ -254,24 +278,33 @@ pub(crate) fn resolve_paths(cfg: &V, arch: &str, profile: &str) -> Result<Namcap
 
     let pacman_db = if let Some(db) = explicit_db {
         ensure!(
-            db.is_dir(),
-            "configured namcap pacman_db not found: {}",
+            is_non_symlink_dir(&db),
+            "configured namcap pacman_db must be a non-symlink directory: {}",
             db.display()
         );
         db
-    } else if let Some(ref root) = chroot_root
-        && root.join("var/lib/pacman").is_dir()
-    {
-        root.join("var/lib/pacman")
-    } else if is_host_arch && Path::new("/var/lib/pacman").is_dir() {
+    } else if let Some(ref root) = chroot_root {
+        let candidate = root.join("var/lib/pacman");
+        ensure!(
+            !is_symlink(&candidate),
+            "refusing symlink pacman DB at {}",
+            candidate.display()
+        );
+        if is_non_symlink_dir(&candidate) {
+            candidate
+        } else if is_host_arch && is_non_symlink_dir(Path::new("/var/lib/pacman")) {
+            PathBuf::from("/var/lib/pacman")
+        } else {
+            bail!(
+                "target {arch} pacman DB not found at {}; refusing to fall back to host pacman DB",
+                candidate.display()
+            );
+        }
+    } else if is_host_arch && is_non_symlink_dir(Path::new("/var/lib/pacman")) {
         PathBuf::from("/var/lib/pacman")
     } else {
-        let expected = chroot_root.as_ref().map_or_else(
-            || format!("/var/lib/kiln-chroots/{profile}/root/var/lib/pacman"),
-            |r| r.join("var/lib/pacman").display().to_string(),
-        );
         bail!(
-            "target {arch} pacman DB not found at {expected}; refusing to fall back to host pacman DB"
+            "target {arch} pacman DB not found at /var/lib/kiln-chroots/{profile}/root/var/lib/pacman; refusing to fall back to host pacman DB"
         );
     };
 
@@ -283,25 +316,35 @@ pub(crate) fn resolve_paths(cfg: &V, arch: &str, profile: &str) -> Result<Namcap
      -> Result<PathBuf> {
         if let Some(p) = explicit {
             ensure!(
-                p.is_file(),
-                "configured namcap {label} not found: {}",
+                is_non_symlink_file(&p),
+                "configured namcap {label} must be a non-symlink regular file: {}",
                 p.display()
             );
             return Ok(p);
         }
         if let Some(ref root) = chroot_root {
             let candidate = root.join(chroot_rel);
-            if candidate.is_file() {
+            ensure!(
+                !is_symlink(&candidate),
+                "refusing symlink namcap {label} at {}",
+                candidate.display()
+            );
+            if is_non_symlink_file(&candidate) {
                 return Ok(candidate);
             }
         }
-        if let Some(p) = policy_default
-            && p.is_file()
-        {
-            return Ok(p);
+        if let Some(p) = policy_default {
+            ensure!(
+                !is_symlink(&p),
+                "refusing symlink namcap {label} at {}",
+                p.display()
+            );
+            if is_non_symlink_file(&p) {
+                return Ok(p);
+            }
         }
         let host = PathBuf::from(host_default);
-        if is_host_arch && host.is_file() {
+        if is_host_arch && is_non_symlink_file(&host) {
             return Ok(host);
         }
         bail!("namcap {label} not found for {arch}/{profile}")
@@ -321,26 +364,59 @@ pub(crate) fn resolve_paths(cfg: &V, arch: &str, profile: &str) -> Result<Namcap
         "/etc/makepkg.conf",
         "makepkg.conf",
     )?;
-
-    let pick_dir = |chroot_rel: &str, host_default: &str| -> Option<PathBuf> {
-        if let Some(ref root) = chroot_root {
-            let candidate = root.join(chroot_rel);
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
+    let ld_so_cache = if let Some(ref root) = chroot_root {
+        let candidate = root.join("etc/ld.so.cache");
+        ensure!(
+            !is_symlink(&candidate),
+            "refusing symlink ld.so.cache at {}",
+            candidate.display()
+        );
+        if is_non_symlink_file(&candidate) {
+            candidate
+        } else if is_host_arch && is_non_symlink_file(Path::new("/etc/ld.so.cache")) {
+            PathBuf::from("/etc/ld.so.cache")
+        } else {
+            bail!(
+                "target {arch} ld.so.cache not found at {}; refusing to fall back to host ld.so.cache",
+                candidate.display()
+            );
         }
-        let host = PathBuf::from(host_default);
-        host.is_dir().then_some(host)
+    } else if is_host_arch && is_non_symlink_file(Path::new("/etc/ld.so.cache")) {
+        PathBuf::from("/etc/ld.so.cache")
+    } else {
+        bail!("target {arch} ld.so.cache not found; refusing to fall back to host ld.so.cache");
     };
 
-    let pacman_d = pick_dir("etc/pacman.d", "/etc/pacman.d");
-    let makepkg_conf_d = pick_dir("etc/makepkg.conf.d", "/etc/makepkg.conf.d");
+    let pick_dir = |chroot_rel: &str, host_default: &str| -> Result<Option<PathBuf>> {
+        if let Some(ref root) = chroot_root {
+            let candidate = root.join(chroot_rel);
+            ensure!(
+                !is_symlink(&candidate),
+                "refusing symlink namcap directory at {}",
+                candidate.display()
+            );
+            if is_non_symlink_dir(&candidate) {
+                return Ok(Some(candidate));
+            }
+        }
+        if is_host_arch {
+            let host = PathBuf::from(host_default);
+            if is_non_symlink_dir(&host) {
+                return Ok(Some(host));
+            }
+        }
+        Ok(None)
+    };
+
+    let pacman_d = pick_dir("etc/pacman.d", "/etc/pacman.d")?;
+    let makepkg_conf_d = pick_dir("etc/makepkg.conf.d", "/etc/makepkg.conf.d")?;
 
     Ok(NamcapPaths {
         binary,
         pacman_db,
         pacman_conf,
         makepkg_conf,
+        ld_so_cache,
         pacman_d,
         makepkg_conf_d,
         per_package_timeout_secs,
@@ -419,7 +495,9 @@ pub(crate) fn build_command(
         .arg(&paths.pacman_conf)
         .args(["/etc/pacman.conf", "--ro-bind"])
         .arg(&paths.makepkg_conf)
-        .arg("/etc/makepkg.conf");
+        .args(["/etc/makepkg.conf", "--ro-bind"])
+        .arg(&paths.ld_so_cache)
+        .arg("/etc/ld.so.cache");
 
     if let Some(ref pacman_d) = paths.pacman_d {
         cmd.arg("--ro-bind").arg(pacman_d).arg("/etc/pacman.d");
@@ -536,7 +614,7 @@ impl SummaryBuilder {
     }
 
     fn push_diagnostic(&mut self, message: &str) {
-        let sanitized = sanitize_notice_text(message);
+        let sanitized = sanitize_message_text(&sanitize_notice_text(message));
         let (clean, was_cut) = truncate_message(&sanitized, MAX_MESSAGE_BYTES);
         if was_cut {
             self.truncated = true;
@@ -689,16 +767,15 @@ fn split_complete_utf8(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
 }
 
 fn process_parsed_line(line: &str, builder: &mut SummaryBuilder) {
-    let clean = diagnosis::strip_ansi(line);
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
+    let clean = sanitize_message_text(line);
+    if clean.is_empty() {
         return;
     }
-    if let Some(level) = classify_line(trimmed) {
-        builder.push_finding(level, trimmed);
-    } else if is_internal_error_line(trimmed) {
+    if let Some(level) = classify_line(&clean) {
+        builder.push_finding(level, &clean);
+    } else if is_internal_error_line(&clean) {
         builder.had_error = true;
-        builder.push_diagnostic(trimmed);
+        builder.push_diagnostic(&clean);
     }
 }
 
@@ -846,10 +923,22 @@ pub(crate) fn run_for_directory(
 ) -> Result<NamcapRunResult> {
     ensure!(mode != NamcapMode::Off, "namcap mode is off");
     let mut log = LogCap::new(emit_log);
+    log.write_meta("\n==> [kiln:stage=namcap]\n");
+    let result = check_packages(cfg, arch, profile, artifact_dir, mode, cancel, &mut log);
+    log.write_meta("\n==> [kiln:stage=namcap:end]\n");
+    result
+}
+
+fn check_packages(
+    cfg: &V,
+    arch: &str,
+    profile: &str,
+    artifact_dir: &Path,
+    mode: NamcapMode,
+    cancel: Option<&AtomicBool>,
+    log: &mut LogCap<impl FnMut(&str)>,
+) -> Result<NamcapRunResult> {
     let mut builder = SummaryBuilder::default();
-
-    log.write_meta("==> [kiln:stage=namcap]\n");
-
     // Gather .pkg.tar.* entries and refuse symlinks or non-regular files before running namcap.
     let mut packages = Vec::new();
     for path in entries(artifact_dir)? {
@@ -967,7 +1056,7 @@ pub(crate) fn run_for_directory(
             pkg,
             pkg_timeout,
             cancel,
-            &mut log,
+            log,
             &mut builder,
         ) {
             Ok(PackageRunOutcome::Cancelled) => bail!("build cancelled"),
@@ -1173,6 +1262,10 @@ pub(crate) fn validate_summary(value: &V, expected_mode: NamcapMode) -> Result<V
             !text.is_empty() && text.len() <= MAX_MESSAGE_BYTES,
             "namcap message must be 1..={MAX_MESSAGE_BYTES} bytes"
         );
+        ensure!(
+            !text.chars().any(char::is_control),
+            "namcap message must not contain control characters"
+        );
         messages.push(text.to_owned());
     }
 
@@ -1317,6 +1410,7 @@ mod tests {
         fs::create_dir_all(arm_chroot.join("etc/makepkg.conf.d"))?;
         fs::write(arm_chroot.join("etc/pacman.conf"), "[options]\n")?;
         fs::write(arm_chroot.join("etc/makepkg.conf"), "CARCH=aarch64\n")?;
+        fs::write(arm_chroot.join("etc/ld.so.cache"), b"fake-arm-ld-cache")?;
 
         let pkg = dir.join("demo-1-1-aarch64.pkg.tar.zst");
         fs::write(&pkg, b"dummy")?;
@@ -1331,6 +1425,7 @@ mod tests {
         assert_eq!(paths.pacman_db, arm_chroot.join("var/lib/pacman"));
         assert_eq!(paths.pacman_conf, arm_chroot.join("etc/pacman.conf"));
         assert_eq!(paths.makepkg_conf, arm_chroot.join("etc/makepkg.conf"));
+        assert_eq!(paths.ld_so_cache, arm_chroot.join("etc/ld.so.cache"));
 
         // Reject symlink artifact before executing namcap.
         let err = build_command(&paths, &link, 30).unwrap_err();
@@ -1366,7 +1461,7 @@ mod tests {
                 "missing sandbox arg {required:?} in {args:?}"
             );
         }
-        // Verify ARM chroot pacman DB is bound read-only to /var/lib/pacman inside bwrap.
+        // Verify ARM chroot pacman DB and ld.so.cache are bound read-only inside bwrap.
         let bind_pos = args.windows(3).position(|w| {
             w[0] == "--ro-bind"
                 && w[1] == arm_chroot.join("var/lib/pacman").to_string_lossy()
@@ -1376,26 +1471,85 @@ mod tests {
             bind_pos.is_some(),
             "ARM pacman DB ro-bind missing: {args:?}"
         );
+        let ld_cache_pos = args.windows(3).position(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == arm_chroot.join("etc/ld.so.cache").to_string_lossy()
+                && w[2] == "/etc/ld.so.cache"
+        });
+        assert!(
+            ld_cache_pos.is_some(),
+            "ARM ld.so.cache ro-bind missing: {args:?}"
+        );
         assert!(
             !args.iter().any(|a| a == "--share-net"),
             "must stay offline"
         );
+
+        let cross_arch = if std::env::consts::ARCH == "aarch64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
 
         // Cross-arch without ARM pacman DB must refuse fallback to host /var/lib/pacman.
         let missing_arm_cfg = json!({
             "executor": "sandbox",
             "rootfs": dir.join("missing-arm-rootfs").to_string_lossy(),
         });
-        let cross_arch = if std::env::consts::ARCH == "aarch64" {
-            "x86_64"
-        } else {
-            "aarch64"
-        };
         let err = resolve_paths(&missing_arm_cfg, cross_arch, &format!("extra-{cross_arch}"))
             .unwrap_err();
         assert!(
             err.to_string()
                 .contains("refusing to fall back to host pacman DB"),
+            "{err:#}"
+        );
+
+        // Cross-arch with pacman DB/configs but missing ld.so.cache must refuse host fallback.
+        let no_cache_chroot = dir.join("arm-no-ldcache");
+        fs::create_dir_all(no_cache_chroot.join("var/lib/pacman"))?;
+        fs::create_dir_all(no_cache_chroot.join("etc"))?;
+        fs::write(no_cache_chroot.join("etc/pacman.conf"), "[options]\n")?;
+        fs::write(no_cache_chroot.join("etc/makepkg.conf"), "CARCH=aarch64\n")?;
+        let no_cache_cfg = json!({
+            "executor": "sandbox",
+            "rootfs": no_cache_chroot.to_string_lossy(),
+        });
+        let err =
+            resolve_paths(&no_cache_cfg, cross_arch, &format!("extra-{cross_arch}")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to fall back to host ld.so.cache"),
+            "{err:#}"
+        );
+
+        // Cross-arch with ld.so.cache but without etc/pacman.d or etc/makepkg.conf.d must NOT
+        // fall back to host /etc/pacman.d or /etc/makepkg.conf.d.
+        fs::write(no_cache_chroot.join("etc/ld.so.cache"), b"arm-cache")?;
+        let cross_paths = resolve_paths(&no_cache_cfg, cross_arch, &format!("extra-{cross_arch}"))?;
+        assert_eq!(cross_paths.pacman_d, None);
+        assert_eq!(cross_paths.makepkg_conf_d, None);
+
+        // Symlink pacman_db and target ld.so.cache must be rejected.
+        let db_link = dir.join("pacman-db-symlink");
+        symlink(arm_chroot.join("var/lib/pacman"), &db_link)?;
+        let symlink_db_cfg = json!({
+            "executor": "sandbox",
+            "rootfs": arm_chroot.to_string_lossy(),
+            "namcap": {
+                "pacman_db": db_link.to_string_lossy(),
+            }
+        });
+        let err =
+            resolve_paths(&symlink_db_cfg, cross_arch, &format!("extra-{cross_arch}")).unwrap_err();
+        assert!(err.to_string().contains("non-symlink directory"), "{err:#}");
+
+        let cache_link = no_cache_chroot.join("etc/ld.so.cache");
+        fs::remove_file(&cache_link)?;
+        symlink(arm_chroot.join("etc/ld.so.cache"), &cache_link)?;
+        let err =
+            resolve_paths(&no_cache_cfg, cross_arch, &format!("extra-{cross_arch}")).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing symlink ld.so.cache"),
             "{err:#}"
         );
 
@@ -1482,6 +1636,43 @@ mod tests {
                 NamcapMode::Warn,
                 "16384-byte limit",
             ),
+            // Control characters (OSC 52, NUL, CR/LF, tab, C1 CSI) rejected on server
+            (
+                json!({
+                    "mode": "warn", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": false,
+                    "messages": ["demo W: \x1b]52;c;Zm9v\x07bad"]
+                }),
+                NamcapMode::Warn,
+                "control characters",
+            ),
+            (
+                json!({
+                    "mode": "warn", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": false,
+                    "messages": ["demo W: nul\x00byte"]
+                }),
+                NamcapMode::Warn,
+                "control characters",
+            ),
+            (
+                json!({
+                    "mode": "warn", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": false,
+                    "messages": ["demo W: cr\r\nlf"]
+                }),
+                NamcapMode::Warn,
+                "control characters",
+            ),
+            (
+                json!({
+                    "mode": "warn", "status": "warnings", "error_count": 0,
+                    "warning_count": 1, "info_count": 0, "truncated": false,
+                    "messages": ["demo W: c1\u{009b}31mred"]
+                }),
+                NamcapMode::Warn,
+                "control characters",
+            ),
         ];
         for (payload, expected_mode, expected_err) in cases {
             let err = validate_summary(&payload, expected_mode).unwrap_err();
@@ -1490,6 +1681,21 @@ mod tests {
                 "expected {expected_err:?}, got {err:#}"
             );
         }
+
+        // Worker-side sanitization removes ANSI/OSC and collapses remaining control chars.
+        let mut builder = SummaryBuilder::default();
+        process_parsed_line(
+            "demo W: \x1b]52;c;c2VjcmV0\x07msg\x00with\ttab\rand\u{009b}31mC1",
+            &mut builder,
+        );
+        let sanitized = builder.build(NamcapMode::Warn);
+        let msg = sanitized["messages"][0].as_str().unwrap();
+        assert!(
+            !msg.chars().any(char::is_control),
+            "leaked control: {msg:?}"
+        );
+        assert_eq!(msg, "demo W: msg with tab and 31mC1");
+        assert_eq!(validate_summary(&sanitized, NamcapMode::Warn)?, sanitized);
         Ok(())
     }
 }
