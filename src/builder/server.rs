@@ -1888,51 +1888,54 @@ impl Service {
         let body = spec.to_string();
         let fingerprint = format!("{:x}", Sha256::digest(&body));
         if let Some(request) = key {
-            let previous: Option<(
-                i64,
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-            )> = tx
+            struct PreviousSubmission {
+                id: i64,
+                fingerprint: String,
+                status: String,
+                arch: String,
+                kind: String,
+                name: Option<String>,
+                tags_json: Option<String>,
+            }
+
+            let previous = tx
                 .query_row(
                     "select j.id,r.fingerprint,j.status,j.arch,j.kind,j.name,j.tags
                      from builder_requests r join builder_jobs j on j.id=r.job
                      where r.request_key=?",
                     [request],
                     |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
+                        Ok(PreviousSubmission {
+                            id: r.get(0)?,
+                            fingerprint: r.get(1)?,
+                            status: r.get(2)?,
+                            arch: r.get(3)?,
+                            kind: r.get(4)?,
+                            name: r.get(5)?,
+                            tags_json: r.get(6)?,
+                        })
                     },
                 )
                 .optional()?;
-            if let Some((id, old, status, arch, kind, name, tags_raw)) = previous {
-                if old != fingerprint {
+            if let Some(previous) = previous {
+                if previous.fingerprint != fingerprint {
                     return Err(ApiError::new(
                         409,
                         "idempotency_conflict",
                         "request key is bound to a different job input",
                     ));
                 }
-                let tags = tags_raw
+                let tags = previous
+                    .tags_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
                     .unwrap_or_default();
                 return Ok(SubmittedJob {
-                    id,
-                    status,
-                    arch,
-                    kind,
-                    name: name.filter(|v| !v.is_empty()),
+                    id: previous.id,
+                    status: previous.status,
+                    arch: previous.arch,
+                    kind: previous.kind,
+                    name: previous.name.filter(|v| !v.is_empty()),
                     tags,
                 });
             }
