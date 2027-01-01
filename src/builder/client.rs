@@ -274,21 +274,30 @@ impl Client {
         Ok(())
     }
 
-    pub fn submit(&self, pkgbuild: &Path, mut spec: V) -> Result<i64> {
+    pub fn submit(&self, pkgbuild: &Path, spec: V) -> Result<i64> {
+        let accepted = self.submit_response(pkgbuild, spec)?;
+        accepted["id"]
+            .as_i64()
+            .filter(|i| *i > 0)
+            .context("builder did not return a job ID")
+    }
+
+    pub fn submit_response(&self, pkgbuild: &Path, mut spec: V) -> Result<V> {
         ensure!(
             (1..=MIB).contains(&pkgbuild.metadata()?.len()),
             "invalid PKGBUILD size"
         );
         spec["pkgbuild"] = json!(self.upload(pkgbuild)?);
-        self.submit_spec(spec)
+        self.submit_spec_response(spec)
     }
 
-    pub fn submit_spec(&self, spec: V) -> Result<i64> {
+    pub fn submit_spec_response(&self, spec: V) -> Result<V> {
         let accepted = self.post("/api/v1/jobs", &spec)?;
         accepted["id"]
             .as_i64()
             .filter(|i| *i > 0)
-            .context("builder did not return a job ID")
+            .context("builder did not return a job ID")?;
+        Ok(accepted)
     }
 
     pub fn status(&self, id: i64) -> Result<V> {
@@ -313,6 +322,33 @@ impl Client {
             .as_u64()
             .filter(|n| *n >= offset)
             .context("invalid log offset")?;
+        output.write_all(
+            page["text"]
+                .as_str()
+                .context("invalid log output")?
+                .as_bytes(),
+        )?;
+        output.flush()?;
+        Ok((
+            next,
+            page["status"]
+                .as_str()
+                .context("invalid build status")?
+                .to_owned(),
+        ))
+    }
+
+    pub fn logs_tail_page(&self, id: i64, tail: u64) -> Result<V> {
+        self.get(&format!("/api/v1/jobs/{id}/log?tail={tail}"))
+    }
+
+    pub fn logs_tail(&self, id: i64, tail: u64, output: &mut impl Write) -> Result<(u64, String)> {
+        let page = self.logs_tail_page(id, tail)?;
+        let start = page["offset"].as_u64().context("invalid log offset")?;
+        let next = page["next_offset"]
+            .as_u64()
+            .filter(|n| *n >= start)
+            .context("invalid log next_offset")?;
         output.write_all(
             page["text"]
                 .as_str()

@@ -535,7 +535,7 @@ heartbeat_seconds = 2
     try:
         burl = f"http://{builder_addr}"
         health = await_until(lambda: http_req(f"{burl}/api/v1/health", api_key, expected=200))
-        assert {"job_kinds", "remote_workers", "diagnosis", "gc"} <= set(health["features"]), health
+        assert {"job_kinds", "remote_workers", "diagnosis", "gc", "log_tail"} <= set(health["features"]), health
 
         # Verify built-in kilnd Dashboard HTML at GET /
         dash = http_req(f"{burl}/", raw=True, expected=200)
@@ -631,26 +631,32 @@ heartbeat_seconds = 2
         assert [j["id"] for j in filtered_img["jobs"]] == [int(img_job)], filtered_img
 
         # By contrast, passing the same value via --label MUST block matching against img-kvm-01.
-        unmatched_label_job = subprocess.check_output(
-            [
-                kilnc,
-                "-c",
-                client_cfg,
-                "submit",
-                "--kind",
-                "image",
-                "--arch",
-                "x86_64",
-                "--label",
-                "unmatched-display-tag",
-                "--pkgbuild",
-                str(job_dir),
-                "--file",
-                "image.conf",
-            ],
-            text=True,
-            timeout=15,
-        ).strip()
+        unmatched_submit = json.loads(
+            subprocess.check_output(
+                [
+                    kilnc,
+                    "-c",
+                    client_cfg,
+                    "submit",
+                    "--json",
+                    "--kind",
+                    "image",
+                    "--arch",
+                    "x86_64",
+                    "--label",
+                    "unmatched-display-tag",
+                    "--pkgbuild",
+                    str(job_dir),
+                    "--file",
+                    "image.conf",
+                ],
+                text=True,
+                timeout=15,
+            )
+        )
+        assert unmatched_submit["kind"] == "image" and unmatched_submit["arch"] == "x86_64"
+        assert unmatched_submit["name"] is None and unmatched_submit["tags"] == [], unmatched_submit
+        unmatched_label_job = str(unmatched_submit["id"])
         time.sleep(1.5)
         unmatched_st = json.loads(
             subprocess.check_output(
@@ -669,13 +675,40 @@ heartbeat_seconds = 2
         qcow_bytes = http_req(arts["arch-cloud.qcow2"]["url"], raw=True, expected=200)
         assert hashlib.sha256(qcow_bytes).hexdigest() == arts["arch-cloud.qcow2"]["sha256"]
 
-        # kilnc download verifies SHA-256 for generic image artifacts
+        # kilnc download verifies SHA-256 for generic image artifacts (default and --json)
         dl_dir = root / "img-downloads"
         subprocess.run(
             [kilnc, "-c", client_cfg, "download", img_job, "--output", str(dl_dir)],
             check=True,
         )
         assert (dl_dir / "arch-cloud.qcow2").read_bytes() == qcow_bytes
+
+        dl_json_dir = root / "img-downloads-json"
+        dl_json = json.loads(
+            subprocess.check_output(
+                [kilnc, "-c", client_cfg, "download", img_job, "--output", str(dl_json_dir), "--json"],
+                text=True,
+                timeout=15,
+            )
+        )
+        assert dl_json["id"] == int(img_job) and dl_json["output"] == str(dl_json_dir)
+        by_name = {f["name"]: f for f in dl_json["artifacts"]}
+        assert set(by_name) == {"arch-cloud.qcow2", "arch-live.iso"}
+        assert by_name["arch-cloud.qcow2"]["sha256"] == arts["arch-cloud.qcow2"]["sha256"]
+        assert Path(by_name["arch-cloud.qcow2"]["path"]).read_bytes() == qcow_bytes
+
+        # Partial download failure with --json writes error to stderr and emits no partial stdout JSON
+        conflict_dir = root / "img-downloads-conflict"
+        conflict_dir.mkdir()
+        (conflict_dir / "arch-live.iso").write_bytes(b"corrupted-existing-file")
+        partial_fail = subprocess.run(
+            [kilnc, "-c", client_cfg, "download", img_job, "--output", str(conflict_dir), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert partial_fail.returncode != 0 and not partial_fail.stdout, partial_fail
+        assert "arch-live.iso" in partial_fail.stderr and "different contents" in partial_fail.stderr
 
         # Submit failing custom job routed to aarch64 remote agent and verify kilnc diagnose
         custom_dir = root / "custom-recipe"

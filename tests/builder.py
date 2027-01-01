@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import struct
@@ -45,6 +46,10 @@ with tempfile.TemporaryDirectory() as directory:
     modes = {}
     cancelled = threading.Event()
     started = threading.Event()
+    stream_ready = threading.Event()
+    stream_continue = threading.Event()
+    hold_started = threading.Event()
+    hold_release = threading.Event()
 
     def daemon(path, arch):
         listener = socket.socket(socket.AF_UNIX)
@@ -77,7 +82,25 @@ with tempfile.TemporaryDirectory() as directory:
                         assert inp.read(1) == b"\x01"
                         cancelled.set()
                         return frame(out, {"error": "cancel received"})
-                    if b"pkgname=pin-test" in files["work/PKGBUILD"]:
+                    if b"pkgname=hold-wait" in files["work/PKGBUILD"]:
+                        hold_started.set()
+                        hold_release.wait(15)
+                        package = archive(root / (arch + "-hold"), "demo", "1-1", arch)
+                        package_name, contents = package.name, package.read_bytes()
+                    elif b"pkgname=stream-log" in files["work/PKGBUILD"]:
+                        batch1 = "".join(f"line-{i:04d}-中文\n" for i in range(1, 251))
+                        frame(out, {"log": batch1})
+                        stream_ready.set()
+                        assert stream_continue.wait(15)
+                        for start_line in range(251, 351, 10):
+                            chunk = "".join(
+                                f"line-{i:04d}-中文\n" for i in range(start_line, start_line + 10)
+                            )
+                            frame(out, {"log": chunk})
+                            time.sleep(0.03)
+                        package = archive(root / (arch + "-stream"), "demo", "1-1", arch)
+                        package_name, contents = package.name, package.read_bytes()
+                    elif b"pkgname=pin-test" in files["work/PKGBUILD"]:
                         with tempfile.TemporaryDirectory(dir=root) as build_dir:
                             build_dir = Path(build_dir)
                             (build_dir / "PKGBUILD").write_bytes(files["work/PKGBUILD"])
@@ -229,15 +252,17 @@ key_file="{root / 'key'}"
         assert "key_file" in overview and "inline string" in overview
         assert cli("-c", missing, "help") == overview
         assert cli("-c", missing) == overview
-        for command in ("submit", "status", "list", "cancel", "attach",
+        for command in ("submit", "status", "list", "cancel", "logs", "wait", "attach",
                         "download", "workers", "health"):
             help_text = cli(command, "-c", missing, "--help")
             assert f"Usage: kilnc {command}" in help_text
             assert cli("-c", missing, "help", command) == help_text
         assert all(flag in cli("help", "submit") for flag in
-                   ("--pkgbuild", "--arch", "--dependency", "--revision", "--timeout", "--name", "--tag"))
+                   ("--pkgbuild", "--arch", "--dependency", "--revision", "--timeout", "--name", "--tag", "--wait"))
         assert all(flag in cli("help", "list") for flag in
                    ("--before", "--status", "--arch", "--tag", "--limit"))
+        assert all(flag in cli("help", "logs") for flag in ("--tail", "--follow"))
+        assert "--timeout" in cli("help", "wait")
         assert "reading config" in cli_error("-c", missing, "submit")
         assert "invalid value" in cli_error("-c", missing, "status", "0")
         assert "unrecognized subcommand" in cli_error("-c", missing, "stat")
@@ -297,6 +322,15 @@ key_file="{root / 'key'}"
         assert files[f"deps/{dep.name}"] == files["deps/remote-1-1-any.pkg.tar.xz"]
         cli("download", job, "--output", "downloads")
         artifact = result["artifacts"][0]
+        dl_json = cli_json("download", job, "--output", "downloads-json")
+        assert dl_json["id"] == int(job) and dl_json["output"] == "downloads-json"
+        assert len(dl_json["artifacts"]) == 1
+        dl_file = dl_json["artifacts"][0]
+        assert dl_file["name"] == artifact["name"]
+        assert dl_file["size"] == artifact["size"]
+        assert dl_file["sha256"] == artifact["sha256"]
+        assert Path(root / dl_file["path"]).is_file()
+        assert hashlib.sha256((root / dl_file["path"]).read_bytes()).hexdigest() == artifact["sha256"]
         details = cli("status", job)
         assert details.startswith("FIELD") and artifact["name"] in details
         assert "Name" in details and "demo" in details and "Tags" in details
@@ -578,7 +612,7 @@ package() {{ install -Dm644 upstream/value "$pkgdir/usr/share/pin-test/value"; }
             else:
                 raise AssertionError(f"accepted invalid status filter: {bad_status}")
 
-        # Legacy SQLite table migration (without name/tags columns) works seamlessly
+        # Legacy SQLite table migration (without name/tags columns) works seamlessly (including kilnc wait)
         legacy_storage = root / "legacy-storage"
         legacy_storage.mkdir()
         legacy_db = legacy_storage / "builder.db"
@@ -614,10 +648,235 @@ allow_remote_workers=true
             assert "1   -" in legacy_row or "1  -" in legacy_row, legacy_row
             assert "legacy-worker  -" in legacy_row, legacy_row
             assert cli_json("-c", legacy_cli_cfg, "list", "--tag", "release")["jobs"] == []
+
+            legacy_wait_txt = cli("-c", legacy_cli_cfg, "wait", "1")
+            assert legacy_wait_txt.startswith("ID  NAME") and "1   -     success" in legacy_wait_txt or "1  -     success" in legacy_wait_txt, legacy_wait_txt
+            legacy_wait_json = cli_json("-c", legacy_cli_cfg, "wait", "1")
+            assert legacy_wait_json["ok"] is True and legacy_wait_json["jobs"][0]["name"] is None
         finally:
             legacy_proc.terminate()
             legacy_proc.wait(timeout=10)
-        print("builder API, CLI, arch routing, uploads and URLs, logs, cancellation, downloads, restart and Kiln bridge OK")
+
+        # PR-2: submit --json (with name/tags), non-blocking logs --tail, seamless logs -f, wait, and submit --wait
+        submitted_json = cli_json(
+            "submit", "--pkgbuild", root, "--arch", "x86_64",
+            "--name", "pr2-named", "--tag", "pr2", "--tag", "smoke",
+        )
+        assert isinstance(submitted_json["id"], int) and submitted_json["id"] > 0
+        assert submitted_json["arch"] == "x86_64" and submitted_json["kind"] == "arch-pkg"
+        assert submitted_json["status"] == "queued"
+        assert submitted_json["name"] == "pr2-named" and submitted_json["tags"] == ["pr2", "smoke"]
+        assert submitted_json["url"].endswith(f"/api/v1/jobs/{submitted_json['id']}")
+
+        # Streaming log job: test non-blocking logs --tail while running and seamless logs -f
+        stream_dir = root / "stream-log"
+        stream_dir.mkdir()
+        (stream_dir / "PKGBUILD").write_text("pkgname=stream-log\n")
+        stream_job = cli("submit", "--pkgbuild", stream_dir, "--arch", "x86_64").strip()
+        assert stream_ready.wait(10)
+        await_result(lambda: len(cli("logs", stream_job, "--tail", "5").splitlines()) == 5)
+
+        default_tail = cli("logs", stream_job).splitlines()
+        assert len(default_tail) == 200, len(default_tail)
+        assert default_tail[0] == "line-0051-中文" and default_tail[-1] == "line-0250-中文"
+
+        small_tail = cli("logs", stream_job, "--tail", "10").splitlines()
+        assert small_tail == [f"line-{i:04d}-中文" for i in range(241, 251)]
+        assert cli("logs", stream_job, "--tail", "0") == ""
+
+        tail_json = cli_json("logs", stream_job, "--tail", "5")
+        assert tail_json["id"] == int(stream_job) and tail_json["status"] == "running"
+        assert tail_json["next_offset"] > tail_json["offset"]
+        assert tail_json["text"].splitlines() == [f"line-{i:04d}-中文" for i in range(246, 251)]
+
+        bad_logs_json = subprocess.run(
+            [client, "logs", stream_job, "-f", "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=10,
+        )
+        assert bad_logs_json.returncode == 2 and not bad_logs_json.stdout and "--follow" in bad_logs_json.stderr
+
+        try:
+            api(service_address, f"/api/v1/jobs/{stream_job}/log?tail=5&offset=0", key)
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
+        else:
+            raise AssertionError("tail and offset together should fail with 400")
+
+        follow_proc = subprocess.Popen(
+            [client, "logs", stream_job, "--tail", "20", "-f"],
+            cwd=root, env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        follow_zero_proc = subprocess.Popen(
+            [client, "logs", stream_job, "--tail", "0", "-f"],
+            cwd=root, env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.4)
+        stream_continue.set()
+        follow_out, follow_err = follow_proc.communicate(timeout=15)
+        follow_zero_out, follow_zero_err = follow_zero_proc.communicate(timeout=15)
+        assert follow_proc.returncode == 0 and not follow_err, (follow_proc.returncode, follow_err)
+        assert follow_zero_proc.returncode == 0 and not follow_zero_err, (follow_zero_proc.returncode, follow_zero_err)
+        expected_follow = [f"line-{i:04d}-中文" for i in range(231, 351)] + ["compile finished"]
+        assert follow_out.splitlines() == expected_follow, (
+            len(follow_out.splitlines()), follow_out.splitlines()[:5], follow_out.splitlines()[-5:]
+        )
+        expected_zero_follow = [f"line-{i:04d}-中文" for i in range(251, 351)] + ["compile finished"]
+        assert follow_zero_out.splitlines() == expected_zero_follow, (
+            len(follow_zero_out.splitlines()), follow_zero_out.splitlines()[:5]
+        )
+
+        # logs --tail on finished job exits immediately with trailing lines
+        assert cli("logs", stream_job, "--tail", "3").splitlines() == [
+            "line-0349-中文", "line-0350-中文", "compile finished"
+        ]
+        assert cli("logs", stream_job, "--tail", "2", "-f").splitlines() == [
+            "line-0350-中文", "compile finished"
+        ]
+
+        # P1-2 regression: worst-case escape log (>2 MiB of ", 0xFF, \x1b) clamps tail limit to 1 MiB (<8 MiB JSON)
+        heavy_log_path = root / "storage/jobs" / str(submitted_json["id"]) / "build.log"
+        assert subprocess.run(
+            [client, "wait", str(submitted_json["id"])],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        ).returncode == 0
+        heavy_chunk = (b'\x1b"\xff\x1b' * 1024) + b"\n"
+        heavy_log_path.write_bytes(heavy_chunk * 600)
+        heavy_req = urllib.request.Request(
+            f"http://{service_address}/api/v1/jobs/{submitted_json['id']}/log?tail=10000&limit=4194304",
+            headers={"Authorization": "Bearer " + key},
+        )
+        with urllib.request.urlopen(heavy_req, timeout=10) as heavy_resp:
+            heavy_raw = heavy_resp.read()
+        assert len(heavy_raw) < 8 * 1024 * 1024, len(heavy_raw)
+        heavy_page = json.loads(heavy_raw)
+        assert heavy_page["next_offset"] - heavy_page["offset"] <= 1024 * 1024, heavy_page
+        heavy_cli_page = cli_json("logs", str(submitted_json["id"]), "--tail", "10000")
+        assert heavy_cli_page["next_offset"] == heavy_page["next_offset"]
+
+        # wait: single success (showing NAME), deduplicated multi-job all success, mixed failure/cancel, timeout, unknown ID
+        single_wait = subprocess.run(
+            [client, "wait", str(submitted_json["id"])],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert single_wait.returncode == 0 and single_wait.stdout.startswith("ID  NAME")
+        assert "pr2-named" in single_wait.stdout and "success" in single_wait.stdout
+        assert "compile finished" not in single_wait.stdout
+
+        multi_wait = subprocess.run(
+            [client, "wait", str(submitted_json["id"]), stream_job, stream_job, "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert multi_wait.returncode == 0, multi_wait
+        multi_data = json.loads(multi_wait.stdout)
+        assert multi_data["ok"] is True and multi_data["timed_out"] is False and multi_data["unfinished"] == []
+        assert multi_data["summary"]["total"] == 2 and multi_data["summary"]["succeeded"] == 2
+        assert multi_data["jobs"][0]["name"] == "pr2-named" and multi_data["jobs"][1]["name"] == "stream-log"
+
+        mixed_wait = subprocess.run(
+            [client, "wait", stream_job, mismatch, slow],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert mixed_wait.returncode == 1 and "failed" in mixed_wait.stdout and "cancelled" in mixed_wait.stdout
+        assert "ERROR" in mixed_wait.stdout
+
+        mixed_wait_json = subprocess.run(
+            [client, "wait", stream_job, mismatch, slow, "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert mixed_wait_json.returncode == 1, mixed_wait_json
+        mixed_data = json.loads(mixed_wait_json.stdout)
+        assert mixed_data["ok"] is False and mixed_data["timed_out"] is False
+        assert mixed_data["summary"] == {
+            "total": 3, "succeeded": 1, "failed": 1, "cancelled": 1, "interrupted": 0, "pending": 0
+        }
+
+        unknown_wait = subprocess.run(
+            [client, "wait", "999999", "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert unknown_wait.returncode == 2 and not unknown_wait.stdout and "999999" in unknown_wait.stderr
+
+        bad_key_cfg = root / "bad-key-client.toml"
+        bad_key_cfg.write_text(f'url="http://{service_address}"\nkey="{"0" * 64}"\n')
+        unauth_wait = subprocess.run(
+            [client, "-c", bad_key_cfg, "wait", stream_job, "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert unauth_wait.returncode == 2 and not unauth_wait.stdout and "401" in unauth_wait.stderr
+
+        # P1-1 regression: invalid and huge --timeout / --wait-timeout values exit 2 with empty stdout (never panic)
+        for bad_to in ("0", "9223372036854775807", "18446744073709551615"):
+            bad_timeout = subprocess.run(
+                [client, "wait", stream_job, "--timeout", bad_to],
+                cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+            )
+            assert bad_timeout.returncode == 2 and not bad_timeout.stdout and bad_timeout.stderr, (bad_to, bad_timeout)
+
+        bad_submit_wt = subprocess.run(
+            [client, "submit", "--pkgbuild", root, "--wait", "--wait-timeout", "9223372036854775807"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert bad_submit_wt.returncode == 2 and not bad_submit_wt.stdout and bad_submit_wt.stderr, bad_submit_wt
+
+        # wait --timeout against an unfinished job returns 124 (text: empty stdout + stderr; --json: full summary JSON + stderr)
+        hold_dir = root / "hold-wait"
+        hold_dir.mkdir()
+        (hold_dir / "PKGBUILD").write_text("pkgname=hold-wait\n")
+        hold_job = cli("submit", "--pkgbuild", hold_dir, "--arch", "x86_64").strip()
+        assert hold_started.wait(10)
+        timed_out = subprocess.run(
+            [client, "wait", stream_job, hold_job, "--timeout", "400ms"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert timed_out.returncode == 124 and not timed_out.stdout, timed_out
+        assert hold_job in timed_out.stderr and f": {stream_job}" not in timed_out.stderr
+
+        timed_out_json = subprocess.run(
+            [client, "wait", stream_job, hold_job, "--timeout", "400ms", "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert timed_out_json.returncode == 124 and hold_job in timed_out_json.stderr, timed_out_json
+        to_data = json.loads(timed_out_json.stdout)
+        assert to_data["ok"] is False and to_data["timed_out"] is True
+        assert to_data["unfinished"] == [int(hold_job)]
+        assert to_data["summary"]["total"] == 2 and to_data["summary"]["succeeded"] == 1 and to_data["summary"]["pending"] == 1
+
+        # Ctrl-C (SIGINT) stops local wait without cancelling the remote job
+        sigint_proc = subprocess.Popen(
+            [client, "wait", hold_job],
+            cwd=root, env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.3)
+        sigint_proc.send_signal(signal.SIGINT)
+        sigint_proc.wait(timeout=10)
+        assert sigint_proc.returncode != 0
+        assert cli_json("status", hold_job)["status"] == "running"
+
+        hold_release.set()
+        assert subprocess.run(
+            [client, "wait", hold_job, "--timeout", "10s"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        ).returncode == 0
+
+        # submit --wait and submit --wait --json (success and failure)
+        sw_ok = subprocess.run(
+            [client, "submit", "--pkgbuild", root, "--arch", "x86_64", "--wait", "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert sw_ok.returncode == 0, sw_ok
+        sw_ok_data = json.loads(sw_ok.stdout)
+        assert sw_ok_data["status"] == "success" and sw_ok_data["arch"] == "x86_64" and sw_ok_data["artifacts"]
+        assert sw_ok_data["url"].endswith(f"/api/v1/jobs/{sw_ok_data['id']}")
+
+        sw_fail = subprocess.run(
+            [client, "submit", "--pkgbuild", root / "worker-child-failure", "--arch", "x86_64", "--wait", "--json"],
+            cwd=root, env=cli_env, text=True, capture_output=True, timeout=15,
+        )
+        assert sw_fail.returncode == 1, sw_fail
+        sw_fail_data = json.loads(sw_fail.stdout)
+        assert sw_fail_data["status"] == "failed"
+
+        print("builder API, CLI, arch routing, uploads and URLs, logs, wait, cancellation, downloads, restart and Kiln bridge OK")
     finally:
         if controller:
             controller.terminate()

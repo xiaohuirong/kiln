@@ -13,6 +13,7 @@ pub(super) enum View {
     Workers,
     List(ListFilters),
     Job { show_download_urls: bool },
+    Wait,
     Diagnosis,
     Gc,
 }
@@ -37,6 +38,7 @@ impl View {
             Self::Workers => workers(out, data)?,
             Self::List(filters) => jobs(out, data, &filters)?,
             Self::Job { show_download_urls } => job(out, data, show_download_urls)?,
+            Self::Wait => wait_view(out, data)?,
             Self::Diagnosis => diagnosis_view(out, data)?,
             Self::Gc => gc_view(out, data)?,
         }
@@ -357,6 +359,44 @@ fn diagnosis_view(out: &mut impl Write, data: &V) -> Result<()> {
     Ok(())
 }
 
+fn wait_view(out: &mut impl Write, data: &V) -> Result<()> {
+    let jobs = data["jobs"].as_array().context("missing job list")?;
+    if jobs.is_empty() {
+        writeln!(out, "No jobs.")?;
+        return Ok(());
+    }
+    let now = now();
+    let mut errors = Vec::new();
+    for job in jobs {
+        if job["error"].as_str().is_some_and(|err| !err.is_empty()) {
+            errors.push([cell(&job["id"]), cell(&job["error"])]);
+        }
+    }
+    let format_duration = |job: &V| -> String {
+        job["duration_seconds"]
+            .as_u64()
+            .map_or_else(|| elapsed(job, now), duration)
+    };
+    let rows = jobs
+        .iter()
+        .map(|job| {
+            [
+                cell(&job["id"]),
+                cell(&job["name"]),
+                cell(&job["status"]),
+                cell(&job["arch"]),
+                format_duration(job),
+            ]
+        })
+        .collect::<Vec<_>>();
+    table(out, ["ID", "NAME", "STATUS", "ARCH", "DURATION"], &rows)?;
+    if !errors.is_empty() {
+        writeln!(out)?;
+        table(out, ["ID", "ERROR"], &errors)?;
+    }
+    Ok(())
+}
+
 fn gc_view(out: &mut impl Write, data: &V) -> Result<()> {
     let removed_jobs = data["removed_jobs"]
         .as_array()
@@ -549,6 +589,44 @@ mod tests {
         assert!(text2.contains("DEPENDENCY_MISSING"));
         assert!(text2.contains("foo-devel"));
         assert!(text2.contains("Suggested actions:"));
+        Ok(())
+    }
+
+    #[test]
+    fn renders_wait_summary_with_and_without_names_and_errors() -> Result<()> {
+        let plain = json!({
+            "ok": true,
+            "jobs": [
+                {"id": 10, "name": null, "arch": "x86_64", "status": "success", "duration_seconds": 12},
+                {"id": 11, "arch": "aarch64", "status": "success", "duration_seconds": 75}
+            ]
+        });
+        let mut out = Vec::new();
+        View::Wait.write(&mut out, &plain, false)?;
+        let text = String::from_utf8(out)?;
+        assert!(text.starts_with("ID  NAME"));
+        assert!(text.contains("10  -     success  x86_64   12s"));
+        assert!(text.contains("11  -     success  aarch64  1m 15s"));
+
+        let named_with_error = json!({
+            "ok": false,
+            "jobs": [
+                {"id": 20, "name": "linux-zen", "arch": "x86_64", "status": "success", "duration_seconds": 5},
+                {"id": 21, "name": "mesa-git", "arch": "aarch64", "status": "failed", "duration_seconds": 9, "error": "build failed"}
+            ]
+        });
+        let mut out2 = Vec::new();
+        View::Wait.write(&mut out2, &named_with_error, false)?;
+        let text2 = String::from_utf8(out2)?;
+        assert!(text2.starts_with("ID  NAME"));
+        assert!(text2.contains("linux-zen"));
+        assert!(text2.contains("mesa-git"));
+        assert!(text2.contains("ERROR"));
+        assert!(text2.contains("build failed"));
+
+        let mut out3 = Vec::new();
+        View::Wait.write(&mut out3, &named_with_error, true)?;
+        assert_eq!(serde_json::from_slice::<V>(&out3)?, named_with_error);
         Ok(())
     }
 }

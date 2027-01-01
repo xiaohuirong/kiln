@@ -79,6 +79,8 @@ kilnc help
 kilnc help submit
 kilnc workers
 kilnc submit
+kilnc submit --json
+kilnc submit --wait --wait-timeout 10m
 kilnc submit --pkgbuild ./packages/demo --arch aarch64 \
   --name demo-rc --tag release --tag nightly \
   --file scripts/helper.sh \
@@ -91,19 +93,29 @@ kilnc --json list
 kilnc status 17
 kilnc status 17 --verbose
 kilnc diagnose 17
+kilnc logs 17 --tail 200
+kilnc logs 17 -f
+kilnc wait 17 18 --timeout 5m
 kilnc attach 17
 kilnc cancel 17
 kilnc download 17 --output ./out
+kilnc download 17 --output ./out --json
 kilnc gc --dry-run
 ~~~
 
 `kilnc --help` 查看命令总览，`kilnc 命令 --help` 查看该命令的参数和示例。帮助和 `kilnc --version` 可在配置前使用。
 
-`list`、`status`、`cancel`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要。`list` 和 `status` 均展示任务 `name` 与 `tags`（运行中、失败或无产物时也能直接识别对应包；历史无 `name`/`tags` 的旧任务在 JSON 中分别返回 `null` 与 `[]`，表格中显示 `-`）。脚本可加 `--json` 获取与 API 相同的 JSON 数据。`attach` 输出实时日志，`download` 输出下载文件路径。
+`list`、`status`、`cancel`、`wait`、`diagnose`、`gc`、`workers` 和 `health` 默认显示表格或结构化摘要，`submit` 默认输出任务 ID，`download` 默认逐行输出本地文件路径，`logs` 默认非阻塞输出最近 200 行日志，`attach` 从指定偏移持续输出实时日志。`list`、`status` 与 `wait` 均展示任务 `name`（`list`/`status` 同时展示 `tags`；历史无 `name`/`tags` 的旧任务在 JSON 中分别返回 `null` 与 `[]`，表格中显示 `-`）。脚本可加 `--json` 获取稳定的结构化 JSON（适用于 `submit`、`download`、`logs` 快照、`wait`、`list`、`status`、`cancel`、`diagnose`、`gc`、`workers`、`health`；`logs -f` 不可与 `--json` 同用）。
 
 `status ID` 的表格默认折叠产物下载链接（不直接打印访问签名 token）。如需浏览器直接打开或分享下载链接，可使用 `status ID --verbose` 或 `status ID --json` 获取包含访问签名的完整链接。
 
-`submit` 在标准输出返回任务 ID。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。`attach --offset 字节数` 从已读取位置续接。`download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
+`submit` 在标准输出默认返回任务 ID；加 `--json` 返回 `{"id", "arch", "kind", "status", "url", "name", "tags"}` 结构化 JSON；加 `--wait` 可在提交后静默等待任务结束（可配合 `--wait-timeout <DURATION>`，退出码与 `wait` 保持一致；与 `--json` 组合时输出终态或超时快照任务 JSON）。每个 `--dep` 可以是本地文件、URL，或者 `文件名=URL`。可用 `--kind` 指定任务类型（默认 `arch-pkg`），用 `--name` 显式指定展示名（未指定时，对 `arch-pkg` 优先读取 `pkgbase`，其次取首个 `pkgname`，若 PKGBUILD 中无可用名称则回退上传目录名或 `--directory` 末段且不阻断提交；非 `arch-pkg` 未指定 `--name` 时为 `null`），用 `--tag`（可重复，允许字母、数字、`-`、`_`、`.`、`:`、`=`，单个最长 64 字符，最多 32 个）附加展示/备注标签（与用于 Worker 路由匹配的 `--label` 严格隔离），用 `--entrypoint`、`--arg`（可重复）传递非打包任务入口与参数，用 `--label`（可重复）要求匹配 Worker 标签，用 `--profile` 指定 Arch 构建配置，用 `--timeout` 指定构建超时秒数。`list` 支持 `--status`、`--arch`、`--tag`（可重复，按 AND 语义过滤）、`--limit`（1–100，默认 50）与 `--before ID` 组合筛选和游标分页，服务端先按筛选条件过滤再应用游标与分页。
+
+`logs ID [--tail N] [-f|--follow]` 默认非阻塞读取任务日志末尾 `N` 行（默认 200 行，服务端单次尾读上限 1 MiB）并立即退出，无论任务处于运行中还是终态都不阻塞；支持 `--tail 0 -f` 从当前日志末尾开始跟随；加 `-f` / `--follow` 时先读取尾部快照并取得服务端返回的精确字节偏移 `next_offset`，再无缝续读至任务结束。`attach --offset 字节数` 从指定字节位置持续跟踪日志。
+
+`wait ID... [--timeout DURATION] [--json]` 静默轮询一个或多个任务（自动对重复 ID 去重）直至全部到达终态，随后输出简洁汇总表（含 ID、名称（无名称显示 `-`）、终态、架构、耗时及失败错误）或结构化 JSON（含 `ok`、`timed_out`、`unfinished`、`jobs`、`summary`）。`Ctrl-C` 仅退出本地等待，不会取消远端任务。`--timeout` 支持纯整数秒（如 `120`）或带单位时长（`ms`/`s`/`m`/`h`，如 `500ms`、`30s`、`5m`、`1h`、`1m30s`），最大上限 `365d`（`31536000s`）。退出码固定为：`0`（全部任务为 `success`）、`1`（存在任意非成功终态如 `failed`/`cancelled`/`interrupted`）、`124`（等待超时，并在 stderr 列出未完成任务 ID；加 `--json` 时仍向 stdout 输出完整状态汇总 JSON）、`2`（参数错误、未知任务 ID、认证失败或服务端查询错误，此时 stdout 为空）。
+
+`download --artifact 文件名` 获取单个产物，CLI 在写入目标之前检查服务提供的 SHA-256；加 `--json` 待全部产物校验落盘后一次性输出 `{"id", "output", "artifacts": [...]}`（每项含 `name`、`path`、`size`、`sha256` 等），若部分下载失败仅向 stderr 报错并以非零码退出，不会向 stdout 输出半截 JSON。`diagnose ID` 输出失败分类、阶段、缺失依赖、建议操作与错误片段；`gc [--dry-run]` 触发服务端旧任务与未引用 Blob 清理。
 
 `submit` 默认读取当前目录的 `PKGBUILD`，目标架构默认使用客户端架构。可用 `--arch` 指定其他架构，`--pkgbuild` 接受相对或绝对的文件路径和目录路径。客户端用 Bubblewrap 和 Bash 在无网络的只读环境中读取 `pkgbase`、`pkgname`、`source`、目标架构的 `source_<arch>` 及顶层 `install`、`changelog`。声明的本地文件会一并上传。仅在构建函数中引用的辅助文件，可用可重复的 `--file` 添加，路径相对于 PKGBUILD 所在目录。`--dep` 仍用于安装构建依赖包。Worker 负责下载源码并执行 makepkg，包括配方的 `pkgver()`。
 
@@ -128,18 +140,18 @@ kilnc gc --dry-run
 | 创建任务 | `POST /jobs`，返回 HTTP 202、任务 ID 和状态 URL |
 | 列表、详情、诊断 | `GET /jobs?status=<status>&arch=<arch>&tag=<tag>&before=<id>&limit=50`、`GET /jobs/{id}`、`GET /jobs/{id}/diagnosis` |
 | 取消 | `POST /jobs/{id}/cancel` |
-| 日志 | `GET /jobs/{id}/log?offset=0&limit=65536` |
+| 日志 | `GET /jobs/{id}/log?offset=0&limit=65536`、`GET /jobs/{id}/log?tail=200` |
 | 产物清单、下载 | `GET /jobs/{id}/artifacts`、`GET /jobs/{id}/artifacts/{name}` |
 | 浏览器直接下载 | `GET /downloads/{id}/{name}?token=<签名>` |
 | 触发存储 GC | `POST /gc`（可选 JSON：`dry_run`、`keep_jobs`、`blobs_days`） |
 | 远端 Worker 注册、心跳与领单 | `POST /worker/register`、`POST /worker/heartbeat`、`POST /worker/claim`（Worker 密钥） |
 | 远端 Worker 拉取与回传 | `GET /blobs/{sha256}`、`POST /jobs/{id}/log/append`、`POST /jobs/{id}/artifacts/upload/{name}`、`POST /jobs/{id}/complete`（Worker 密钥） |
 
-日志响应包含起始字节偏移、下一偏移和任务状态。客户端从返回的 `next_offset` 继续读。等待构建时，无新内容的日志请求会返回空文本。终态下读到空文本即可关闭跟随。`GET /jobs/{id}/diagnosis` 返回 `id`、`status`、`analysis`（`code`/`category`/`stage`/`summary`/`missing_dependencies`/`failed_files`/`error_excerpt`/`suggested_actions`）和 `job`。API 错误提供 HTTP 状态码和 `error.code`、`error.message`。任务不存在或产物文件缺失返回 404，终态任务不可取消或 Worker ID 冲突返回 409。
+日志响应包含起始字节偏移、下一偏移和任务状态。`offset` 模式从指定字节位置分页读取；`tail` 模式（与 `offset` 互斥，单次返回字节上限 `1 MiB`）从日志文件尾反向分块读取最近 `N` 行并在同一文件长度快照边界下返回精确的 `next_offset`，客户端随后可用 `?offset=<next_offset>` 无缝续读而不重复、不漏行。等待构建时，无新内容的日志请求会返回空文本。终态下读到空文本即可关闭跟随。`GET /jobs/{id}/diagnosis` 返回 `id`、`status`、`analysis`（`code`/`category`/`stage`/`summary`/`missing_dependencies`/`failed_files`/`error_excerpt`/`suggested_actions`）和 `job`。API 错误提供 HTTP 状态码和 `error.code`、`error.message`。任务不存在或产物文件缺失返回 404，终态任务不可取消或 Worker ID 冲突返回 409。
 
 任务排队后可立即取消。运行中任务先进入 `cancelling`。支持取消协议的套接字 Worker 和通过心跳收到 `cancel_jobs` 的分布式 Agent 会终止构建。旧 Worker 会完成本次执行，Builder 丢弃该任务的返回产物并将任务记录为取消。重启 Builder 后，排队的任务保留，之前正在执行的任务登记为 `interrupted`。
 
-API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。`GET /health` 在 `features` 中列出 `["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc"]`，客户端在使用对应特性前可先检查能力声明。
+API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件相对路径、摘要和执行权限。通过 `git_sources` 和 `expected_version` 提交源码锁定和版本预期。`GET /health` 在 `features` 中列出 `["recipe_files", "git_sources", "job_kinds", "remote_workers", "diagnosis", "gc", "log_tail"]`，客户端在使用对应特性前可先检查能力声明。
 
 产物清单的 `url` 包含单个产物的下载签名。持有完整链接即可下载该文件，无需登录或添加 HTTP 认证头。更换服务端密钥后，已有链接失效，可查询任务取得新链接。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
 

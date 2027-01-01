@@ -1,6 +1,109 @@
 use super::*;
 use clap::{Args, CommandFactory, Parser, Subcommand, value_parser};
 use display::{ListFilters, View};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const MAX_WAIT_TIMEOUT_SECS: u64 = 365 * 24 * 3600;
+const MAX_WAIT_TIMEOUT_MS: u64 = MAX_WAIT_TIMEOUT_SECS * 1_000;
+
+#[derive(Debug)]
+struct ExitError {
+    code: u8,
+    message: Option<String>,
+}
+
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(msg) = &self.message {
+            f.write_str(msg)
+        } else {
+            write!(f, "exit code {}", self.code)
+        }
+    }
+}
+
+impl std::error::Error for ExitError {}
+
+fn exit_error(code: u8, message: impl Into<String>) -> anyhow::Error {
+    ExitError {
+        code,
+        message: Some(message.into()),
+    }
+    .into()
+}
+
+fn parse_wait_timeout(input: &str) -> std::result::Result<Duration, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "expected a positive duration in seconds or with ms/s/m/h units (e.g. 60, 30s, 5m, 1m30s)"
+                .into(),
+        );
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = trimmed
+            .parse()
+            .map_err(|_| "timeout value is out of range".to_owned())?;
+        if secs == 0 {
+            return Err("timeout must be greater than zero".into());
+        }
+        if secs > MAX_WAIT_TIMEOUT_SECS {
+            return Err(format!(
+                "timeout exceeds maximum of 365d ({MAX_WAIT_TIMEOUT_SECS}s)"
+            ));
+        }
+        return Ok(Duration::from_secs(secs));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut index = 0usize;
+    let mut total_ms = 0u64;
+    while index < bytes.len() {
+        let num_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == num_start {
+            return Err(format!(
+                "invalid duration {input:?}; expected seconds or units like 500ms, 30s, 5m, 1h, 1m30s"
+            ));
+        }
+        let value: u64 = trimmed[num_start..index]
+            .parse()
+            .map_err(|_| "timeout value is out of range".to_owned())?;
+        let unit_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let unit = &trimmed[unit_start..index];
+        let factor_ms: u64 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            _ => {
+                return Err(format!(
+                    "unsupported duration unit {unit:?} in {input:?}; expected ms, s, m, or h"
+                ));
+            }
+        };
+        let part_ms = value
+            .checked_mul(factor_ms)
+            .ok_or_else(|| "timeout value is out of range".to_owned())?;
+        total_ms = total_ms
+            .checked_add(part_ms)
+            .ok_or_else(|| "timeout value is out of range".to_owned())?;
+        if total_ms > MAX_WAIT_TIMEOUT_MS {
+            return Err(format!(
+                "timeout exceeds maximum of 365d ({MAX_WAIT_TIMEOUT_SECS}s)"
+            ));
+        }
+    }
+    if total_ms == 0 {
+        return Err("timeout must be greater than zero".into());
+    }
+    Ok(Duration::from_millis(total_ms))
+}
 
 #[derive(Parser)]
 #[command(
@@ -16,8 +119,11 @@ use display::{ListFilters, View};
 Examples:
   kilnc workers
   kilnc submit
+  kilnc submit --json
   kilnc submit --kind image --entrypoint build.sh --label kvm
   kilnc status 42
+  kilnc logs 42 --tail 100
+  kilnc wait 42 43 --timeout 5m
   kilnc diagnose 42
   kilnc --json list
   kilnc help submit"
@@ -27,7 +133,7 @@ struct Cli {
     #[arg(short, long, global = true, value_name = "FILE", help_heading = "Global options", value_hint = clap::ValueHint::FilePath)]
     config: Option<PathBuf>,
 
-    /// Print JSON for list, status, cancel, diagnose, gc, workers, and health.
+    /// Print JSON for submit, status, list, cancel, logs, wait, download, diagnose, gc, workers, and health.
     #[arg(long, global = true, help_heading = "Global options")]
     json: bool,
 
@@ -40,6 +146,8 @@ enum CommandLine {
     /// Submit a build job (PKGBUILD or custom/image kind) and print the new job ID.
     #[command(after_help = "Examples:
   kilnc submit
+  kilnc submit --json
+  kilnc submit --wait --wait-timeout 10m
   kilnc submit --pkgbuild ./packages/demo --arch aarch64 \\
     --name demo-release --tag release --tag nightly \\
     --dep ./libfoo-2-1-aarch64.pkg.tar.zst \\
@@ -100,6 +208,51 @@ enum CommandLine {
         id: i64,
     },
 
+    /// Show the tail of a job's log (non-blocking), or follow until the job ends.
+    #[command(after_help = "Examples:
+  kilnc logs 42
+  kilnc logs 42 --tail 50
+  kilnc logs 42 --tail 200 --json
+  kilnc logs 42 -f
+  kilnc logs 42 --tail 100 --follow")]
+    Logs {
+        /// Job ID returned by submit.
+        #[arg(value_name = "ID", value_parser = value_parser!(i64).range(1..))]
+        id: i64,
+
+        /// Number of lines from the end of the log to show.
+        #[arg(long, value_name = "LINES", default_value_t = 200)]
+        tail: u64,
+
+        /// Follow log output seamlessly from the snapshot offset until the job finishes.
+        #[arg(short, long)]
+        follow: bool,
+    },
+
+    /// Wait silently for one or more jobs to reach a terminal state.
+    #[command(after_help = "Notes:
+  Pressing Ctrl-C exits local waiting only and does not cancel remote jobs.
+
+Exit codes:
+  0    All jobs succeeded
+  1    One or more jobs finished in a non-success state (failed, cancelled, interrupted)
+  2    Invalid arguments, unknown job ID, or server query error
+  124  Timed out waiting for jobs to finish
+
+Examples:
+  kilnc wait 42
+  kilnc wait 42 43 --timeout 5m
+  kilnc wait 42 43 --timeout 120 --json")]
+    Wait {
+        /// One or more job IDs returned by submit.
+        #[arg(value_name = "ID", required = true, num_args = 1.., value_parser = value_parser!(i64).range(1..))]
+        ids: Vec<i64>,
+
+        /// Maximum time to wait (seconds, or duration like 500ms, 30s, 5m, 1h, 1m30s).
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_timeout)]
+        timeout: Option<Duration>,
+    },
+
     /// Follow a job's log until the job ends.
     #[command(after_help = "Example: kilnc attach 42 --offset 4096")]
     Attach {
@@ -115,6 +268,7 @@ enum CommandLine {
     /// Download and verify artifacts from a successful job.
     #[command(after_help = "Examples:
   kilnc download 42 --output ./out
+  kilnc download 42 --output ./out --json
   kilnc download 42 --artifact demo-1-1-aarch64.pkg.tar.zst")]
     Download {
         /// Job ID returned by submit.
@@ -216,13 +370,38 @@ struct SubmitArgs {
     /// Directory containing the recipe files, relative to the repository root.
     #[arg(long, value_name = "PATH", requires = "source")]
     directory: Option<String>,
+
+    /// Wait silently for the submitted job to reach a terminal state.
+    #[arg(long)]
+    wait: bool,
+
+    /// Maximum time to wait when --wait is set (seconds, or duration like 30s, 5m, 1h).
+    #[arg(long, value_name = "DURATION", requires = "wait", value_parser = parse_wait_timeout)]
+    wait_timeout: Option<Duration>,
 }
 
-pub fn main() -> Result<()> {
+pub fn main() -> ExitCode {
+    match try_main() {
+        Ok(code) => code,
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<ExitError>() {
+                if let Some(msg) = &exit.message {
+                    eprintln!("Error: {msg}");
+                }
+                ExitCode::from(exit.code)
+            } else {
+                eprintln!("Error: {err:?}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn try_main() -> Result<ExitCode> {
     let args = Cli::parse();
     let Some(command) = args.command else {
         Cli::command().print_help()?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     let path = match args.config {
         Some(path) => path,
@@ -276,10 +455,16 @@ fn url_dependency(value: &str) -> Option<V> {
     Some(json!({"name":name,"url":pair.1}))
 }
 
-fn run(client: &Client, command: CommandLine, json: bool) -> Result<()> {
+fn run(client: &Client, command: CommandLine, json: bool) -> Result<ExitCode> {
     match command {
-        CommandLine::Health => View::Health.print(client.get("/api/v1/health")?, json),
-        CommandLine::Workers => View::Workers.print(client.get("/api/v1/workers")?, json),
+        CommandLine::Health => {
+            View::Health.print(client.get("/api/v1/health")?, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CommandLine::Workers => {
+            View::Workers.print(client.get("/api/v1/workers")?, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
         CommandLine::List {
             before,
             status,
@@ -298,44 +483,259 @@ fn run(client: &Client, command: CommandLine, json: bool) -> Result<()> {
                 limit,
             };
             let route = list_route(before, &filters);
-            View::List(filters).print(client.get(&route)?, json)
+            View::List(filters).print(client.get(&route)?, json)?;
+            Ok(ExitCode::SUCCESS)
         }
-        CommandLine::Status { id, verbose } => View::Job {
-            show_download_urls: verbose,
+        CommandLine::Status { id, verbose } => {
+            View::Job {
+                show_download_urls: verbose,
+            }
+            .print(client.status(id)?, json)?;
+            Ok(ExitCode::SUCCESS)
         }
-        .print(client.status(id)?, json),
-        CommandLine::Cancel { id } => View::Job {
-            show_download_urls: true,
+        CommandLine::Cancel { id } => {
+            View::Job {
+                show_download_urls: true,
+            }
+            .print(client.cancel(id)?, json)?;
+            Ok(ExitCode::SUCCESS)
         }
-        .print(client.cancel(id)?, json),
-        CommandLine::Diagnose { id } => View::Diagnosis.print(client.diagnose(id)?, json),
-        CommandLine::Gc { dry_run } => View::Gc.print(client.gc(dry_run)?, json),
-        CommandLine::Attach { id, offset } => attach(client, id, offset),
+        CommandLine::Diagnose { id } => {
+            View::Diagnosis.print(client.diagnose(id)?, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CommandLine::Gc { dry_run } => {
+            View::Gc.print(client.gc(dry_run)?, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CommandLine::Logs { id, tail, follow } => {
+            logs(client, id, tail, follow, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CommandLine::Wait { ids, timeout } => wait_cmd(client, &ids, timeout, json),
+        CommandLine::Attach { id, offset } => {
+            attach(client, id, offset)?;
+            Ok(ExitCode::SUCCESS)
+        }
         CommandLine::Download {
             id,
             output,
             artifact,
-        } => download(client, id, &output, artifact.as_deref()),
-        CommandLine::Submit(args) => submit(client, *args),
+        } => {
+            download(client, id, &output, artifact.as_deref(), json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CommandLine::Submit(args) => submit(client, *args, json),
     }
 }
 
-fn attach(client: &Client, id: i64, mut offset: u64) -> Result<()> {
+fn attach(client: &Client, id: i64, offset: u64) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
+    attach_from(client, id, offset, &mut stdout)
+}
+
+fn attach_from(client: &Client, id: i64, mut offset: u64, stdout: &mut impl Write) -> Result<()> {
     loop {
-        let (next, status) = client.logs(id, offset, &mut stdout)?;
+        let (next, status) = client.logs(id, offset, stdout)?;
         if next == offset {
             if is_terminal(&status) {
                 break;
             }
-            thread::sleep(Duration::from_millis(600));
+            thread::sleep(Duration::from_millis(300));
         }
         offset = next;
     }
     Ok(())
 }
 
-fn download(client: &Client, id: i64, output: &Path, selected: Option<&str>) -> Result<()> {
+fn logs(client: &Client, id: i64, tail: u64, follow: bool, as_json: bool) -> Result<()> {
+    if follow && as_json {
+        return Err(exit_error(2, "--json cannot be combined with --follow"));
+    }
+    client.require_feature("log_tail")?;
+    let mut stdout = std::io::stdout().lock();
+    if as_json {
+        let page = client.logs_tail_page(id, tail)?;
+        serde_json::to_writer_pretty(&mut stdout, &page)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
+    let (next_offset, _) = client.logs_tail(id, tail, &mut stdout)?;
+    if follow {
+        attach_from(client, id, next_offset, &mut stdout)?;
+    }
+    Ok(())
+}
+
+struct WaitOutcome {
+    jobs: Vec<V>,
+    unfinished: Vec<i64>,
+    timed_out: bool,
+}
+
+fn wait_jobs(client: &Client, ids: &[i64], timeout: Option<Duration>) -> Result<WaitOutcome> {
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !unique_ids.contains(&id) {
+            unique_ids.push(id);
+        }
+    }
+    let deadline = match timeout {
+        Some(d) => Some(
+            Instant::now()
+                .checked_add(d)
+                .ok_or_else(|| exit_error(2, "timeout duration overflows system clock"))?,
+        ),
+        None => None,
+    };
+    let mut states: Vec<(i64, Option<V>)> = unique_ids.into_iter().map(|id| (id, None)).collect();
+    loop {
+        let mut pending = Vec::new();
+        for (id, slot) in &mut states {
+            let done = slot
+                .as_ref()
+                .and_then(|j| j["status"].as_str())
+                .is_some_and(is_terminal);
+            if done {
+                continue;
+            }
+            let job = client
+                .status(*id)
+                .map_err(|e| exit_error(2, format!("querying job {id}: {e:#}")))?;
+            let terminal = job["status"].as_str().is_some_and(is_terminal);
+            *slot = Some(job);
+            if !terminal {
+                pending.push(*id);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(WaitOutcome {
+                jobs: states
+                    .into_iter()
+                    .map(|(_, job)| job.expect("all jobs fetched"))
+                    .collect(),
+                unfinished: Vec::new(),
+                timed_out: false,
+            });
+        }
+        if let Some(deadline) = deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(WaitOutcome {
+                    jobs: states
+                        .into_iter()
+                        .map(|(_, job)| job.expect("all jobs fetched"))
+                        .collect(),
+                    unfinished: pending,
+                    timed_out: true,
+                });
+            }
+            thread::sleep(Duration::from_millis(300).min(deadline.saturating_duration_since(now)));
+        } else {
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+}
+
+fn enrich_wait_job(mut job: V) -> V {
+    if job.get("duration_seconds").is_none()
+        && let Some(obj) = job.as_object_mut()
+    {
+        let dur = match (
+            obj.get("started").and_then(V::as_u64),
+            obj.get("finished").and_then(V::as_u64),
+        ) {
+            (Some(started), Some(finished)) => json!(finished.saturating_sub(started)),
+            _ => V::Null,
+        };
+        obj.insert("duration_seconds".into(), dur);
+    }
+    job
+}
+
+fn build_wait_payload(outcome: WaitOutcome) -> (V, bool) {
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    let mut interrupted = 0usize;
+    let mut pending = 0usize;
+    let enriched: Vec<V> = outcome
+        .jobs
+        .into_iter()
+        .map(|job| {
+            match job["status"].as_str() {
+                Some("success") => succeeded += 1,
+                Some("failed") => failed += 1,
+                Some("cancelled") => cancelled += 1,
+                Some("interrupted") => interrupted += 1,
+                _ => pending += 1,
+            }
+            enrich_wait_job(job)
+        })
+        .collect();
+    let total = enriched.len();
+    let ok = !outcome.timed_out && succeeded == total;
+    let payload = json!({
+        "ok": ok,
+        "timed_out": outcome.timed_out,
+        "unfinished": outcome.unfinished,
+        "jobs": enriched,
+        "summary": {
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "cancelled": cancelled,
+            "interrupted": interrupted,
+            "pending": pending,
+        },
+    });
+    (payload, ok)
+}
+
+fn format_id_list(ids: &[i64]) -> String {
+    ids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn wait_cmd(
+    client: &Client,
+    ids: &[i64],
+    timeout: Option<Duration>,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let outcome = wait_jobs(client, ids, timeout)?;
+    let timed_out = outcome.timed_out;
+    let unfinished = outcome.unfinished.clone();
+    let (payload, ok) = build_wait_payload(outcome);
+    if timed_out {
+        if as_json {
+            View::Wait.print(payload, true)?;
+        }
+        return Err(exit_error(
+            124,
+            format!(
+                "timed out waiting for unfinished job(s): {}",
+                format_id_list(&unfinished)
+            ),
+        ));
+    }
+    View::Wait.print(payload, as_json)?;
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn download(
+    client: &Client,
+    id: i64,
+    output: &Path,
+    selected: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
     let status = client.status(id)?;
     ensure!(
         status["status"] == "success",
@@ -344,15 +744,56 @@ fn download(client: &Client, id: i64, output: &Path, selected: Option<&str>) -> 
     let files = status["artifacts"]
         .as_array()
         .context("missing artifact list")?;
+    let matching = files
+        .iter()
+        .filter(|file| selected.is_none_or(|name| file["name"] == name))
+        .collect::<Vec<_>>();
+    ensure!(!matching.is_empty(), "artifact not found");
     fs::create_dir_all(output)?;
-    let mut count = 0;
-    for file in files {
-        if selected.is_none_or(|name| file["name"] == name) {
-            println!("{}", client.download(id, file, output)?.display());
-            count += 1;
+    let mut downloaded = Vec::with_capacity(matching.len());
+    for (index, file) in matching.iter().enumerate() {
+        let name = file["name"].as_str().unwrap_or("<unknown>");
+        let path = client.download(id, file, output).with_context(|| {
+            if index > 0 {
+                format!(
+                    "downloading artifact {name} ({index} of {} already saved)",
+                    matching.len()
+                )
+            } else {
+                format!("downloading artifact {name}")
+            }
+        })?;
+        if as_json {
+            let mut item = json!({
+                "name": file["name"],
+                "path": path.display().to_string(),
+                "size": file["size"],
+                "sha256": file["sha256"],
+            });
+            if let Some(kind) = file["kind"].as_str() {
+                item["kind"] = json!(kind);
+            }
+            if let Some(media_type) = file["media_type"].as_str() {
+                item["media_type"] = json!(media_type);
+            }
+            if let Some(arch) = file["arch"].as_str() {
+                item["arch"] = json!(arch);
+            }
+            downloaded.push(item);
+        } else {
+            println!("{}", path.display());
         }
     }
-    ensure!(count > 0, "artifact not found");
+    if as_json {
+        let payload = json!({
+            "id": id,
+            "output": output.display().to_string(),
+            "artifacts": downloaded,
+        });
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &payload)?;
+        writeln!(stdout)?;
+    }
     Ok(())
 }
 
@@ -415,7 +856,113 @@ struct PkgbuildMetadata {
     pkgnames: Vec<String>,
 }
 
-fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn finish_submit(
+    client: &Client,
+    accepted: V,
+    arch: &str,
+    kind: &str,
+    name: Option<&str>,
+    tags: &[String],
+    wait: bool,
+    wait_timeout: Option<Duration>,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let id = accepted["id"]
+        .as_i64()
+        .filter(|i| *i > 0)
+        .context("builder did not return a job ID")?;
+    let url = accepted["url"].as_str().unwrap_or("").to_owned();
+    if wait {
+        let outcome = wait_jobs(client, &[id], wait_timeout)?;
+        let timed_out = outcome.timed_out;
+        let unfinished = outcome.unfinished.clone();
+        if timed_out {
+            if as_json {
+                let mut job = enrich_wait_job(
+                    outcome
+                        .jobs
+                        .into_iter()
+                        .next()
+                        .context("missing waited job")?,
+                );
+                if let Some(obj) = job.as_object_mut() {
+                    if !url.is_empty() && !obj.contains_key("url") {
+                        obj.insert("url".into(), json!(url));
+                    }
+                    obj.insert("timed_out".into(), json!(true));
+                }
+                let mut stdout = std::io::stdout().lock();
+                serde_json::to_writer_pretty(&mut stdout, &job)?;
+                writeln!(stdout)?;
+            }
+            return Err(exit_error(
+                124,
+                format!(
+                    "timed out waiting for unfinished job(s): {}",
+                    format_id_list(&unfinished)
+                ),
+            ));
+        }
+        let job = outcome
+            .jobs
+            .into_iter()
+            .next()
+            .context("missing waited job")?;
+        let ok = job["status"] == "success";
+        if as_json {
+            let mut job = enrich_wait_job(job);
+            if let Some(obj) = job.as_object_mut()
+                && !url.is_empty()
+                && !obj.contains_key("url")
+            {
+                obj.insert("url".into(), json!(url));
+            }
+            let mut stdout = std::io::stdout().lock();
+            serde_json::to_writer_pretty(&mut stdout, &job)?;
+            writeln!(stdout)?;
+        } else {
+            let (payload, _) = build_wait_payload(WaitOutcome {
+                jobs: vec![job],
+                unfinished: Vec::new(),
+                timed_out: false,
+            });
+            View::Wait.print(payload, false)?;
+        }
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+    if as_json {
+        let name_val = match accepted.get("name") {
+            Some(v) => v.clone(),
+            None => name.map_or(V::Null, |value| json!(value)),
+        };
+        let tags_val = match accepted.get("tags") {
+            Some(v) if v.is_array() => v.clone(),
+            _ => json!(tags),
+        };
+        let payload = json!({
+            "id": id,
+            "arch": accepted["arch"].as_str().unwrap_or(arch),
+            "kind": accepted["kind"].as_str().unwrap_or(kind),
+            "status": accepted["status"].as_str().unwrap_or("queued"),
+            "url": url,
+            "name": name_val,
+            "tags": tags_val,
+        });
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &payload)?;
+        writeln!(stdout)?;
+    } else {
+        println!("{id}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn submit(client: &Client, args: SubmitArgs, as_json: bool) -> Result<ExitCode> {
     ensure!(valid(&args.kind), "invalid job kind {}", args.kind);
     let explicit_name = args.name.as_deref().map(parse_job_name).transpose()?;
     let tags = normalize_tags(args.tags.iter().map(String::as_str))?;
@@ -470,13 +1017,14 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
             &args.files,
             spec.get("recipe").is_some(),
         )?;
-        if let Some(name) = resolve_job_name(
+        let resolved_name = resolve_job_name(
             explicit_name,
             inspected.pkgbase.as_deref(),
             &inspected.pkgnames,
             root,
             recipe_directory.as_deref(),
-        ) {
+        );
+        if let Some(name) = &resolved_name {
             spec["name"] = json!(name);
         }
         if !inspected.files.is_empty() {
@@ -489,8 +1037,18 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
                     .collect::<Result<Vec<_>>>()?
             );
         }
-        println!("{}", client.submit(&pkgbuild, spec)?);
-        return Ok(());
+        let accepted = client.submit_response(&pkgbuild, spec)?;
+        return finish_submit(
+            client,
+            accepted,
+            &args.arch,
+            &args.kind,
+            resolved_name.as_deref(),
+            &tags,
+            args.wait,
+            args.wait_timeout,
+            as_json,
+        );
     }
 
     // Non-arch-pkg job: no PKGBUILD or bwrap inspection required
@@ -499,7 +1057,7 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
     } else {
         std::env::current_dir()?
     };
-    if let Some(name) = explicit_name {
+    if let Some(name) = &explicit_name {
         spec["name"] = json!(name);
     }
     let mut upload_set = std::collections::BTreeSet::new();
@@ -525,8 +1083,18 @@ fn submit(client: &Client, args: SubmitArgs) -> Result<()> {
         }
         spec["files"] = json!(uploaded);
     }
-    println!("{}", client.submit_spec(spec)?);
-    Ok(())
+    let accepted = client.submit_spec_response(spec)?;
+    finish_submit(
+        client,
+        accepted,
+        &args.arch,
+        &args.kind,
+        explicit_name.as_deref(),
+        &tags,
+        args.wait,
+        args.wait_timeout,
+        as_json,
+    )
 }
 
 fn inspect_pkgbuild(
@@ -756,5 +1324,104 @@ mod tests {
         let too_many = (0..33).map(|i| format!("t{i}")).collect::<Vec<_>>();
         assert!(normalize_tags(too_many.iter().map(String::as_str)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn parses_wait_timeout_seconds_and_durations() {
+        assert_eq!(parse_wait_timeout("30"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_wait_timeout("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(parse_wait_timeout("45s"), Ok(Duration::from_secs(45)));
+        assert_eq!(parse_wait_timeout("5m"), Ok(Duration::from_secs(300)));
+        assert_eq!(parse_wait_timeout("2h"), Ok(Duration::from_secs(7200)));
+        assert_eq!(parse_wait_timeout("1m30s"), Ok(Duration::from_secs(90)));
+        assert_eq!(
+            parse_wait_timeout("1h2m3s4ms"),
+            Ok(Duration::from_millis(3_723_004))
+        );
+        assert_eq!(
+            parse_wait_timeout("31536000"),
+            Ok(Duration::from_secs(MAX_WAIT_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            parse_wait_timeout("8760h"),
+            Ok(Duration::from_secs(MAX_WAIT_TIMEOUT_SECS))
+        );
+
+        for invalid in [
+            "",
+            "0",
+            "0s",
+            "-5s",
+            "abc",
+            "5d",
+            "10s5",
+            "31536001",
+            "31536001s",
+            "8761h",
+            "9223372036854775807",
+            "18446744073709551615",
+            "9223372036854775807s",
+            "99999999999999999999h",
+        ] {
+            assert!(
+                parse_wait_timeout(invalid).is_err(),
+                "should reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_wait_summary_and_preserves_future_job_fields() {
+        let (payload, ok) = build_wait_payload(WaitOutcome {
+            jobs: vec![
+                json!({
+                    "id": 1,
+                    "name": "demo",
+                    "tags": ["ci"],
+                    "arch": "x86_64",
+                    "kind": "arch-pkg",
+                    "status": "success",
+                    "started": 100,
+                    "finished": 115,
+                }),
+                json!({
+                    "id": 2,
+                    "arch": "aarch64",
+                    "kind": "image",
+                    "status": "cancelled",
+                    "started": null,
+                    "finished": 120,
+                }),
+            ],
+            unfinished: Vec::new(),
+            timed_out: false,
+        });
+        assert!(!ok);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["timed_out"], false);
+        assert_eq!(payload["unfinished"], json!([]));
+        assert_eq!(payload["summary"]["total"], 2);
+        assert_eq!(payload["summary"]["succeeded"], 1);
+        assert_eq!(payload["summary"]["cancelled"], 1);
+        assert_eq!(payload["summary"]["pending"], 0);
+        assert_eq!(payload["jobs"][0]["name"], "demo");
+        assert_eq!(payload["jobs"][0]["tags"], json!(["ci"]));
+        assert_eq!(payload["jobs"][0]["duration_seconds"], 15);
+        assert!(payload["jobs"][1]["duration_seconds"].is_null());
+
+        let (timed_out_payload, timed_out_ok) = build_wait_payload(WaitOutcome {
+            jobs: vec![
+                json!({"id": 1, "arch": "x86_64", "status": "success", "started": 10, "finished": 20}),
+                json!({"id": 3, "arch": "x86_64", "status": "running", "started": 15, "finished": null}),
+            ],
+            unfinished: vec![3],
+            timed_out: true,
+        });
+        assert!(!timed_out_ok);
+        assert_eq!(timed_out_payload["ok"], false);
+        assert_eq!(timed_out_payload["timed_out"], true);
+        assert_eq!(timed_out_payload["unfinished"], json!([3]));
+        assert_eq!(timed_out_payload["summary"]["succeeded"], 1);
+        assert_eq!(timed_out_payload["summary"]["pending"], 1);
     }
 }
