@@ -531,7 +531,11 @@ paths:
                       sha256: {$ref: '#/components/schemas/Sha256'}
                       size: {type: integer, minimum: 0}
       responses:
-        '200': {$ref: '#/components/responses/Job'}
+        '200':
+          description: Completed job details. Artifact entries omit pkginfo.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Error'}
@@ -780,8 +784,8 @@ components:
       required: [name, arch, sha256, size, url]
       properties:
         name: {$ref: '#/components/schemas/ArtifactFile'}
-        pkgname: {type: string, description: Package name when available for arch-pkg artifacts}
-        pkgver: {type: string, description: Package version when available for arch-pkg artifacts}
+        pkgname: {type: string, description: Present for arch-pkg artifacts}
+        pkgver: {type: string, description: Present for arch-pkg artifacts}
         arch: {type: string}
         kind: {type: string, examples: [arch-pkg, image, custom]}
         media_type: {type: string, examples: [application/vnd.archlinux.package+zstd, application/x-qemu-disk, application/x-iso9660-image]}
@@ -791,7 +795,7 @@ components:
         pkginfo: {$ref: '#/components/schemas/PkgInfo'}
     PkgInfo:
       type: object
-      description: Optional package summary in job details. List responses omit it.
+      description: Optional package summary in job details. List responses (GET /jobs) and job completion responses (POST /jobs/{id}/complete) omit it.
       required: [pkgname, pkgver, arch]
       additionalProperties: false
       properties:
@@ -804,7 +808,7 @@ components:
         depend: {type: array, items: {type: string}}
         optdepend: {type: array, items: {type: string}}
         provides: {type: array, items: {type: string}}
-        conflicts: {type: array, items: {type: string}}
+        conflicts: {type: array, items: {type: string}, description: Mapped from the .PKGINFO conflict key}
     Job:
       type: object
       required: [id, name, arch, profile, kind, labels, tags, status, created, started, finished, worker, error, retries, artifacts]

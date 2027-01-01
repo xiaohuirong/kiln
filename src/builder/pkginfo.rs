@@ -6,12 +6,21 @@ const MAX_VALUE_BYTES: usize = 2048;
 const MAX_LIST_ITEMS: usize = 128;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) const CORE_FIELDS: [&str; 3] = ["pkgname", "pkgver", "arch"];
+const CORE_FIELDS: [&str; 3] = ["pkgname", "pkgver", "arch"];
 
-pub(super) fn read(path: &Path, warn: impl FnMut(&str)) -> Result<serde_json::Map<String, V>> {
+pub(super) struct PkgInfo {
+    pub fields: serde_json::Map<String, V>,
+    pub warnings: Vec<String>,
+}
+
+pub(super) fn read(path: &Path) -> Result<PkgInfo> {
+    ensure!(
+        !path.as_os_str().is_empty() && path != Path::new("-"),
+        "invalid package path"
+    );
     let mut command = Command::new("bsdtar");
-    command.arg("-xOf").arg(path).arg(".PKGINFO");
-    Ok(parse(&extract(command, EXTRACT_TIMEOUT)?, warn))
+    command.arg("-xqOf").arg(path).arg("--").arg(".PKGINFO");
+    parse(&extract(command, EXTRACT_TIMEOUT)?)
 }
 
 fn extract(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
@@ -38,6 +47,7 @@ fn extract(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
             output.set_read_timeout(Some(remaining()?))?;
             let limit = buf.len().min(MAX_BYTES + 1 - data.len());
             let n = match output.read(&mut buf[..limit]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -72,9 +82,10 @@ fn extract(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
     result
 }
 
-fn parse(data: &[u8], mut warn: impl FnMut(&str)) -> serde_json::Map<String, V> {
+fn parse(data: &[u8]) -> Result<PkgInfo> {
     let mut fields = serde_json::Map::new();
     let mut rejected = BTreeSet::new();
+    let mut warnings = Vec::new();
     for line in data.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let decoded = std::str::from_utf8(line);
@@ -88,16 +99,15 @@ fn parse(data: &[u8], mut warn: impl FnMut(&str)) -> serde_json::Map<String, V> 
             .split(|c: char| c.is_ascii_whitespace() || c == '=')
             .next()
             .unwrap_or_default();
-        let (max_bytes, repeated) = match key {
-            "pkgname" | "arch" => (255, false),
-            "pkgver" => (512, false),
-            "pkgdesc" | "url" => (MAX_VALUE_BYTES, false),
-            "license" | "depend" | "optdepend" | "provides" | "conflicts" => {
-                (MAX_VALUE_BYTES, true)
-            }
+        let (field_name, max_bytes, repeated, core) = match key {
+            "pkgname" | "arch" => (key, 255, false, true),
+            "pkgver" => (key, 512, false, true),
+            "pkgdesc" | "url" => (key, MAX_VALUE_BYTES, false, false),
+            "license" | "depend" | "optdepend" | "provides" => (key, MAX_VALUE_BYTES, true, false),
+            "conflict" => ("conflicts", MAX_VALUE_BYTES, true, false),
             _ => continue,
         };
-        if rejected.contains(key) {
+        if rejected.contains(field_name) {
             continue;
         }
         let value = decoded
@@ -108,9 +118,9 @@ fn parse(data: &[u8], mut warn: impl FnMut(&str)) -> serde_json::Map<String, V> 
         let reason = match value {
             None => "malformed line",
             Some(value) if value.len() > max_bytes => "value exceeds the byte limit",
-            Some(value) if !valid_value(key, value) => "invalid value",
+            Some(value) if !valid_value(field_name, value) => "invalid value",
             Some(value) if repeated => {
-                let values = fields.entry(key).or_insert_with(|| json!([]));
+                let values = fields.entry(field_name).or_insert_with(|| json!([]));
                 let list = values.as_array_mut().expect("list field");
                 if list.len() < MAX_LIST_ITEMS {
                     list.push(json!(value));
@@ -118,17 +128,23 @@ fn parse(data: &[u8], mut warn: impl FnMut(&str)) -> serde_json::Map<String, V> 
                 }
                 "too many values"
             }
-            Some(_) if fields.contains_key(key) => "duplicate field",
+            Some(_) if fields.contains_key(field_name) => "duplicate field",
             Some(value) => {
-                fields.insert(key.to_owned(), json!(value));
+                fields.insert(field_name.to_owned(), json!(value));
                 continue;
             }
         };
-        fields.remove(key);
-        rejected.insert(key);
-        warn(&format!("omitted {key}: {reason}"));
+        if core {
+            bail!("invalid {field_name}: {reason}");
+        }
+        fields.remove(field_name);
+        rejected.insert(field_name);
+        warnings.push(format!("omitted {field_name}: {reason}"));
     }
-    fields
+    for key in CORE_FIELDS {
+        ensure!(fields.contains_key(key), "missing {key}");
+    }
+    Ok(PkgInfo { fields, warnings })
 }
 
 fn valid_value(key: &str, value: &str) -> bool {
@@ -166,25 +182,28 @@ mod tests {
     const CORE: &[u8] = b"pkgname = demo\npkgver = 2:1.3-1.2\narch = any\n";
 
     #[test]
-    fn parses_allowed_fields_and_preserves_list_values() {
+    fn parses_allowed_fields_and_preserves_list_values() -> Result<()> {
         let mut data = CORE.to_vec();
         data.extend_from_slice(
-            b"# Generated by makepkg\r\npkgdesc = left = right\r\nurl = https://example.org\nlicense = MIT\nlicense = BSD-2-Clause\ndepend = glibc>=2\ndepend = glibc>=2\noptdepend = python: optional scripting\nprovides = demo-api=2\nconflicts = demo-old\nsize = 1234\npackager = ignored",
+            b"# Generated by makepkg\r\npkgdesc = left = right\r\nurl = https://example.org\nlicense = MIT\nlicense = BSD-2-Clause\ndepend = glibc>=2\ndepend = glibc>=2\noptdepend = python: optional scripting\nprovides = demo-api=2\nconflict = demo-old\nconflict = legacy-demo\nconflicts = ignored-plural\nsize = 1234\npackager = ignored",
         );
+        let parsed = parse(&data)?;
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert_eq!(
-            V::Object(parse(&data, |warning| panic!("{warning}"))),
+            V::Object(parsed.fields),
             json!({
                 "pkgname": "demo", "pkgver": "2:1.3-1.2", "arch": "any",
                 "pkgdesc": "left = right", "url": "https://example.org",
                 "license": ["MIT", "BSD-2-Clause"], "depend": ["glibc>=2", "glibc>=2"],
                 "optdepend": ["python: optional scripting"], "provides": ["demo-api=2"],
-                "conflicts": ["demo-old"],
+                "conflicts": ["demo-old", "legacy-demo"],
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_bad_fields_without_losing_valid_fields() {
+    fn rejects_bad_fields_without_losing_valid_fields() -> Result<()> {
         let mut data = CORE.to_vec();
         data.extend_from_slice(b"pkgdesc = junk\xff\nurl=https://example.org\nlicense = MIT\n");
         data.extend_from_slice(b"optdepend = old\noptdepend = \x1b[31m\n");
@@ -192,30 +211,83 @@ mod tests {
         data.extend(vec![b'a'; MAX_VALUE_BYTES + 1]);
         data.push(b'\n');
         data.extend(b"depend = demo\n".repeat(MAX_LIST_ITEMS + 1));
-        let mut warnings = Vec::new();
+        data.extend(b"conflict = old-demo\n".repeat(MAX_LIST_ITEMS + 1));
+        let parsed = parse(&data)?;
         assert_eq!(
-            V::Object(parse(&data, |warning| warnings.push(warning.to_owned()))),
+            V::Object(parsed.fields),
             json!({"pkgname": "demo", "pkgver": "2:1.3-1.2", "arch": "any", "license": ["MIT"]})
         );
-        assert_eq!(warnings.len(), 5);
-        for key in ["pkgdesc", "url", "optdepend", "provides", "depend"] {
-            assert!(warnings.iter().any(|warning| warning.contains(key)));
+        assert_eq!(parsed.warnings.len(), 6, "{:?}", parsed.warnings);
+        for key in [
+            "pkgdesc",
+            "url",
+            "optdepend",
+            "provides",
+            "depend",
+            "conflicts",
+        ] {
+            assert!(
+                parsed.warnings.iter().any(|warning| warning.contains(key)),
+                "missing warning for {key}: {:?}",
+                parsed.warnings
+            );
         }
+        Ok(())
     }
 
     #[test]
     fn validates_core_fields_and_rejects_duplicates() {
-        let fields = parse(
-            b"pkgname = demo\npkgname = other\npkgver = 1-\narch = x86 64\n",
-            |_| {},
-        );
-        assert!(fields.is_empty());
+        for (input, expected_err) in [
+            (&b""[..], "missing pkgname"),
+            (b"pkgname = demo\npkgver = 1.0-1\n", "missing arch"),
+            (b"pkgname = demo\narch = any\n", "missing pkgver"),
+            (
+                b"pkgname = demo\npkgname = other\npkgver = 1.0-1\narch = any\n",
+                "invalid pkgname: duplicate field",
+            ),
+            (
+                b"pkgname = demo\npkgver = 1.0-1\npkgver = 2.0-1\narch = any\n",
+                "invalid pkgver: duplicate field",
+            ),
+            (
+                b"pkgname = demo\npkgver = 1.0-1\narch = x86_64\narch = aarch64\n",
+                "invalid arch: duplicate field",
+            ),
+            (
+                b"pkgname = bad/name\npkgver = 1.0-1\narch = any\n",
+                "invalid pkgname: invalid value",
+            ),
+            (
+                b"pkgname = demo\npkgver = 1-\narch = any\n",
+                "invalid pkgver: invalid value",
+            ),
+            (
+                b"pkgname = demo\npkgver = 1.0-1\narch = x86 64\n",
+                "invalid arch: invalid value",
+            ),
+            (
+                b"pkgname = demo\npkgver = 1.0-1\narch=x86_64\n",
+                "invalid arch: malformed line",
+            ),
+        ] {
+            let err = parse(input).err().expect("expected parse error");
+            assert!(
+                err.to_string().contains(expected_err),
+                "expected {expected_err:?}, got {err:#}"
+            );
+        }
         for version in ["1.0-1", "1:1.2+r17-1.1", "0:r34.abcd-2"] {
             assert!(valid_pkgver(version), "{version}");
         }
         for version in ["1.0", "1.0-1 ", "../1-1", ":1-1", "1-1.2.3", "1:x:y-2"] {
             assert!(!valid_pkgver(version), "{version}");
         }
+    }
+
+    #[test]
+    fn rejects_dash_package_path() {
+        let err = read(Path::new("-")).err().expect("expected path error");
+        assert!(err.to_string().contains("invalid package path"), "{err:#}");
     }
 
     #[test]

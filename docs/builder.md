@@ -157,7 +157,7 @@ API 先用 Blob 接口上传本地输入文件，再通过 `files` 提交文件�
 
 产物清单的 `url` 包含单个产物的下载签名。持有完整链接即可下载该文件，无需登录或添加 HTTP 认证头。更换服务端密钥后，已有链接失效，可查询任务取得新链接。设置 `public_url` 时，返回使用该地址的绝对 URL。监听具体 IP 时，缺省地址取实际监听端口。监听通配地址且没有配置公开地址时，返回相对路径，客户端以服务地址为基准解析。
 
-任务详情和单任务产物清单可返回 `artifacts[].pkginfo`。其中 `pkgname`、`pkgver`、`arch`、`pkgdesc` 和 `url` 为字符串，`license`、`depend`、`optdepend`、`provides` 和 `conflicts` 为按包内顺序保留重复项的字符串数组。包主页位于 `pkginfo.url`，下载链接位于 `artifacts[].url`，`artifacts[].size` 仍是产物文件的字节数。任务列表 `GET /jobs` 省略摘要，旧记录和非打包产物也可能没有该字段。提取失败、超过 64 KiB 或 5 秒、缺少有效的包名、版本或架构时，Builder 会在任务日志中告警并省略摘要。扩展字段的值无效、超过 2048 字节或列表超过 128 项时，仅省略该字段并记录告警。
+任务详情和单任务产物清单可返回 `artifacts[].pkginfo`。其中 `pkgname`、`pkgver`、`arch`、`pkgdesc` 和 `url` 为字符串，`license`、`depend`、`optdepend`、`provides` 和 `conflicts`（映射自 `.PKGINFO` 中的 `conflict` 键）为按包内顺序保留重复项的字符串数组。包主页位于 `pkginfo.url`，下载链接位于 `artifacts[].url`，`artifacts[].size` 仍是产物文件的字节数。任务列表 `GET /jobs` 与完成回执 `POST /api/v1/jobs/{id}/complete` 省略摘要，旧记录和非打包产物也可能没有该字段。`.PKGINFO` 提取失败、超过 64 KiB 或 5 秒，缺失、重复或无效的核心字段（`pkgname`、`pkgver`、`arch`），以及架构或 `expected_version` 不匹配时，Builder 按 fail-closed 拒绝该产物并使任务失败；仅非核心扩展字段的值无效、超过 2048 字节或列表超过 128 项时，省略该字段并记录告警。
 
 ## 目录与 Kiln 接入
 
