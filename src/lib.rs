@@ -23,7 +23,7 @@ mod worker;
 use controller::{build, build_manager, history, logs, manager};
 use interface::{mcp, web};
 use recipes::{lilac, source, updates};
-use worker::{executor, native, nodes, protocol as remote};
+use worker::{executor, namcap, native, nodes, protocol as remote};
 
 #[derive(Clone)]
 struct App {

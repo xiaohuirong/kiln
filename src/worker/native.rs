@@ -92,6 +92,16 @@ impl NativePolicy {
     }
 }
 
+pub(crate) fn policy_chroot_paths(arch: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let policy = NativePolicy::load()?;
+    let (pacman_conf, makepkg_conf) = policy.arch_configs(arch);
+    Ok((
+        policy.chroots,
+        PathBuf::from(pacman_conf),
+        PathBuf::from(makepkg_conf),
+    ))
+}
+
 pub fn qemu_user_ready_for(arch: &str) -> Result<()> {
     ensure!(valid(arch), "invalid architecture {arch}");
     let policy = NativePolicy::load()?;

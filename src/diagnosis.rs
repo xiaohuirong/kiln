@@ -40,6 +40,17 @@ pub fn strip_ansi(input: &str) -> String {
 
 /// Produce backward-compatible `code` plus structured `analysis` from job metadata and log tail.
 pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
+    analyze_with_namcap(status, error, log_text, "off", None)
+}
+
+/// Analyze job failure with explicit namcap mode and persisted namcap summary context.
+pub(crate) fn analyze_with_namcap(
+    status: &str,
+    error: &str,
+    log_text: &str,
+    namcap_mode: &str,
+    namcap_summary: Option<&V>,
+) -> V {
     let legacy_code = match status {
         "failed" if error.contains("hooks") => "HOOK_UNSUPPORTED",
         "failed" => "BUILD_FAILED",
@@ -61,13 +72,62 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
         });
     }
 
-    let clean = strip_ansi(log_text);
-    let lines: Vec<&str> = clean.lines().collect();
-    let stage = detect_stage(&lines);
-    let missing_deps = extract_missing_deps(&lines);
-    let failed_files = extract_failed_files(&lines);
-    let combined_lower = format!("{}\n{}", error, clean).to_ascii_lowercase();
-    let compiler_error = find_compiler_error(&lines);
+    let lines: Vec<&str> = log_text.lines().collect();
+    let error_lower = error.to_ascii_lowercase();
+    let strict = namcap_mode == "strict";
+    let has_explicit_namcap_error = error_lower.starts_with("namcap check failed:");
+    let has_strict_failed_summary =
+        strict && namcap_summary.is_some_and(|summary| !namcap::strict_passed(summary));
+    // Build logs can contain arbitrary text. Recognize namcap only with worker metadata.
+    let namcap_range = (namcap_mode != "off"
+        && (namcap_summary.is_some() || (strict && has_explicit_namcap_error)))
+        .then(|| namcap_section(&lines))
+        .flatten();
+    let is_namcap_failure = status == "failed"
+        && strict
+        && !is_worker_transport_error(&error_lower)
+        && (has_strict_failed_summary || has_explicit_namcap_error);
+
+    if is_namcap_failure {
+        let clean = namcap_range
+            .map(|range| strip_ansi(&lines[range].join("\n")))
+            .unwrap_or_default();
+        let excerpt_source: Vec<&str> = clean.lines().collect();
+        let summary = if error.trim().is_empty() {
+            "namcap package validation failed in strict mode".to_owned()
+        } else {
+            error.to_owned()
+        };
+        let excerpt = extract_namcap_excerpt(&excerpt_source, error);
+        return json!({
+            "code": "NAMCAP_FAILED",
+            "category": "NAMCAP_FAILED",
+            "stage": "namcap",
+            "summary": summary,
+            "missing_dependencies": [],
+            "failed_files": [],
+            "error_excerpt": excerpt,
+            "suggested_actions": [
+                "Inspect the namcap E: findings in error_excerpt or job.namcap.messages",
+                "Fix the packaging issue in PKGBUILD or re-submit with --namcap warn if non-fatal checks are desired",
+            ],
+        });
+    }
+
+    let analysis_clean = if let Some(range) = namcap_range {
+        let mut text = lines[..range.start].join("\n");
+        text.push('\n');
+        text.push_str(&lines[range.end..].join("\n"));
+        strip_ansi(&text)
+    } else {
+        strip_ansi(log_text)
+    };
+    let analysis_lines: Vec<&str> = analysis_clean.lines().collect();
+    let stage = detect_stage(&analysis_lines);
+    let missing_deps = extract_missing_deps(&analysis_lines);
+    let failed_files = extract_failed_files(&analysis_lines);
+    let combined_lower = format!("{}\n{}", error, analysis_clean).to_ascii_lowercase();
+    let compiler_error = find_compiler_error(&analysis_lines);
 
     let (category, summary, actions) = classify(
         status,
@@ -84,10 +144,13 @@ pub fn analyze(status: &str, error: &str, log_text: &str) -> V {
             (block.join("\n"), extract_failed_files(block))
         }
         ("COMPILE_ERROR", Some(CompilerError::Other { index, .. })) => (
-            extract_error_excerpt(&lines, error, Some(index)),
+            extract_error_excerpt(&analysis_lines, error, Some(index)),
             failed_files,
         ),
-        _ => (extract_error_excerpt(&lines, error, None), failed_files),
+        _ => (
+            extract_error_excerpt(&analysis_lines, error, None),
+            failed_files,
+        ),
     };
 
     json!({
@@ -115,16 +178,75 @@ fn makepkg_function_stage(function: &str) -> Option<&'static str> {
     }
 }
 
+fn stage_marker(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix("==> [kiln:stage=")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .filter(|stage| !stage.is_empty())
+}
+
+fn namcap_section(lines: &[&str]) -> Option<std::ops::Range<usize>> {
+    if let Some(end) = lines
+        .iter()
+        .rposition(|line| stage_marker(line) == Some("namcap:end"))
+    {
+        // A tail read can begin after the opening marker.
+        let start = lines[..end]
+            .iter()
+            .rposition(|line| stage_marker(line) == Some("namcap"))
+            .unwrap_or(0);
+        return Some(start..end + 1);
+    }
+    // Logs written before the end marker was added use the next stage as the boundary.
+    let start = lines
+        .iter()
+        .rposition(|line| stage_marker(line) == Some("namcap"))?;
+    let end = (start + 1..lines.len())
+        .find(|&index| stage_marker(lines[index]).is_some())
+        .unwrap_or(lines.len());
+    Some(start..end)
+}
+
+fn is_namcap_error_signal(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("E:")
+        || trimmed.split_once(' ').is_some_and(|(p, r)| {
+            !p.is_empty() && !p.ends_with(':') && r.trim_start().starts_with("E:")
+        })
+        || trimmed.starts_with("Traceback (most recent call last):")
+        || trimmed.starts_with("Error: ")
+        || trimmed.starts_with("==> namcap error:")
+        || trimmed.starts_with("==> namcap check failed")
+}
+
+fn extract_namcap_excerpt(lines: &[&str], error: &str) -> String {
+    if lines.is_empty() {
+        return error.to_owned();
+    }
+    let signal = lines.iter().position(|line| is_namcap_error_signal(line));
+    let (start, end) = match signal {
+        Some(idx) => {
+            let s = idx.saturating_sub(4);
+            let e = (idx + 24).min(lines.len());
+            (s, e)
+        }
+        None => {
+            let s = lines.len().saturating_sub(30);
+            (s, lines.len())
+        }
+    };
+    lines[start..end].join("\n")
+}
+
 fn detect_stage<'a>(lines: &[&'a str]) -> Option<&'a str> {
     let mut current = None;
     let mut failed_stage = None;
     for line in lines {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("==> [kiln:stage=")
-            && let Some(stage) = rest.strip_suffix(']')
-            && !stage.is_empty()
-        {
-            current = Some(stage);
+        if let Some(stage) = stage_marker(trimmed) {
+            if !matches!(stage, "namcap" | "namcap:end") {
+                current = Some(stage);
+            }
         } else if let Some(message) = trimmed.strip_prefix("==> ") {
             if let Some(stage) = message
                 .strip_prefix("ERROR: A failure occurred in ")
@@ -912,5 +1034,227 @@ mod tests {
             analyze("interrupted", "server restarted", "")["category"],
             "SERVER_RESTART"
         );
+    }
+
+    #[test]
+    fn diagnoses_strict_namcap_failures_without_transport_or_timeout_misclassification() {
+        for (error, log) in [
+            (
+                "namcap check failed: 2 error(s) detected",
+                "==> [kiln:stage=build]\n\
+                 build ok\n\
+                 ==> [kiln:stage=namcap]\n\
+                 demo W: No ELF files\n\
+                 demo E: Missing license\n\
+                 demo E: Dependency foo not included\n\
+                 ==> namcap finished (mode=strict, status=failed, errors=2, warnings=1, info=0)\n",
+            ),
+            (
+                "namcap check failed: exceeded namcap time budget",
+                "==> [kiln:stage=build]\n\
+                 build ok\n\
+                 ==> [kiln:stage=namcap]\n\
+                 ==> namcap notice: demo.pkg.tar.zst reached the 30s time budget\n",
+            ),
+            (
+                "namcap check failed: namcap tool unavailable",
+                "==> [kiln:stage=build]\n\
+                 ==> [kiln:stage=namcap]\n\
+                 ==> namcap notice: namcap binary not found: /usr/bin/namcap (mode=strict)\n",
+            ),
+            (
+                "namcap check failed: Traceback (most recent call last):",
+                "==> [kiln:stage=build]\n\
+                 ==> [kiln:stage=namcap]\n\
+                 Traceback (most recent call last):\n\
+                   File \"/usr/bin/namcap\", line 1\n\
+                 RuntimeError: connect worker socket\n",
+            ),
+        ] {
+            let result = analyze_with_namcap("failed", error, log, "strict", None);
+            assert_eq!(result["code"], "NAMCAP_FAILED", "{error}: {result}");
+            assert_eq!(result["category"], "NAMCAP_FAILED", "{error}: {result}");
+            assert_eq!(result["stage"], "namcap", "{error}: {result}");
+            assert_ne!(result["category"], "TRANSPORT_ERROR");
+            assert_ne!(result["category"], "TIMEOUT");
+        }
+        let summary = json!({"mode": "strict", "status": "failed", "error_count": 1});
+        let log = "==> [kiln:stage=build]\n\
+                   ==> [kiln:stage=namcap]\n\
+                   example E: missing dependency\n\
+                   ==> [kiln:stage=namcap:end]\n";
+        let result = analyze_with_namcap("failed", "worker failed", log, "strict", Some(&summary));
+        assert_eq!(result["category"], "NAMCAP_FAILED", "{result}");
+        let result = analyze_with_namcap(
+            "failed",
+            "namcap check failed: forged error",
+            log,
+            "off",
+            Some(&summary),
+        );
+        assert_ne!(result["category"], "NAMCAP_FAILED", "{result}");
+        assert_eq!(result["stage"], "build", "{result}");
+    }
+
+    #[test]
+    fn isolates_warn_namcap_section_from_subsequent_non_namcap_failures() {
+        let log = "==> [kiln:stage=build]\n\
+                   build ok\n\
+                   ==> [kiln:stage=namcap]\n\
+                   demo E: something timed out and exit status: 124\n\
+                   connect worker socket\n\
+                   CMake Error at fake.txt:1 (project):\n\
+                   ==> [kiln:stage=verify]\n\
+                   ==> demo: expected package version 1-1, built 2-1\n";
+        let warn_summary = json!({"mode": "warn", "status": "warnings"});
+        let result = analyze_with_namcap(
+            "failed",
+            "demo: expected package version 1-1, built 2-1",
+            log,
+            "warn",
+            Some(&warn_summary),
+        );
+        assert_eq!(result["category"], "VERSION_MISMATCH", "{result}");
+        assert_ne!(result["category"], "TIMEOUT");
+        assert_ne!(result["category"], "TRANSPORT_ERROR");
+        assert!(
+            !result["error_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("fake.txt")
+        );
+
+        // Warn namcap section containing timeout/transport keywords does not trigger TIMEOUT on upload failure.
+        let upload_log = "==> [kiln:stage=build]\n\
+                          src/app.c:12:4: error: expected ';'\n\
+                          ==> [kiln:stage=namcap]\n\
+                          demo W: timed out exit status: 124 connect worker socket\n\
+                          ==> [kiln:stage=upload]\n\
+                          ==> Artifact verification failed: invalid Arch package\n";
+        let upload_res = analyze_with_namcap(
+            "failed",
+            "invalid Arch package demo.pkg.tar.zst",
+            upload_log,
+            "warn",
+            Some(&warn_summary),
+        );
+        assert_ne!(upload_res["category"], "TIMEOUT", "{upload_res}");
+        assert_ne!(upload_res["category"], "TRANSPORT_ERROR", "{upload_res}");
+        assert_ne!(upload_res["category"], "NAMCAP_FAILED", "{upload_res}");
+        assert!(
+            !upload_res["error_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("timed out")
+        );
+
+        // Tail-truncated window that starts mid-namcap and sees `namcap:end` before any
+        // `namcap` start marker must discard the leading namcap fragment.
+        let tail_truncated = "over-128k-warn W: timed out exit status: 124\n\
+                              connect worker socket\n\
+                              ==> [kiln:stage=namcap:end]\n\
+                              ==> [kiln:stage=transfer]\n\
+                              ==> [kiln:stage=verify]\n\
+                              ==> invalid Arch package corrupt-1-1-x86_64.pkg.tar.zst\n";
+        let warn_summary = json!({
+            "mode": "warn",
+            "status": "warnings",
+            "error_count": 0,
+            "warning_count": 1,
+            "info_count": 0,
+            "truncated": false,
+            "messages": ["over-128k-warn W: filler"],
+        });
+        let tail_res = analyze_with_namcap(
+            "failed",
+            "invalid Arch package corrupt-1-1-x86_64.pkg.tar.zst: bsdtar failed (exit status: 1)",
+            tail_truncated,
+            "warn",
+            Some(&warn_summary),
+        );
+        assert_ne!(tail_res["category"], "TIMEOUT", "{tail_res}");
+        assert_ne!(tail_res["category"], "TRANSPORT_ERROR", "{tail_res}");
+        assert_ne!(tail_res["category"], "NAMCAP_FAILED", "{tail_res}");
+        assert_eq!(tail_res["stage"], "verify", "{tail_res}");
+        assert!(
+            !tail_res["error_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("over-128k-warn"),
+            "{tail_res}"
+        );
+    }
+
+    #[test]
+    fn handles_forged_namcap_markers_and_socket_disconnects() {
+        // Forged marker in build() with namcap=off + compile error must keep COMPILE_ERROR & failed_files.
+        let forged_compile = "==> [kiln:stage=build]\n\
+                              ==> Starting build()...\n\
+                              ==> [kiln:stage=namcap]\n\
+                              src/main.c:42:5: error: expected ';'\n\
+                              ==> ERROR: A failure occurred in build().\n";
+        for mode in ["off", "warn", "strict"] {
+            let res = analyze_with_namcap(
+                "failed",
+                "worker failed exit status: 1",
+                forged_compile,
+                mode,
+                None,
+            );
+            assert_eq!(res["category"], "COMPILE_ERROR", "mode={mode}: {res}");
+            assert_eq!(res["stage"], "build", "mode={mode}: {res}");
+            assert_eq!(res["failed_files"], json!(["src/main.c"]), "mode={mode}");
+            assert!(
+                res["error_excerpt"]
+                    .as_str()
+                    .unwrap()
+                    .contains("src/main.c:42:5"),
+                "mode={mode}: {res}"
+            );
+        }
+
+        // Forged marker in build() + timeout (exit 124) must be TIMEOUT, never NAMCAP_FAILED.
+        let forged_timeout = "==> [kiln:stage=build]\n\
+                              ==> Starting build()...\n\
+                              ==> [kiln:stage=namcap]\n";
+        for mode in ["off", "warn", "strict"] {
+            let res = analyze_with_namcap(
+                "failed",
+                "worker failed exit status: 124",
+                forged_timeout,
+                mode,
+                None,
+            );
+            assert_eq!(res["category"], "TIMEOUT", "mode={mode}: {res}");
+            assert_eq!(res["stage"], "build", "mode={mode}: {res}");
+            assert_ne!(res["category"], "NAMCAP_FAILED");
+        }
+
+        // Post-namcap socket drop during transfer must be TRANSPORT_ERROR, never NAMCAP_FAILED.
+        let warn_summary = json!({
+            "mode": "warn",
+            "status": "warnings",
+            "error_count": 0,
+            "warning_count": 1,
+            "info_count": 0,
+            "truncated": false,
+            "messages": ["demo W: minor"],
+        });
+        let drop_log = "==> [kiln:stage=build]\n\
+                        build ok\n\
+                        ==> [kiln:stage=namcap]\n\
+                        demo W: minor\n\
+                        ==> [kiln:stage=namcap:end]\n\
+                        ==> [kiln:stage=transfer]\n";
+        let drop_res = analyze_with_namcap(
+            "failed",
+            "read Worker socket frame: incomplete file",
+            drop_log,
+            "warn",
+            Some(&warn_summary),
+        );
+        assert_eq!(drop_res["category"], "TRANSPORT_ERROR", "{drop_res}");
+        assert_eq!(drop_res["stage"], "transfer", "{drop_res}");
+        assert_ne!(drop_res["category"], "NAMCAP_FAILED");
     }
 }

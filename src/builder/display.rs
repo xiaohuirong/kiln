@@ -68,6 +68,20 @@ fn list_cell(value: &V) -> String {
         )
 }
 
+fn namcap_compact_cell(namcap: &V) -> String {
+    let mode = cell(&namcap["mode"]);
+    let status = cell(&namcap["status"]);
+    let errors = namcap["error_count"].as_u64().unwrap_or(0);
+    let warnings = namcap["warning_count"].as_u64().unwrap_or(0);
+    let info = namcap["info_count"].as_u64().unwrap_or(0);
+    let suffix = if namcap["truncated"] == true {
+        ", truncated"
+    } else {
+        ""
+    };
+    format!("{mode} / {status} ({errors}E, {warnings}W, {info}I{suffix})")
+}
+
 fn table<const N: usize>(
     out: &mut impl Write,
     headers: [&str; N],
@@ -298,7 +312,31 @@ fn job(out: &mut impl Write, job: &V, show_download_urls: bool) -> Result<()> {
     if job["error"].as_str().is_some_and(|error| !error.is_empty()) {
         rows.push(["Error".into(), cell(&job["error"])]);
     }
+    if let Some(namcap) = job.get("namcap").filter(|v| v.is_object()) {
+        rows.push(["Namcap".into(), namcap_compact_cell(namcap)]);
+    }
     table(out, ["FIELD", "VALUE"], &rows)?;
+    if show_download_urls && let Some(namcap) = job.get("namcap").filter(|v| v.is_object()) {
+        writeln!(out, "\nNamcap Summary")?;
+        let summary_rows = [
+            ["Mode".into(), cell(&namcap["mode"])],
+            ["Status".into(), cell(&namcap["status"])],
+            ["Errors".into(), cell(&namcap["error_count"])],
+            ["Warnings".into(), cell(&namcap["warning_count"])],
+            ["Info".into(), cell(&namcap["info_count"])],
+            ["Truncated".into(), cell(&namcap["truncated"])],
+        ];
+        table(out, ["FIELD", "VALUE"], &summary_rows)?;
+        if let Some(messages) = namcap["messages"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+        {
+            writeln!(out, "\nNamcap messages:")?;
+            for message in messages {
+                writeln!(out, "  - {}", cell(message))?;
+            }
+        }
+    }
     if let Some(artifacts) = job["artifacts"]
         .as_array()
         .filter(|files| !files.is_empty())
@@ -724,6 +762,51 @@ mod tests {
         let mut out3 = Vec::new();
         View::Wait.write(&mut out3, &named_with_error, true)?;
         assert_eq!(serde_json::from_slice::<V>(&out3)?, named_with_error);
+        Ok(())
+    }
+
+    #[test]
+    fn status_renders_compact_namcap_by_default_and_sanitizes_verbose_messages() -> Result<()> {
+        let url = "https://example.invalid/downloads/42/demo.pkg.tar.zst?token=secret-token";
+        let data = json!({
+            "id": 42,
+            "status": "success",
+            "artifacts": [{"name": "demo.pkg.tar.zst", "size": 1024, "url": url}],
+            "namcap": {
+                "mode": "warn",
+                "status": "failed",
+                "error_count": 1,
+                "warning_count": 1,
+                "info_count": 0,
+                "truncated": true,
+                "messages": [
+                    "demo E: bad\u{1b}[31m\tcontrol\nline",
+                    "demo W: clean warning"
+                ]
+            }
+        });
+        let render = |show_download_urls, json| -> Result<String> {
+            let mut out = Vec::new();
+            View::Job { show_download_urls }.write(&mut out, &data, json)?;
+            Ok(String::from_utf8(out)?)
+        };
+        let default = render(false, false)?;
+        assert!(default.contains("Namcap"));
+        assert!(default.contains("warn / failed (1E, 1W, 0I, truncated)"));
+        assert!(default.contains("Hidden (use --verbose)"));
+        assert!(!default.contains("secret-token"));
+        assert!(!default.contains("Namcap Summary"));
+        assert!(!default.contains("clean warning"));
+
+        let verbose = render(true, false)?;
+        assert!(verbose.contains("Namcap Summary"));
+        assert!(verbose.contains("Namcap messages:"));
+        assert!(verbose.contains("demo E: bad [31m control line"));
+        assert!(verbose.contains("demo W: clean warning"));
+        assert!(verbose.contains(url));
+        assert!(!verbose.contains(['\u{1b}', '\t']));
+
+        assert_eq!(serde_json::from_str::<V>(&render(false, true)?)?, data);
         Ok(())
     }
 }

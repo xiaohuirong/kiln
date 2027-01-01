@@ -176,6 +176,7 @@ const WORKER_KEYS: &[&str] = &[
     "heartbeat_seconds",
     "poll_seconds",
     "network_isolation",
+    "namcap",
 ];
 
 const BUILDER_SERVER_KEYS: &[&str] = &[
@@ -194,6 +195,18 @@ const BUILDER_SERVER_KEYS: &[&str] = &[
     "lease_seconds",
     "max_retries",
     "retention",
+    "namcap",
+];
+
+const BUILDER_NAMCAP_KEYS: &[&str] = &["min_mode", "profiles"];
+
+const WORKER_NAMCAP_KEYS: &[&str] = &[
+    "binary",
+    "pacman_db",
+    "pacman_conf",
+    "makepkg_conf",
+    "per_package_timeout_seconds",
+    "total_timeout_seconds",
 ];
 
 const BUILDER_WORKER_ENTRY_KEYS: &[&str] =
@@ -368,6 +381,32 @@ pub fn validate_worker_config(config: &V) -> Result<()> {
             );
         }
     }
+    if let Some(namcap_cfg) = config.get("namcap") {
+        check_keys("worker config.namcap", namcap_cfg, WORKER_NAMCAP_KEYS)?;
+        for key in ["binary", "pacman_db", "pacman_conf", "makepkg_conf"] {
+            if let Some(val) = namcap_cfg.get(key) {
+                let path = val
+                    .as_str()
+                    .with_context(|| format!("worker config.namcap.{key} must be a string"))?;
+                ensure!(
+                    Path::new(path).is_absolute(),
+                    "worker config.namcap.{key} must be an absolute path"
+                );
+            }
+        }
+        if let Some(v) = namcap_cfg.get("per_package_timeout_seconds") {
+            ensure!(
+                v.as_u64().is_some_and(|n| (1..=300).contains(&n)),
+                "worker config.namcap.per_package_timeout_seconds must be between 1 and 300"
+            );
+        }
+        if let Some(v) = namcap_cfg.get("total_timeout_seconds") {
+            ensure!(
+                v.as_u64().is_some_and(|n| (1..=600).contains(&n)),
+                "worker config.namcap.total_timeout_seconds must be between 1 and 600"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -381,6 +420,30 @@ pub fn validate_builder_server_config(config: &V) -> Result<()> {
     }
     if let Some(ret) = config.get("retention") {
         validate_retention("retention", ret)?;
+    }
+    if let Some(namcap_cfg) = config.get("namcap") {
+        check_keys("namcap", namcap_cfg, BUILDER_NAMCAP_KEYS)?;
+        if let Some(mode) = namcap_cfg.get("min_mode") {
+            let text = mode
+                .as_str()
+                .context("namcap.min_mode must be a string (off, warn, or strict)")?;
+            namcap::NamcapMode::parse(text)?;
+        }
+        if let Some(profiles) = namcap_cfg.get("profiles") {
+            let obj = profiles
+                .as_object()
+                .context("namcap.profiles must be a table of profile = \"off|warn|strict\"")?;
+            for (profile, mode) in obj {
+                ensure!(
+                    valid(profile),
+                    "invalid profile '{profile}' in namcap.profiles"
+                );
+                let text = mode.as_str().with_context(|| {
+                    format!("namcap.profiles.{profile} must be a string (off, warn, or strict)")
+                })?;
+                namcap::NamcapMode::parse(text)?;
+            }
+        }
     }
     Ok(())
 }
@@ -641,9 +704,21 @@ mod tests {
             "key": "0123456789abcdef0123456789abcdef",
             "allow_remote_workers": true,
             "lease_seconds": 120,
-            "retention": {"blobs_days": 14}
+            "retention": {"blobs_days": 14},
+            "namcap": {
+                "min_mode": "warn",
+                "profiles": {"extra-x86_64": "strict"}
+            }
         });
         validate_builder_server_config(&builder)?;
+
+        let bad_builder = json!({
+            "listen": "127.0.0.1:8790",
+            "storage": "/var/lib/kiln-builder",
+            "key": "0123456789abcdef0123456789abcdef",
+            "namcap": {"min_mode": "bogus"}
+        });
+        assert!(validate_builder_server_config(&bad_builder).is_err());
 
         let worker = json!({
             "id": "arm-box-1",
@@ -652,9 +727,20 @@ mod tests {
             "key": "0123456789abcdef0123456789abcdef",
             "kinds": ["arch-pkg", "image"],
             "labels": ["native", "kvm"],
-            "drivers": {"image": "/usr/local/bin/build-image"}
+            "drivers": {"image": "/usr/local/bin/build-image"},
+            "namcap": {
+                "binary": "/usr/bin/namcap",
+                "pacman_db": "/var/lib/pacman",
+                "per_package_timeout_seconds": 30,
+                "total_timeout_seconds": 120
+            }
         });
         validate_worker_config(&worker)?;
+        let bad_worker = json!({
+            "id": "arm-box-1",
+            "namcap": {"binary": "relative/namcap"}
+        });
+        assert!(validate_worker_config(&bad_worker).is_err());
         Ok(())
     }
 }

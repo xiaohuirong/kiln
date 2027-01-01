@@ -362,6 +362,13 @@ fn execute_remote_job(
         .unwrap_or(3600)
         .min(cfg["timeout"].as_u64().unwrap_or(3600))
         .max(1);
+    let namcap_mode = job["namcap_mode"]
+        .as_str()
+        .or_else(|| spec["namcap"].as_str())
+        .map(namcap::NamcapMode::parse)
+        .transpose()?
+        .unwrap_or(namcap::NamcapMode::Off);
+    let mut namcap_summary: Option<V> = None;
 
     let run_result = (|| -> Result<Vec<V>> {
         let root = std::env::temp_dir().join(format!(
@@ -619,6 +626,22 @@ fn execute_remote_job(
         ensure!(!cancelled, "build cancelled");
         ensure!(status.success(), "worker build failed ({status})");
 
+        if kind == "arch-pkg" && namcap_mode != namcap::NamcapMode::Off {
+            let namcap_res = namcap::run_for_directory(
+                cfg,
+                &info.arch,
+                profile,
+                artifact_dir,
+                namcap_mode,
+                Some(&state.cancel_requested),
+                |text| send_log(client, job_id, &info.id, text.as_bytes()),
+            )?;
+            namcap_summary = Some(namcap_res.summary);
+            if let Some(err) = namcap_res.strict_error {
+                bail!("{err}");
+            }
+        }
+
         send_log(client, job_id, &info.id, b"==> [kiln:stage=upload]\n");
         let mut uploaded = Vec::new();
         for path in entries(artifact_dir)? {
@@ -643,7 +666,7 @@ fn execute_remote_job(
         Ok(uploaded)
     })();
 
-    let payload = match run_result {
+    let mut payload = match run_result {
         Ok(artifacts) => json!({
             "worker": info.id,
             "status": "success",
@@ -667,6 +690,11 @@ fn execute_remote_job(
             })
         }
     };
+    if let Some(summary) = namcap_summary
+        && payload["status"] != "cancelled"
+    {
+        payload["namcap"] = summary;
+    }
     let _ = client.post(&format!("/api/v1/jobs/{job_id}/complete"), &payload)?;
     Ok(())
 }
