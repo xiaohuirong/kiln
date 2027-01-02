@@ -1,0 +1,10 @@
+# Dedicated configuration and /mnt/Storage directories for the standalone Kiln image service.
+# Never place image storage or temporary VM workspaces on `/dev/sda2` or package-builder paths.
+d /etc/kiln-image                        0755 root                  root                  -
+d /mnt/Storage/kiln-image                0755 root                  root                  -
+d /mnt/Storage/kiln-image/controller     0700 kiln-image-controller kiln-image-controller -
+d /mnt/Storage/kiln-image/worker         0700 kiln-image-worker     kiln-image-worker     -
+d /mnt/Storage/kiln-image/inputs         0550 root                  kiln-image-worker     -
+
+# Grant /dev/kvm rw strictly to kiln-image-worker via POSIX ACL (zero supplementary groups).
+a+ /dev/kvm - - - - u:kiln-image-worker:rw

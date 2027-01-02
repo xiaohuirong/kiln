@@ -8,6 +8,7 @@
 !/docs/builder.md
 !/docs/builder-openapi.yaml
 !/docs/image-build-openapi.yaml
+!/docs/image-build.md
 /arch.toml
 /deploy/*
 !/deploy/worker.toml

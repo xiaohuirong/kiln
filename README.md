@@ -3,6 +3,7 @@
 用 Rust 编写的 Arch Linux 构建服务。`kiln` 提供配方同步、构建管理、Web 控制台、三角色权限控制、MCP 工具服务、磁盘保留 GC 和 pacman 仓库发布。`kilnd` 提供支持多任务类型、分布式拉取 Worker 和内置 Web 看板的独立构建服务，`kilnc` 是它的命令行客户端。
 
 - [独立构建服务 kilnd、客户端 kilnc 与 HTTP API](docs/builder.md)
+- [独立镜像构建服务与 kilnc image 客户端](docs/image-build.md)
 - [模块设计与数据模型](docs/architecture.md)
 - [配置、定时构建、手动构建和发布流程](docs/workflows.md)
 

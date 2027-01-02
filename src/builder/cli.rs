@@ -309,6 +309,9 @@ Examples:
     /// Check server availability and show the API version.
     #[command(after_help = "Example: kilnc health")]
     Health,
+
+    /// Interact with the standalone Kiln image build service (/api/build/v1).
+    Image(crate::image::client::ImageArgs),
 }
 
 #[derive(Args)]
@@ -409,6 +412,13 @@ fn try_main() -> Result<ExitCode> {
         Cli::command().print_help()?;
         return Ok(ExitCode::SUCCESS);
     };
+    if let CommandLine::Image(image_args) = command {
+        return Ok(crate::image::client::run_cli(
+            image_args,
+            args.config.as_deref(),
+            args.json,
+        ));
+    }
     let path = match args.config {
         Some(path) => path,
         None => default_client_config()?,
@@ -532,6 +542,7 @@ fn run(client: &Client, command: CommandLine, json: bool) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         CommandLine::Submit(args) => submit(client, *args, json),
+        CommandLine::Image(_) => unreachable!("handled before package client config load"),
     }
 }
 

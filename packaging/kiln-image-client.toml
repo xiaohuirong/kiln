@@ -1,0 +1,11 @@
+# Dedicated client configuration template for `kilnc image`.
+# Default user path:   ~/.config/kiln-image/client.toml
+# Default system path: /etc/kiln-image/client.toml
+#
+# Strictly separate from package-builder (`kilnd` / `/api/v1`) url and key.
+# Alternatively, place these fields inside an `[image]` table in client.toml.
+
+url = "https://image-builder.example.org"
+token_file = "/etc/kiln-image/client.token"
+# Or inline token (chmod 0600):
+# token = ""

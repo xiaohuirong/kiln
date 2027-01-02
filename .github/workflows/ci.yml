@@ -158,7 +158,8 @@ jobs:
             tests/builder_wait_deadline.py \
             tests/platform_upgrades.py \
             tests/smoke.py \
-            tests/builder_pkginfo.py; do
+            tests/builder_pkginfo.py \
+            tests/image_cli.py; do
             echo "=== Running ${test_script} ==="
             python3 "${test_script}"
           done

@@ -1,0 +1,18 @@
+# Dedicated configuration template for `kiln-image-worker`.
+# Place at /etc/kiln-image/worker.toml (0640 root:kiln-image-worker).
+# Token file must be 0600 owned by kiln-image-worker, matching controller's [[workers]] entry.
+
+storage = "/mnt/Storage/kiln-image/worker"
+inputs = "/mnt/Storage/kiln-image/inputs"
+system_account = "kiln-image-worker"
+
+# Use HTTPS through the dedicated Nginx TLS termination endpoint in production.
+controller = "https://image-builder.example.org"
+token_file = "/etc/kiln-image/worker.token"
+
+# Replace with the verified SHA-256 of /mnt/Storage/kiln-image/inputs/snapshot.iso.
+snapshot_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+min_free_bytes = 10737418240     # 10 GiB
+max_artifact_bytes = 8589934592  # 8 GiB
+build_seconds = 1800

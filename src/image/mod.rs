@@ -1,4 +1,5 @@
 mod admission;
+pub(crate) mod client;
 mod config;
 mod controller;
 mod storage;

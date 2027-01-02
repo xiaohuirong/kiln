@@ -1,0 +1,5 @@
+# Dedicated unprivileged system accounts for the standalone Kiln image build service.
+# Both accounts have zero supplementary groups and nologin shells, completely isolated
+# from `kiln`, `kiln-builder`, `kilnrunner`, and `kilnbuild`.
+u kiln-image-controller - "Kiln image build controller" /nonexistent /usr/bin/nologin
+u kiln-image-worker     - "Kiln image build KVM worker" /nonexistent /usr/bin/nologin
