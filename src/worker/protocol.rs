@@ -77,16 +77,110 @@ pub(crate) fn send_kind(
 pub(crate) fn receive(r: &mut impl Read, dir: &Path, packages: bool) -> Result<()> {
     receive_kind(r, dir, if packages { Some("arch-pkg") } else { None })
 }
+struct StagingGuard {
+    staged: Vec<(PathBuf, PathBuf)>,
+    committed: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    done: bool,
+}
+
+impl StagingGuard {
+    fn new() -> Self {
+        Self {
+            staged: Vec::new(),
+            committed: Vec::new(),
+            created_dirs: Vec::new(),
+            done: false,
+        }
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        for (stage, target) in &self.staged {
+            fs::hard_link(stage, target)
+                .with_context(|| format!("committing staged file {}", target.display()))?;
+            self.committed.push(target.clone());
+        }
+        for (stage, _) in &self.staged {
+            let _ = fs::remove_file(stage);
+        }
+        self.staged.clear();
+        self.committed.clear();
+        self.created_dirs.clear();
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        for target in self.committed.iter().rev() {
+            let _ = fs::remove_file(target);
+        }
+        for (stage, _) in self.staged.iter().rev() {
+            let _ = fs::remove_file(stage);
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn create_dirs_tracking(
+    root: &Path,
+    parent: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = parent;
+    while cur != root && !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => created_dirs.push(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn create_staging_file(dir: &Path, seq: usize) -> Result<(PathBuf, fs::File)> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    for attempt in 0..100 {
+        let path = dir.join(format!(".kiln-stage-{pid}-{stamp}-{seq}-{attempt}"));
+        match fs::File::options().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("cannot create staging file in {}", dir.display())
+}
+
 pub(crate) fn receive_kind(
     r: &mut impl Read,
     dir: &Path,
     artifact_kind: Option<&str>,
 ) -> Result<()> {
     let mut left = LIMIT;
-    for _ in 0..100000 {
+    let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+    let mut guard = StagingGuard::new();
+    for seq in 0..100000 {
         let h = read(r)?;
         if h.is_null() {
-            return Ok(());
+            return guard.commit();
         }
         let name = h["path"].as_str().context("missing path")?;
         ensure!(
@@ -109,8 +203,21 @@ pub(crate) fn receive_kind(
         ensure!(size <= left, "worker input exceeds limit");
         left -= size;
         let p = dir.join(name);
-        fs::create_dir_all(p.parent().unwrap())?;
-        let mut file = fs::File::create_new(&p)?;
+        ensure!(
+            seen.insert(p.clone()),
+            "duplicate worker transfer path {name}"
+        );
+        ensure!(
+            p.symlink_metadata().is_err(),
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "target file already exists"
+            )
+        );
+        let parent = p.parent().unwrap();
+        create_dirs_tracking(dir, parent, &mut guard.created_dirs)?;
+        let (stage_path, mut file) = create_staging_file(parent, seq)?;
+        guard.staged.push((stage_path, p));
         ensure!(
             std::io::copy(&mut r.take(size), &mut file)? == size,
             std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete file")
@@ -120,13 +227,66 @@ pub(crate) fn receive_kind(
                 0o600 | (h["mode"].as_u64().unwrap_or(0) as u32 & 0o111),
             ))?
         }
+        file.flush()?;
     }
     bail!("too many files")
 }
+
+fn make_tree_removable(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_removable(&entry.path());
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_temp_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    make_tree_removable(path);
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn cleanup_temp_dir_with_logger(
+    path: &Path,
+    label: &str,
+    mut log_warn: impl FnMut(&str),
+) {
+    if let Err(err) = remove_temp_dir(path) {
+        log_warn(&format!(
+            "warning: failed to remove {label} temporary directory {}: {err}",
+            path.display()
+        ));
+    }
+}
+
+pub(crate) fn cleanup_temp_dir(path: &Path, label: &str) {
+    cleanup_temp_dir_with_logger(path, label, |msg| eprintln!("{msg}"));
+}
+
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        cleanup_temp_dir(&self.0, "worker");
     }
 }
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -763,6 +923,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_temp_dir(prefix: &str) -> Result<PathBuf> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-proto-test-{prefix}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
 
     #[test]
     fn chunks_control_char_heavy_logs_within_16kib_socket_frame_limit() -> Result<()> {
@@ -780,6 +955,190 @@ mod tests {
         }
         assert!(frame_count >= 2);
         assert_eq!(reassembled, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn temp_drop_removes_0111_pkg_tree_without_touching_symlink_targets() -> Result<()> {
+        let base = test_temp_dir("0111-cleanup")?;
+        let external = base.join("external-readonly");
+        fs::create_dir_all(&external)?;
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o500))?;
+
+        let worker_tmp = base.join("worker-run");
+        fs::create_dir_all(worker_tmp.join("work/pkg/nested"))?;
+        fs::write(worker_tmp.join("work/pkg/nested/out.bin"), b"partial")?;
+        std::os::unix::fs::symlink(&external, worker_tmp.join("work/external-link"))?;
+        fs::set_permissions(
+            worker_tmp.join("work/pkg/nested"),
+            fs::Permissions::from_mode(0o000),
+        )?;
+        fs::set_permissions(
+            worker_tmp.join("work/pkg"),
+            fs::Permissions::from_mode(0o111),
+        )?;
+
+        let simulated_build = || -> Result<()> {
+            let _guard = Temp(worker_tmp.clone());
+            bail!("simulated build timeout")
+        };
+        assert!(simulated_build().is_err());
+        assert!(!worker_tmp.exists(), "0111 temp dir was not removed");
+        assert_eq!(
+            external.symlink_metadata()?.permissions().mode() & 0o777,
+            0o500,
+            "external symlink target permissions must not be modified"
+        );
+
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o700))?;
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_temp_dir_logs_observable_warning_when_removal_fails() -> Result<()> {
+        let base = test_temp_dir("cleanup-warn")?;
+        let non_dir = base.join("not-a-dir");
+        fs::write(&non_dir, b"file")?;
+
+        let mut warnings = Vec::new();
+        cleanup_temp_dir_with_logger(&non_dir, "worker", |msg| warnings.push(msg.to_owned()));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("warning:"));
+        assert!(warnings[0].contains("worker"));
+        assert!(warnings[0].contains(&non_dir.display().to_string()));
+
+        // Also test EACCES from a read-only parent directory when running unprivileged.
+        let locked_parent = base.join("locked-parent");
+        let stuck = locked_parent.join("stuck");
+        fs::create_dir_all(&stuck)?;
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o500))?;
+        if fs::remove_dir(&stuck).is_err() {
+            let mut perm_warnings = Vec::new();
+            cleanup_temp_dir_with_logger(&stuck, "agent", |msg| perm_warnings.push(msg.to_owned()));
+            assert_eq!(perm_warnings.len(), 1);
+            assert!(perm_warnings[0].contains("agent"));
+            assert!(perm_warnings[0].contains(&stuck.display().to_string()));
+        }
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700))?;
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn receive_kind_atomically_commits_multi_file_artifacts_without_staging_residue() -> Result<()>
+    {
+        let base = test_temp_dir("receive-ok")?;
+        let src = base.join("src");
+        let dst = base.join("artifacts");
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dst)?;
+
+        let pkg_a = "alpha-1.0-1-x86_64.pkg.tar.zst";
+        let pkg_b = "beta-2.0-1-any.pkg.tar.xz";
+        let bytes_a = b"alpha package bytes".repeat(64);
+        let bytes_b = b"beta package bytes".repeat(32);
+        fs::write(src.join(pkg_a), &bytes_a)?;
+        fs::write(src.join(pkg_b), &bytes_b)?;
+
+        let mut wire = Vec::new();
+        send_kind(&mut wire, &src, "", Some("arch-pkg"))?;
+        frame(&mut wire, V::Null)?;
+
+        receive_kind(&mut wire.as_slice(), &dst, Some("arch-pkg"))?;
+
+        let out_entries = entries(&dst)?;
+        let out_names: Vec<&str> = out_entries.iter().map(|p| filename(p).unwrap()).collect();
+        assert_eq!(out_names, vec![pkg_a, pkg_b]);
+        assert_eq!(fs::read(dst.join(pkg_a))?, bytes_a);
+        assert_eq!(fs::read(dst.join(pkg_b))?, bytes_b);
+        assert_eq!(
+            build::checksum(&dst.join(pkg_a))?,
+            build::checksum(&src.join(pkg_a))?
+        );
+        assert_eq!(
+            build::checksum(&dst.join(pkg_b))?,
+            build::checksum(&src.join(pkg_b))?
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn receive_kind_leaves_zero_partial_or_staging_files_on_mid_stream_eof() -> Result<()> {
+        let base = test_temp_dir("receive-eof")?;
+
+        // 1. Artifacts transfer truncated halfway through second file after first file finished.
+        let artifacts_dir = base.join("artifacts");
+        fs::create_dir_all(&artifacts_dir)?;
+        let mut wire = Vec::new();
+        frame(
+            &mut wire,
+            json!({"path": "first-1-1-x86_64.pkg.tar.zst", "len": 16}),
+        )?;
+        wire.extend_from_slice(&[b'A'; 16]);
+        frame(
+            &mut wire,
+            json!({"path": "second-1-1-x86_64.pkg.tar.zst", "len": 1024}),
+        )?;
+        wire.extend_from_slice(&[b'B'; 200]); // EOF mid-file
+
+        let err = receive_kind(&mut wire.as_slice(), &artifacts_dir, Some("arch-pkg"))
+            .expect_err("truncated stream must fail");
+        assert!(
+            err.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:#}"
+        );
+        assert!(
+            entries(&artifacts_dir)?.is_empty(),
+            "artifacts dir must have no partial or staging files: {:?}",
+            entries(&artifacts_dir)?
+        );
+
+        // 2. Artifacts transfer EOF before terminating null frame.
+        let mut no_terminator = Vec::new();
+        frame(
+            &mut no_terminator,
+            json!({"path": "orphan-1-1-x86_64.pkg.tar.zst", "len": 8}),
+        )?;
+        no_terminator.extend_from_slice(b"12345678");
+        assert!(
+            receive_kind(
+                &mut no_terminator.as_slice(),
+                &artifacts_dir,
+                Some("arch-pkg")
+            )
+            .is_err()
+        );
+        assert!(entries(&artifacts_dir)?.is_empty());
+
+        // 3. Work/deps transfer truncated mid-file inside nested work/ subdirectory.
+        let work_root = base.join("worker");
+        fs::create_dir_all(work_root.join("work"))?;
+        fs::create_dir_all(work_root.join("deps"))?;
+        let mut work_wire = Vec::new();
+        frame(
+            &mut work_wire,
+            json!({"path": "work/PKGBUILD", "len": 12, "mode": 0o644}),
+        )?;
+        work_wire.extend_from_slice(b"pkgname=demo");
+        frame(
+            &mut work_wire,
+            json!({"path": "work/patches/fix.patch", "len": 512, "mode": 0o644}),
+        )?;
+        work_wire.extend_from_slice(&[b'P'; 80]); // EOF mid-file
+
+        assert!(receive_kind(&mut work_wire.as_slice(), &work_root, None).is_err());
+        assert!(
+            entries(&work_root.join("work"))?.is_empty(),
+            "work dir must have no partial files, subdirs, or staging residue: {:?}",
+            entries(&work_root.join("work"))?
+        );
+        assert!(entries(&work_root.join("deps"))?.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }

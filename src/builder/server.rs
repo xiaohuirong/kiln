@@ -449,6 +449,122 @@ fn list_job_ids(
     Ok((ids, next))
 }
 
+const CLAIM_SCAN_BATCH_SIZE: i64 = 200;
+
+pub(super) struct ClaimedJob {
+    pub id: i64,
+    pub kind: String,
+    pub profile: String,
+    pub spec: String,
+    pub namcap_mode: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn claim_queued_job(
+    tx: &rusqlite::Transaction<'_>,
+    worker_id: &str,
+    arch: &str,
+    profiles: &BTreeSet<String>,
+    kinds: &BTreeSet<String>,
+    labels: &BTreeSet<String>,
+    lease_seconds: Option<i64>,
+) -> Result<Option<ClaimedJob>> {
+    let mut stmt = tx.prepare(
+        "select id, kind, profile, labels from builder_jobs
+         where status='queued' and arch=?1 and id>?2 order by id asc limit ?3",
+    )?;
+    let mut after_id: i64 = 0;
+    let chosen = loop {
+        let mut rows = stmt.query(params![arch, after_id, CLAIM_SCAN_BATCH_SIZE])?;
+        let mut fetched = 0i64;
+        let mut found = None;
+        while let Some(row) = rows.next()? {
+            fetched += 1;
+            let id: i64 = row.get(0)?;
+            after_id = id;
+            let kind: String = row.get(1)?;
+            let profile: String = row.get(2)?;
+            let labels_raw: String = row.get(3)?;
+            let job_labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
+            if worker_matches(
+                arch,
+                &profile,
+                &kind,
+                &job_labels,
+                arch,
+                profiles,
+                kinds,
+                labels,
+            ) {
+                found = Some((id, kind, profile));
+                break;
+            }
+        }
+        drop(rows);
+        if let Some(matched) = found {
+            break Some(matched);
+        }
+        if fetched < CLAIM_SCAN_BATCH_SIZE {
+            break None;
+        }
+    };
+    let Some((id, kind, profile)) = chosen else {
+        return Ok(None);
+    };
+    let (spec, namcap_mode): (String, String) = tx.query_row(
+        "select spec, namcap_mode from builder_jobs where id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let changed = match lease_seconds {
+        Some(lease) => tx.execute(
+            "update builder_jobs set status='running', started=unixepoch(), worker=?1, lease_until=unixepoch()+?2
+             where id=?3 and status='queued'",
+            params![worker_id, lease, id],
+        )?,
+        None => tx.execute(
+            "update builder_jobs set status='running', started=unixepoch(), worker=?1
+             where id=?2 and status='queued'",
+            params![worker_id, id],
+        )?,
+    };
+    if changed == 0 {
+        return Ok(None);
+    }
+    Ok(Some(ClaimedJob {
+        id,
+        kind,
+        profile,
+        spec,
+        namcap_mode,
+    }))
+}
+
+fn refresh_blob_mtime(blob: &Path, now: std::time::SystemTime) -> Result<()> {
+    let meta = blob.symlink_metadata().context("stat existing blob")?;
+    ensure!(meta.is_file(), "existing blob is not a regular file");
+    fs::File::open(blob)
+        .context("open existing blob")?
+        .set_modified(now)
+        .context("refresh blob mtime")?;
+    Ok(())
+}
+
+fn publish_blob(blobs_dir: &Path, tmp_path: &Path, digest: &str) -> Result<()> {
+    let blob = blobs_dir.join(digest);
+    let blob_dir = fs::File::open(blobs_dir)?;
+    // Keep GC from unlinking a blob based on its old mtime while we publish or refresh it.
+    blob_dir.lock()?;
+    match fs::hard_link(tmp_path, &blob) {
+        Ok(()) => blob_dir.sync_all().context("sync blob directory")?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            refresh_blob_mtime(&blob, std::time::SystemTime::now())?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 struct ValidatedJob<'a> {
     arch: &'a str,
     profile: String,
@@ -457,6 +573,7 @@ struct ValidatedJob<'a> {
     name: Option<String>,
     tags: Vec<String>,
     namcap_mode: namcap::NamcapMode,
+    referenced_blobs: BTreeSet<String>,
 }
 
 struct SubmittedJob {
@@ -1070,19 +1187,7 @@ impl Service {
                 }
                 output.sync_all().context("sync blob")?;
                 let digest = build::checksum(&tmp.0)?;
-                let blob = self.blob(&digest);
-                let blob_dir = fs::File::open(&dir)?;
-                // Keep GC from unlinking a blob based on its old mtime while we refresh it.
-                blob_dir.lock()?;
-                match fs::hard_link(&tmp.0, &blob) {
-                    Ok(()) => blob_dir.sync_all().context("sync blob directory")?,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        fs::File::open(&blob)?
-                            .set_modified(std::time::SystemTime::now())
-                            .context("refresh blob mtime")?;
-                    }
-                    Err(e) => return Err(anyhow::Error::from(e).into()),
-                }
+                publish_blob(&dir, &tmp.0, &digest)?;
                 json_response(201, json!({"sha256":digest,"size":size}))
             }
             ("POST", ["", "api", "v1", "jobs"]) => {
@@ -1480,50 +1585,24 @@ impl Service {
         }
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let candidates: Vec<(i64, String, String, String, String, String)> = {
-            let mut stmt = tx.prepare(
-                "select id, kind, profile, labels, spec, namcap_mode from builder_jobs
-                 where status='queued' and arch=?1 order by id asc limit 200",
-            )?;
-            let rows = stmt.query_map([&rw.arch], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let chosen = candidates
-            .into_iter()
-            .find(|(_, kind, profile, labels_raw, _, _)| {
-                let labels: Vec<String> = serde_json::from_str(labels_raw).unwrap_or_default();
-                worker_matches(
-                    &rw.arch,
-                    profile,
-                    kind,
-                    &labels,
-                    &rw.arch,
-                    &rw.profiles,
-                    &rw.kinds,
-                    &rw.labels,
-                )
-            });
-        let Some((job_id, kind, profile, _labels_raw, spec_raw, namcap_mode)) = chosen else {
+        let Some(claimed) = claim_queued_job(
+            &tx,
+            &rw.id,
+            &rw.arch,
+            &rw.profiles,
+            &rw.kinds,
+            &rw.labels,
+            Some(self.lease_seconds as i64),
+        )?
+        else {
             return Ok(json_response(200, json!({"job": V::Null})));
         };
-        let changed = tx.execute(
-            "update builder_jobs set status='running', started=unixepoch(), worker=?1, lease_until=unixepoch()+?2
-             where id=?3 and status='queued'",
-            params![rw.id, self.lease_seconds as i64, job_id],
-        )?;
-        if changed == 0 {
-            return Ok(json_response(200, json!({"job": V::Null})));
-        }
         tx.commit()?;
+        let job_id = claimed.id;
+        let kind = claimed.kind;
+        let profile = claimed.profile;
+        let spec_raw = claimed.spec;
+        let namcap_mode = claimed.namcap_mode;
         let dir = self.job_dir(job_id);
         fs::create_dir_all(dir.join("artifacts"))?;
         self.append_job_log_note(
@@ -1985,6 +2064,9 @@ impl Service {
                 "invalid Idempotency-Key",
             ));
         }
+        let blob_dir = fs::File::open(self.storage.join("blobs"))?;
+        // Serialize blob validation, mtime refresh, and DB enqueue with GC.
+        blob_dir.lock()?;
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let body = spec.to_string();
@@ -2043,6 +2125,10 @@ impl Service {
             }
         }
         let validated = self.validate(spec).map_err(ApiError::input)?;
+        let now = std::time::SystemTime::now();
+        for hash in &validated.referenced_blobs {
+            refresh_blob_mtime(&self.blob(hash), now)?;
+        }
         let labels_json = serde_json::to_string(&validated.labels)?;
         let tags_json = serde_json::to_string(&validated.tags)?;
         let job: i64 = tx.query_row(
@@ -2294,6 +2380,7 @@ impl Service {
             }
         }
 
+        let mut referenced_blobs = BTreeSet::new();
         if kind == "arch-pkg" {
             let hash = spec["pkgbuild"]
                 .as_str()
@@ -2307,6 +2394,7 @@ impl Service {
                 meta.is_file() && (1..=MIB).contains(&meta.len()),
                 "invalid PKGBUILD size"
             );
+            referenced_blobs.insert(hash.to_owned());
             if let Some(pins) = spec.get("git_sources") {
                 recipes::pkgbuild::validate_pins(pins)?;
             }
@@ -2336,6 +2424,7 @@ impl Service {
                     meta.is_file() && (1..=MIB).contains(&meta.len()),
                     "invalid PKGBUILD size"
                 );
+                referenced_blobs.insert(hash.to_owned());
             }
             let has_files = spec
                 .get("files")
@@ -2382,6 +2471,7 @@ impl Service {
                     meta.is_file() && meta.len() <= self.limit,
                     "invalid recipe file size"
                 );
+                referenced_blobs.insert(hash.to_owned());
                 ensure!(
                     file.get("executable").is_none_or(V::is_boolean),
                     "invalid recipe file executable flag"
@@ -2435,6 +2525,7 @@ impl Service {
                                 .is_ok_and(|m| m.is_file()),
                             "dependency blob missing"
                         );
+                        referenced_blobs.insert(hash.to_owned());
                     }
                 } else {
                     ensure!(dep.get("url").is_some(), "missing dependency URL or blob");
@@ -2465,7 +2556,42 @@ impl Service {
             name,
             tags,
             namcap_mode,
+            referenced_blobs,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        storage: PathBuf,
+        workers: Vec<Worker>,
+        allow_remote_workers: bool,
+    ) -> Result<Self> {
+        fs::create_dir_all(storage.join("blobs"))?;
+        fs::create_dir_all(storage.join("jobs"))?;
+        let db_path = storage.join("builder.db");
+        let key: [u8; 32] = Sha256::digest(b"test-builder-key-0123456789abcdef").into();
+        let service = Self {
+            storage,
+            limit: 16 * MIB,
+            sources: BTreeMap::new(),
+            allow_remote_workers,
+            lease_seconds: 90,
+            max_retries: 1,
+            retention_keep_jobs: 100,
+            retention_blobs_days: 14,
+            namcap_min_mode: namcap::NamcapMode::Off,
+            namcap_profile_min_modes: BTreeMap::new(),
+            db_path,
+            access_key: key,
+            worker_key: key,
+            base_url: "http://127.0.0.1:0".to_owned(),
+            workers,
+            samples: Default::default(),
+            paused_static: Default::default(),
+            remote_workers: Default::default(),
+        };
+        init_database(&service.db()?)?;
+        Ok(service)
     }
 }
 
@@ -2929,6 +3055,368 @@ mod tests {
         );
         let decoded: V = serde_json::from_slice(&encoded)?;
         assert_eq!(decoded["next_offset"], total_len);
+        Ok(())
+    }
+
+    fn test_temp_dir(prefix: &str) -> Result<PathBuf> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-server-test-{prefix}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn send_http_request(
+        service: Arc<Service>,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(u16, V)> {
+        use std::net::TcpStream;
+        let server = Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!("{e}"))?;
+        let addr = server
+            .server_addr()
+            .to_ip()
+            .context("missing test server addr")?;
+        let handle = thread::spawn(move || {
+            if let Ok(mut req) = server.recv() {
+                let resp = service.route(&mut req).unwrap_or_else(|e| {
+                    json_response(
+                        e.status,
+                        json!({"error":{"code":e.code,"message":e.message}}),
+                    )
+                });
+                let _ = req.respond(resp);
+            }
+        });
+
+        let mut stream = TcpStream::connect(addr)?;
+        let req_head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-builder-key-0123456789abcdef\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req_head.as_bytes())?;
+        stream.write_all(body)?;
+        stream.flush()?;
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw)?;
+        let _ = handle.join();
+
+        let text = String::from_utf8(raw)?;
+        let (head, resp_body) = text
+            .split_once("\r\n\r\n")
+            .context("malformed HTTP response")?;
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .context("missing HTTP status")?
+            .parse()?;
+        let parsed: V = serde_json::from_str(resp_body)?;
+        Ok((status, parsed))
+    }
+
+    #[test]
+    fn worker_claim_claims_past_205_non_matching_jobs_in_fifo_order() -> Result<()> {
+        let root = test_temp_dir("worker-claim-fifo")?;
+        let service = Arc::new(Service::new_for_test(root.join("storage"), vec![], true)?);
+        service.remote_workers.write().unwrap().insert(
+            "rw-1".to_owned(),
+            RemoteWorker {
+                id: "rw-1".to_owned(),
+                arch: "x86_64".to_owned(),
+                profiles: BTreeSet::from(["extra-x86_64".to_owned()]),
+                kinds: BTreeSet::from(["arch-pkg".to_owned()]),
+                labels: BTreeSet::from(["fast".to_owned()]),
+                weight: 100,
+                paused: false,
+                last_seen: unix_now(),
+                status: json!({"online": true}),
+            },
+        );
+
+        let db = service.db()?;
+        let spec = json!({"arch": "x86_64", "pkgbuild": "a".repeat(64)}).to_string();
+        for i in 0..205usize {
+            let (kind, profile, labels) = match i % 3 {
+                0 => ("arch-pkg", "multilib", "[]"),
+                1 => ("image", "extra-x86_64", "[]"),
+                _ => ("arch-pkg", "extra-x86_64", r#"["gpu"]"#),
+            };
+            db.execute(
+                "insert into builder_jobs(arch,profile,spec,kind,labels) values('x86_64',?,?,?,?)",
+                params![profile, spec, kind, labels],
+            )?;
+        }
+        let match1: i64 = db.query_row(
+            "insert into builder_jobs(arch,profile,spec,kind,labels) values('x86_64','extra-x86_64',?,'arch-pkg','[\"fast\"]') returning id",
+            [&spec],
+            |r| r.get(0),
+        )?;
+        let match2: i64 = db.query_row(
+            "insert into builder_jobs(arch,profile,spec,kind,labels) values('x86_64','extra-x86_64',?,'arch-pkg','[]') returning id",
+            [&spec],
+            |r| r.get(0),
+        )?;
+        assert_eq!(match1, 206);
+        assert_eq!(match2, 207);
+
+        let claim_body = json!({"id": "rw-1"}).to_string();
+        let (st1, resp1) = send_http_request(
+            service.clone(),
+            "POST",
+            "/api/v1/worker/claim",
+            claim_body.as_bytes(),
+        )?;
+        assert_eq!(st1, 200);
+        assert_eq!(resp1["job"]["id"], json!(206));
+
+        let (st2, resp2) = send_http_request(
+            service.clone(),
+            "POST",
+            "/api/v1/worker/claim",
+            claim_body.as_bytes(),
+        )?;
+        assert_eq!(st2, 200);
+        assert_eq!(resp2["job"]["id"], json!(207));
+
+        let (st3, resp3) = send_http_request(
+            service.clone(),
+            "POST",
+            "/api/v1/worker/claim",
+            claim_body.as_bytes(),
+        )?;
+        assert_eq!(st3, 200);
+        assert!(resp3["job"].is_null());
+
+        let remaining_queued: i64 = db.query_row(
+            "select count(*) from builder_jobs where status='queued'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining_queued, 205);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_submit_reusing_expired_blobs_and_new_job_dir_survive_gc() -> Result<()> {
+        use std::sync::Barrier;
+        use std::time::SystemTime;
+
+        let root = test_temp_dir("gc-submit-race")?;
+        let service = Arc::new(Service::new_for_test(root.join("storage"), vec![], true)?);
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+
+        let seed_expired_blob = |svc: &Service, content: &[u8]| -> Result<(String, PathBuf)> {
+            let hash = format!("{:x}", Sha256::digest(content));
+            let path = svc.blob(&hash);
+            fs::write(&path, content)?;
+            fs::File::open(&path)?.set_modified(old_time)?;
+            Ok((hash, path))
+        };
+
+        // 1. Deterministic hook test: submit reuses expired blobs right before GC takes blobs lock,
+        //    both with blobs_days == 0 and blobs_days == 1, plus new jobs/<id> after jobs snapshot.
+        for blobs_days in [0u64, 1u64] {
+            let (pkg_hash, pkg_path) =
+                seed_expired_blob(&service, format!("pkgname=pkg-{blobs_days}\n").as_bytes())?;
+            let (file_hash, file_path) =
+                seed_expired_blob(&service, format!("patch-{blobs_days}").as_bytes())?;
+            let (dep_hash, dep_path) =
+                seed_expired_blob(&service, format!("dep-{blobs_days}").as_bytes())?;
+            let spec = json!({
+                "arch": "x86_64",
+                "pkgbuild": pkg_hash,
+                "files": [{"path": "fix.patch", "sha256": file_hash}],
+                "dependencies": [{"name": "dep-1-1-any.pkg.tar.zst", "sha256": dep_hash}],
+            });
+
+            // Insert a finished old job so jobs/ cleanup runs alongside new submission.
+            let old_job_id: i64 = service.db()?.query_row(
+                "insert into builder_jobs(arch,profile,spec,status) values('x86_64','extra-x86_64','{}','success') returning id",
+                [],
+                |r| r.get(0),
+            )?;
+            fs::create_dir_all(service.job_dir(old_job_id))?;
+            fs::write(service.job_dir(old_job_id).join("build.log"), "done\n")?;
+
+            let svc_for_jobs = service.clone();
+            let svc_for_blobs = service.clone();
+            let spec_for_blobs = spec.clone();
+            let new_job_id_cell = Arc::new(std::sync::Mutex::new(None::<i64>));
+            let new_job_id_writer = new_job_id_cell.clone();
+
+            let report = gc::gc_builder_storage_with_hooks(
+                &service.storage,
+                &service.db_path,
+                0,
+                blobs_days,
+                false,
+                move || {
+                    // Create a new job & its directory after GC took its jobs snapshot.
+                    let (snap_hash, _) = seed_expired_blob(
+                        &svc_for_jobs,
+                        format!("pkgname=snap-{blobs_days}\n").as_bytes(),
+                    )
+                    .unwrap();
+                    let submitted = svc_for_jobs
+                        .submit(&json!({"arch": "x86_64", "pkgbuild": snap_hash}), None)
+                        .unwrap();
+                    fs::create_dir_all(svc_for_jobs.job_dir(submitted.id)).unwrap();
+                    fs::write(
+                        svc_for_jobs.job_dir(submitted.id).join("build.log"),
+                        "live\n",
+                    )
+                    .unwrap();
+                    *new_job_id_writer.lock().unwrap() = Some(submitted.id);
+                },
+                move || {
+                    // Submit a job reusing the three expired blobs before GC acquires blobs lock.
+                    svc_for_blobs.submit(&spec_for_blobs, None).unwrap();
+                },
+            )?;
+
+            let new_job_id = new_job_id_cell.lock().unwrap().unwrap();
+            assert!(!service.job_dir(old_job_id).exists());
+            assert!(service.job_dir(new_job_id).join("build.log").is_file());
+            assert!(
+                pkg_path.is_file(),
+                "pkgbuild blob deleted (blobs_days={blobs_days})"
+            );
+            assert!(
+                file_path.is_file(),
+                "file blob deleted (blobs_days={blobs_days})"
+            );
+            assert!(
+                dep_path.is_file(),
+                "dep blob deleted (blobs_days={blobs_days})"
+            );
+            assert!(pkg_path.metadata()?.modified()? > old_time);
+            assert!(file_path.metadata()?.modified()? > old_time);
+            assert!(dep_path.metadata()?.modified()? > old_time);
+            let removed_blobs = report["removed_blobs"].as_array().unwrap();
+            assert!(!removed_blobs.iter().any(|v| v.as_str() == Some(&pkg_hash)));
+            assert!(!removed_blobs.iter().any(|v| v.as_str() == Some(&file_hash)));
+            assert!(!removed_blobs.iter().any(|v| v.as_str() == Some(&dep_hash)));
+        }
+
+        // 2. Real multi-threaded stress test: submit vs GC with blobs_days == 0 must never leave a
+        //    queued job pointing to a deleted blob.
+        for iter in 0..20usize {
+            let (hash, path) =
+                seed_expired_blob(&service, format!("pkgname=race-{iter}\n").as_bytes())?;
+            let spec = json!({"arch": "x86_64", "pkgbuild": hash});
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = barrier.clone();
+            let s1 = service.clone();
+            let spec1 = spec.clone();
+            let submit_thread = thread::spawn(move || {
+                b1.wait();
+                s1.submit(&spec1, None)
+            });
+
+            let b2 = barrier.clone();
+            let storage2 = service.storage.clone();
+            let db2 = service.db_path.clone();
+            let gc_thread = thread::spawn(move || {
+                b2.wait();
+                gc::gc_builder_storage(&storage2, &db2, 0, 0, false)
+            });
+
+            let submit_res = submit_thread.join().expect("submit panicked");
+            let gc_res = gc_thread.join().expect("gc panicked")?;
+            assert!(gc_res["removed_blobs"].is_array());
+            match submit_res {
+                Ok(_) => {
+                    assert!(
+                        path.is_file(),
+                        "invariant violated on iter {iter}: submit succeeded but GC deleted active blob!"
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(err.status, 400);
+                    assert!(!path.exists());
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn blob_upload_already_exists_rejects_symlink_without_mutating_target_mtime() -> Result<()> {
+        use std::time::SystemTime;
+
+        let root = test_temp_dir("blob-symlink")?;
+        let service = Arc::new(Service::new_for_test(root.join("storage"), vec![], true)?);
+        let payload = b"symlink-collision-payload";
+        let digest = format!("{:x}", Sha256::digest(payload));
+
+        let external = root.join("external-secret.txt");
+        fs::write(&external, b"outside storage")?;
+        let original_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(12_345);
+        fs::File::open(&external)?.set_modified(original_mtime)?;
+        let before_mtime = external.metadata()?.modified()?;
+
+        // Place a symlink inside storage/blobs/<digest> pointing to external file.
+        std::os::unix::fs::symlink(&external, service.blob(&digest))?;
+
+        // Direct publish_blob check
+        let blobs_dir = service.storage.join("blobs");
+        let (tmp, mut f) = Temporary::new(&blobs_dir)?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+        let direct_err = publish_blob(&blobs_dir, &tmp.0, &digest)
+            .expect_err("publish_blob must reject symlink at blob path");
+        assert!(
+            format!("{direct_err:#}").contains("not a regular file"),
+            "unexpected error: {direct_err:#}"
+        );
+        assert_eq!(external.metadata()?.modified()?, before_mtime);
+
+        // Full HTTP POST /api/v1/blobs check
+        let (status, resp) = send_http_request(service.clone(), "POST", "/api/v1/blobs", payload)?;
+        assert_eq!(
+            status, 500,
+            "expected controlled HTTP error, got {status}: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], json!("internal_error"));
+        assert_eq!(
+            external.metadata()?.modified()?,
+            before_mtime,
+            "external symlink target mtime must remain untouched"
+        );
+
+        // Also reject dangling symlink and directory at blob path.
+        let dangling_digest = format!("{:x}", Sha256::digest(b"dangling-payload"));
+        std::os::unix::fs::symlink(root.join("does-not-exist"), service.blob(&dangling_digest))?;
+        let (dangling_status, _) = send_http_request(
+            service.clone(),
+            "POST",
+            "/api/v1/blobs",
+            b"dangling-payload",
+        )?;
+        assert_eq!(dangling_status, 500);
+
+        let dir_digest = format!("{:x}", Sha256::digest(b"dir-payload"));
+        fs::create_dir(service.blob(&dir_digest))?;
+        let (dir_status, _) =
+            send_http_request(service.clone(), "POST", "/api/v1/blobs", b"dir-payload")?;
+        assert_eq!(dir_status, 500);
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

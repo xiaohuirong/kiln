@@ -13,7 +13,7 @@ use std::sync::{
 struct TempDir(PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        remote::cleanup_temp_dir(&self.0, "agent");
     }
 }
 
@@ -697,4 +697,36 @@ fn execute_remote_job(
     }
     let _ = client.post(&format!("/api/v1/jobs/{job_id}/complete"), &payload)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn agent_tempdir_drop_cleans_0111_pkg_directory() -> Result<()> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "kiln-agent-0111-test-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("work/pkg/inner"))?;
+        fs::write(root.join("work/pkg/inner/file"), b"data")?;
+        fs::set_permissions(
+            root.join("work/pkg/inner"),
+            fs::Permissions::from_mode(0o000),
+        )?;
+        fs::set_permissions(root.join("work/pkg"), fs::Permissions::from_mode(0o111))?;
+
+        {
+            let _guard = TempDir(root.clone());
+        }
+        assert!(!root.exists(), "agent TempDir failed to clean 0111 tree");
+        Ok(())
+    }
 }
