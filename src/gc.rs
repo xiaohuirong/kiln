@@ -218,32 +218,31 @@ pub fn gc_builder_storage(
     blobs_days: u64,
     dry_run: bool,
 ) -> Result<V> {
+    gc_builder_storage_with_hooks(
+        storage,
+        db_path,
+        keep_jobs,
+        blobs_days,
+        dry_run,
+        || {},
+        || {},
+    )
+}
+
+pub(crate) fn gc_builder_storage_with_hooks(
+    storage: &Path,
+    db_path: &Path,
+    keep_jobs: usize,
+    blobs_days: u64,
+    dry_run: bool,
+    after_jobs_snapshot: impl FnOnce(),
+    before_blobs_lock: impl FnOnce(),
+) -> Result<V> {
     let db = Connection::open(db_path)?;
     db.busy_timeout(Duration::from_secs(10))?;
 
-    let mut keep_job_ids = BTreeSet::<i64>::new();
-    let mut active_blobs = BTreeSet::<String>::new();
-
-    {
-        let mut q = db.prepare("select id,status,spec from builder_jobs order by id desc")?;
-        let mut rows = q.query([])?;
-        let mut kept_finished = 0usize;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let status: String = row.get(1)?;
-            let spec_raw: String = row.get(2)?;
-            let active = matches!(status.as_str(), "queued" | "running" | "cancelling");
-            if active || kept_finished < keep_jobs {
-                keep_job_ids.insert(id);
-                if !active {
-                    kept_finished += 1;
-                }
-                if let Ok(spec) = serde_json::from_str::<V>(&spec_raw) {
-                    collect_spec_blobs(&spec, &mut active_blobs);
-                }
-            }
-        }
-    }
+    let (keep_job_ids, _, snapshot_max_id) = load_builder_gc_state(&db, keep_jobs)?;
+    after_jobs_snapshot();
 
     let mut removed_jobs = Vec::new();
     let mut removed_blobs = Vec::new();
@@ -258,7 +257,7 @@ pub fn gc_builder_storage(
             let Ok(id) = name.parse::<i64>() else {
                 continue;
             };
-            if !keep_job_ids.contains(&id) {
+            if id > 0 && id <= snapshot_max_id && !keep_job_ids.contains(&id) {
                 let bytes = dir_size(&entry);
                 if !dry_run {
                     let _ = fs::remove_dir_all(&entry);
@@ -269,14 +268,16 @@ pub fn gc_builder_storage(
         }
     }
 
-    let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(blobs_days.saturating_mul(86400)))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    before_blobs_lock();
     let blobs_dir = storage.join("blobs");
     if blobs_dir.is_dir() {
-        // Serialize mtime checks and removal with publication and refresh of uploaded blobs.
+        // Serialize active-blob DB lookup, mtime checks, and removal with blob upload/refresh and job submit.
         let blob_dir = fs::File::open(&blobs_dir)?;
         blob_dir.lock()?;
+        let (_, active_blobs, _) = load_builder_gc_state(&db, keep_jobs)?;
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(blobs_days.saturating_mul(86400)))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         for entry in entries(&blobs_dir)? {
             let Ok(name) = filename(&entry) else {
                 continue;
@@ -310,6 +311,37 @@ pub fn gc_builder_storage(
     }))
 }
 
+fn load_builder_gc_state(
+    db: &Connection,
+    keep_jobs: usize,
+) -> Result<(BTreeSet<i64>, BTreeSet<String>, i64)> {
+    let mut keep_job_ids = BTreeSet::<i64>::new();
+    let mut active_blobs = BTreeSet::<String>::new();
+    let mut snapshot_max_id: i64 = 0;
+
+    let mut q = db.prepare("select id,status,spec from builder_jobs order by id desc")?;
+    let mut rows = q.query([])?;
+    let mut kept_finished = 0usize;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        snapshot_max_id = snapshot_max_id.max(id);
+        let status: String = row.get(1)?;
+        let spec_raw: String = row.get(2)?;
+        let active = matches!(status.as_str(), "queued" | "running" | "cancelling");
+        if active || kept_finished < keep_jobs {
+            keep_job_ids.insert(id);
+            if !active {
+                kept_finished += 1;
+            }
+            if let Ok(spec) = serde_json::from_str::<V>(&spec_raw) {
+                collect_spec_blobs(&spec, &mut active_blobs);
+            }
+        }
+    }
+
+    Ok((keep_job_ids, active_blobs, snapshot_max_id))
+}
+
 fn collect_spec_blobs(spec: &V, out: &mut BTreeSet<String>) {
     if let Some(h) = spec["pkgbuild"].as_str() {
         out.insert(h.to_owned());
@@ -323,5 +355,151 @@ fn collect_spec_blobs(spec: &V, out: &mut BTreeSet<String>) {
         if let Some(h) = dep["sha256"].as_str() {
             out.insert(h.to_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_temp_dir(prefix: &str) -> Result<PathBuf> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-gc-test-{prefix}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn init_builder_db(db_path: &Path) -> Result<Connection> {
+        let db = Connection::open(db_path)?;
+        db.execute_batch(
+            "pragma journal_mode=WAL;
+             create table builder_jobs (
+                 id integer primary key autoincrement,
+                 arch text not null,
+                 profile text not null,
+                 spec text not null,
+                 status text not null default 'queued'
+             );",
+        )?;
+        Ok(db)
+    }
+
+    fn write_blob(blobs_dir: &Path, name: &str, data: &[u8], expired: bool) -> Result<PathBuf> {
+        let path = blobs_dir.join(name);
+        fs::write(&path, data)?;
+        if expired {
+            fs::File::open(&path)?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))?;
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn removes_expired_unreferenced_blobs_and_old_finished_jobs_only() -> Result<()> {
+        let root = test_temp_dir("positive")?;
+        let blobs_dir = root.join("blobs");
+        let jobs_dir = root.join("jobs");
+        fs::create_dir_all(&blobs_dir)?;
+        fs::create_dir_all(&jobs_dir)?;
+        let db_path = root.join("builder.db");
+        let db = init_builder_db(&db_path)?;
+
+        let old_blob = "a".repeat(64);
+        let kept_finished_blob = "b".repeat(64);
+        let active_blob = "c".repeat(64);
+        let fresh_unreferenced_blob = "d".repeat(64);
+
+        let old_blob_path = write_blob(&blobs_dir, &old_blob, b"old-unreferenced", true)?;
+        let kept_blob_path = write_blob(&blobs_dir, &kept_finished_blob, b"kept-finished", true)?;
+        let active_blob_path = write_blob(&blobs_dir, &active_blob, b"active-queued", true)?;
+        let fresh_blob_path = write_blob(&blobs_dir, &fresh_unreferenced_blob, b"fresh", false)?;
+
+        db.execute(
+            "insert into builder_jobs(id,arch,profile,spec,status) values(1,'x86_64','extra-x86_64',?,'success')",
+            [json!({"pkgbuild": old_blob}).to_string()],
+        )?;
+        db.execute(
+            "insert into builder_jobs(id,arch,profile,spec,status) values(2,'x86_64','extra-x86_64',?,'success')",
+            [json!({"pkgbuild": kept_finished_blob}).to_string()],
+        )?;
+        db.execute(
+            "insert into builder_jobs(id,arch,profile,spec,status) values(3,'x86_64','extra-x86_64',?,'queued')",
+            [json!({"pkgbuild": active_blob}).to_string()],
+        )?;
+
+        for id in [1, 2, 3] {
+            let dir = jobs_dir.join(id.to_string());
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("build.log"), format!("job {id}\n"))?;
+        }
+
+        let report = gc_builder_storage(&root, &db_path, 1, 1, false)?;
+        assert_eq!(report["removed_jobs"], json!([1]));
+        assert_eq!(report["removed_blobs"], json!([old_blob]));
+        assert!(!jobs_dir.join("1").exists());
+        assert!(jobs_dir.join("2").exists());
+        assert!(jobs_dir.join("3").exists());
+        assert!(!old_blob_path.exists());
+        assert!(kept_blob_path.exists());
+        assert!(active_blob_path.exists());
+        assert!(fresh_blob_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_jobs_created_after_snapshot_max_id() -> Result<()> {
+        let root = test_temp_dir("snapshot-max-id")?;
+        let blobs_dir = root.join("blobs");
+        let jobs_dir = root.join("jobs");
+        fs::create_dir_all(&blobs_dir)?;
+        fs::create_dir_all(&jobs_dir)?;
+        let db_path = root.join("builder.db");
+        let db = init_builder_db(&db_path)?;
+
+        db.execute(
+            "insert into builder_jobs(id,arch,profile,spec,status) values(1,'x86_64','extra-x86_64','{}','success')",
+            [],
+        )?;
+        fs::create_dir_all(jobs_dir.join("1"))?;
+        fs::write(jobs_dir.join("1/build.log"), "old job\n")?;
+
+        let db_path_hook = db_path.clone();
+        let jobs_dir_hook = jobs_dir.clone();
+        let report = gc_builder_storage_with_hooks(
+            &root,
+            &db_path,
+            0,
+            1,
+            false,
+            move || {
+                let hook_db = Connection::open(&db_path_hook).unwrap();
+                hook_db
+                    .execute(
+                        "insert into builder_jobs(id,arch,profile,spec,status) values(2,'x86_64','extra-x86_64','{}','running')",
+                        [],
+                    )
+                    .unwrap();
+                fs::create_dir_all(jobs_dir_hook.join("2")).unwrap();
+                fs::write(jobs_dir_hook.join("2/build.log"), "new job\n").unwrap();
+            },
+            || {},
+        )?;
+
+        assert_eq!(report["removed_jobs"], json!([1]));
+        assert!(!jobs_dir.join("1").exists());
+        assert!(jobs_dir.join("2/build.log").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

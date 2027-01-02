@@ -1,4 +1,4 @@
-use super::server::{Service, Worker, worker_matches};
+use super::server::{Service, Worker, claim_queued_job};
 use super::*;
 use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,52 +83,25 @@ pub(super) fn run_once(service: &Service, worker: &Worker) -> Result<bool> {
     }
     let mut db = service.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let candidates: Vec<(i64, String, String, String, String, String)> = {
-        let mut stmt = tx.prepare(
-            "select id, kind, profile, labels, spec, namcap_mode from builder_jobs
-             where status='queued' and arch=?1 order by id asc limit 200",
-        )?;
-        let rows = stmt.query_map([&worker.arch], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let chosen = candidates
-        .into_iter()
-        .find(|(_, kind, profile, labels_raw, _, _)| {
-            let labels: Vec<String> = serde_json::from_str(labels_raw).unwrap_or_default();
-            worker_matches(
-                &worker.arch,
-                profile,
-                kind,
-                &labels,
-                &worker.arch,
-                &worker.profiles,
-                &worker.kinds,
-                &worker.labels,
-            )
-        });
-    let Some((job, kind, profile, _labels_raw, spec, namcap_mode_raw)) = chosen else {
+    let Some(claimed) = claim_queued_job(
+        &tx,
+        &worker.id,
+        &worker.arch,
+        &worker.profiles,
+        &worker.kinds,
+        &worker.labels,
+        None,
+    )?
+    else {
         return Ok(false);
     };
-    let namcap_mode =
-        namcap::NamcapMode::parse(&namcap_mode_raw).unwrap_or(namcap::NamcapMode::Off);
-    let changed = tx.execute(
-        "update builder_jobs set status='running', started=unixepoch(), worker=?1
-         where id=?2 and status='queued'",
-        params![worker.id, job],
-    )?;
-    if changed == 0 {
-        return Ok(false);
-    }
     tx.commit()?;
+    let job = claimed.id;
+    let kind = claimed.kind;
+    let profile = claimed.profile;
+    let spec = claimed.spec;
+    let namcap_mode =
+        namcap::NamcapMode::parse(&claimed.namcap_mode).unwrap_or(namcap::NamcapMode::Off);
     let mut busy = status.clone();
     busy["busy"] = json!(true);
     service.sample(worker, busy);
@@ -596,4 +569,156 @@ fn transfer(
         done.store(true, Ordering::Relaxed);
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_temp_dir(prefix: &str) -> Result<PathBuf> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-worker-test-{prefix}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn static_worker_claims_past_205_non_matching_jobs_in_fifo_order() -> Result<()> {
+        let root = test_temp_dir("claim-fifo")?;
+        let sock_path = root.join("worker.sock");
+        let listener = UnixListener::bind(&sock_path)?;
+
+        // Mock static worker daemon: replies online to status, and immediately fails build after
+        // reading the build request so run_once completes deterministically without makepkg.
+        let expected_connections = 6usize; // 3x (status + build for 2 matches, status for 3rd idle)
+        let server_thread = thread::spawn(move || {
+            for _ in 0..expected_connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let Ok(action) = remote::read(&mut stream) else {
+                    continue;
+                };
+                if action == "status" {
+                    let _ = remote::frame(
+                        &mut stream,
+                        json!({"online": true, "protocol": 1, "arch": "x86_64", "busy": false, "cancel": true}),
+                    );
+                } else if action == "build" {
+                    let _ = remote::read(&mut stream); // header
+                    loop {
+                        match remote::read(&mut stream) {
+                            Ok(v) if v.is_null() => break,
+                            Ok(v) => {
+                                let len = v["len"].as_u64().unwrap_or(0);
+                                let _ = std::io::copy(
+                                    &mut (&mut stream).take(len),
+                                    &mut std::io::sink(),
+                                );
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = remote::frame(&mut stream, json!({"error": "mock build complete"}));
+                }
+            }
+        });
+
+        let worker = Worker {
+            id: "static-x86".to_owned(),
+            arch: "x86_64".to_owned(),
+            socket: sock_path,
+            profiles: BTreeSet::from(["extra-x86_64".to_owned()]),
+            kinds: BTreeSet::from(["arch-pkg".to_owned()]),
+            labels: BTreeSet::from(["fast".to_owned()]),
+            weight: 100,
+        };
+        let service = Service::new_for_test(root.join("storage"), vec![worker.clone()], false)?;
+
+        let pkgbuild = b"pkgname=demo\npkgver=1\npkgrel=1\n";
+        let pkgbuild_hash = format!("{:x}", Sha256::digest(pkgbuild));
+        fs::write(service.blob(&pkgbuild_hash), pkgbuild)?;
+        let spec = json!({"arch": "x86_64", "pkgbuild": pkgbuild_hash}).to_string();
+
+        // Seed 205 head-of-queue non-matching jobs across profile, kind, and label mismatches.
+        let db = service.db()?;
+        for i in 0..205usize {
+            let (kind, profile, labels) = match i % 3 {
+                0 => ("arch-pkg", "multilib", "[]"),
+                1 => ("image", "extra-x86_64", "[]"),
+                _ => ("arch-pkg", "extra-x86_64", r#"["gpu"]"#),
+            };
+            db.execute(
+                "insert into builder_jobs(arch,profile,spec,kind,labels) values('x86_64',?,?,?,?)",
+                params![profile, spec, kind, labels],
+            )?;
+        }
+        // Job #206 and #207 match the static worker.
+        let match1: i64 = db.query_row(
+            "insert into builder_jobs(arch,profile,spec,kind,labels) values('x86_64','extra-x86_64',?,'arch-pkg','[\"fast\"]') returning id",
+            [&spec],
+            |r| r.get(0),
+        )?;
+        let match2: i64 = db.query_row(
+            "insert into builder_jobs(arch,profile,spec,kind,labels) values('x86_64','extra-x86_64',?,'arch-pkg','[]') returning id",
+            [&spec],
+            |r| r.get(0),
+        )?;
+        assert_eq!(match1, 206);
+        assert_eq!(match2, 207);
+
+        assert!(run_once(&service, &worker)?);
+        let claimed1: (String, Option<String>) = db.query_row(
+            "select status, worker from builder_jobs where id=?1",
+            [match1],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            claimed1,
+            ("failed".to_owned(), Some("static-x86".to_owned()))
+        );
+        let still_queued_207: String = db.query_row(
+            "select status from builder_jobs where id=?1",
+            [match2],
+            |r| r.get(0),
+        )?;
+        assert_eq!(still_queued_207, "queued");
+
+        // Second run_once must claim #207 in FIFO order.
+        assert!(run_once(&service, &worker)?);
+        let claimed2: (String, Option<String>) = db.query_row(
+            "select status, worker from builder_jobs where id=?1",
+            [match2],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            claimed2,
+            ("failed".to_owned(), Some("static-x86".to_owned()))
+        );
+
+        // Third run_once finds no matching jobs; all 205 non-matching jobs stay queued.
+        assert!(!run_once(&service, &worker)?);
+        let remaining_queued: i64 = db.query_row(
+            "select count(*) from builder_jobs where status='queued'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining_queued, 205);
+
+        // Wake the mock listener if it is still waiting for the 6th connection.
+        let _ = UnixStream::connect(&worker.socket);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
