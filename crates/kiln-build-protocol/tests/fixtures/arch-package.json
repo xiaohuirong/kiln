@@ -1,0 +1,150 @@
+{
+  "request": {
+    "version": 1,
+    "recipe": {
+      "id": "kiln-hello",
+      "revision": "4",
+      "schema": 2,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "target": {
+      "backend": "arch_package",
+      "arch": "aarch64",
+      "target_format": "pkg_tar_zst",
+      "profile": "extra-aarch64",
+      "namcap": "warn"
+    }
+  },
+  "worker": {
+    "capabilities": [
+      {
+        "backend": "arch_package",
+        "arch": "aarch64",
+        "target_format": "pkg_tar_zst",
+        "recipe_schema": 2
+      }
+    ]
+  },
+  "claim": {
+    "request": {
+      "version": 1,
+      "recipe": {
+        "id": "kiln-hello",
+        "revision": "4",
+        "schema": 2,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "target": {
+        "backend": "arch_package",
+        "arch": "aarch64",
+        "target_format": "pkg_tar_zst",
+        "profile": "extra-aarch64",
+        "namcap": "warn"
+      }
+    },
+    "lease": {
+      "attempt": {
+        "job_id": 42,
+        "generation": 3
+      },
+      "expires_at": 1798970400
+    }
+  },
+  "heartbeat": {
+    "lease": {
+      "attempt": {
+        "job_id": 42,
+        "generation": 3
+      },
+      "expires_at": 1798970400
+    },
+    "cancellation_requested": false
+  },
+  "append": {
+    "cursor": 0,
+    "text": "package build\n"
+  },
+  "ack": {
+    "next_cursor": 14
+  },
+  "page": {
+    "next_cursor": 14,
+    "text": "package build\n",
+    "sealed": true
+  },
+  "artifact": {
+    "name": "kiln-hello-1-1-aarch64.pkg.tar.zst",
+    "bytes": 4096,
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "completion": {
+    "outcome": "succeeded",
+    "manifest": {
+      "attempt": {
+        "job_id": 42,
+        "generation": 3
+      },
+      "recipe": {
+        "id": "kiln-hello",
+        "revision": "4",
+        "schema": 2,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "capability": {
+        "backend": "arch_package",
+        "arch": "aarch64",
+        "target_format": "pkg_tar_zst",
+        "recipe_schema": 2
+      },
+      "artifacts": [
+        {
+          "name": "kiln-hello-1-1-aarch64.pkg.tar.zst",
+          "bytes": 4096,
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      ]
+    }
+  },
+  "job": {
+    "id": 42,
+    "state": {
+      "status": "succeeded",
+      "manifest": {
+        "attempt": {
+          "job_id": 42,
+          "generation": 3
+        },
+        "recipe": {
+          "id": "kiln-hello",
+          "revision": "4",
+          "schema": 2,
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "capability": {
+          "backend": "arch_package",
+          "arch": "aarch64",
+          "target_format": "pkg_tar_zst",
+          "recipe_schema": 2
+        },
+        "artifacts": [
+          {
+            "name": "kiln-hello-1-1-aarch64.pkg.tar.zst",
+            "bytes": 4096,
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          }
+        ]
+      }
+    }
+  },
+  "error": {
+    "code": "LEASE_LOST",
+    "message": "attempt lease is stale or expired"
+  },
+  "failure": {
+    "outcome": "failed",
+    "error": {
+      "code": "BACKEND_FAILED",
+      "message": "package transaction failed"
+    }
+  }
+}

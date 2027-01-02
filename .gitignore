@@ -7,6 +7,7 @@
 !/docs/workflows.md
 !/docs/builder.md
 !/docs/builder-openapi.yaml
+!/docs/image-build-openapi.yaml
 /arch.toml
 /deploy/*
 !/deploy/worker.toml

@@ -1,0 +1,648 @@
+openapi: 3.1.0
+info:
+  title: Kiln Image Build API
+  version: 1.0.0
+  description: |
+    Phase 1a contract for the separate image controller and its workers.
+    The shared schemas include an ArchPackage variant for wire compatibility
+    testing and future adapters. This service only admits x86_64 ArchImage ISO
+    requests. No legacy package endpoint or worker protocol is defined here.
+    The path version and BuildRequest.version describe the control contract.
+    RecipeRef.schema versions the recipe independently. Artifact bytes travel
+    as HTTP bodies, never as embedded JSON. Bound JSON bodies before decoding.
+    Use the same receipt and manifest rules for artifacts of any accepted size.
+    A transport failure or lease expiry can spend a bounded retry budget and
+    move a running job back to queued, with a new generation on the next claim.
+    Terminal jobs never go back to queued.
+servers:
+  - url: /api/build/v1
+security:
+  - ClientBearer: []
+paths:
+  /recipes/{recipe_id}/revisions/{revision}:
+    parameters:
+      - {name: recipe_id, in: path, required: true, schema: {$ref: '#/components/schemas/Name'}}
+      - {name: revision, in: path, required: true, schema: {$ref: '#/components/schemas/Name'}}
+    get:
+      operationId: resolveImageRecipe
+      description: Resolve an approved, explicitly versioned recipe to an immutable reference. A revision cannot be rebound to different bytes.
+      responses:
+        '200':
+          description: Recipe reference to send with the build request.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecipeRef'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /jobs:
+    post:
+      operationId: submitImageBuild
+      description: |
+        Validate synchronously before creating a job or invoking a worker.
+        Reject unknown fields, unsupported version/target, unknown or mismatched
+        recipe references, and invalid, duplicate, or excessive package names.
+        Check extra package names against the approved package index bound to the
+        recipe snapshot. Unknown packages and package groups both fail admission.
+        Invoke no package transaction to check admission. After admission,
+        transaction conflicts, unavailable dependencies, signature failures and
+        tool failures become a failed job with BACKEND_FAILED.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          schema: {type: string, minLength: 1, maxLength: 128}
+          description: A retry for the same authenticated principal and request returns the same job. Reuse with a different request conflicts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BuildRequest'}
+      responses:
+        '202':
+          $ref: '#/components/responses/Job'
+        '400':
+          description: >
+            No job created. Codes include INVALID_REQUEST, UNSUPPORTED_VERSION,
+            UNSUPPORTED_TARGET, UNKNOWN_RECIPE, UNKNOWN_PACKAGE and PACKAGE_GROUP.
+            The field is a JSON Pointer when the error identifies a request field.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BuildError'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /jobs/{job_id}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    get:
+      operationId: getImageBuild
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /jobs/{job_id}/cancel:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+    post:
+      operationId: cancelImageBuild
+      description: |
+        Queued jobs immediately become cancelled. Running jobs enter cancelling.
+        Once accepted, a cancellation wins over later success attempts. The
+        worker observes cancellation via heartbeat and stops the job process
+        group and cleans up before reporting cancelled. The controller never
+        publishes artifacts for a cancelled job, even if the worker drops out.
+        Repeated cancellation of cancelling/cancelled jobs returns their state.
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /jobs/{job_id}/attempts/{generation}/logs:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - {$ref: '#/components/parameters/Generation'}
+    get:
+      operationId: readBuildLogs
+      description: Cursor is a byte offset in this attempt's UTF-8 log. Begin at zero and resume from next_cursor. A sealed empty page marks the end. Attempts have independent logs.
+      parameters:
+        - name: cursor
+          in: query
+          schema: {$ref: '#/components/schemas/LogCursor', default: 0}
+      responses:
+        '200':
+          description: Bounded log page. Page boundaries are UTF-8 character boundaries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /worker/claim:
+    post:
+      operationId: claimBuild
+      security:
+        - WorkerBearer: []
+      description: |
+        Advertise this authenticated worker's exact capability tuples and claim
+        one matching job. The controller also applies configured worker policy.
+        Claim atomically advances a job's generation. Never reuse a generation
+        for another attempt on that job, including on the same worker or after a
+        controller restart. A renewed lease retains the generation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WorkerCapabilities'}
+      responses:
+        '200':
+          description: Assigned request and active lease.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Claim'}
+        '204':
+          description: No eligible job currently available.
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /worker/jobs/{job_id}/attempts/{generation}/heartbeat:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - {$ref: '#/components/parameters/Generation'}
+    post:
+      operationId: renewBuildLease
+      security:
+        - WorkerBearer: []
+      description: |
+        Renew only an active attempt owned by this authenticated worker. The
+        worker must stop and clean up after cancellation, lease loss, or when
+        renewal cannot be confirmed before the lease expires. A retry is
+        claimed with a new generation and isolated staging and log cursors.
+      responses:
+        '200':
+          description: Renewed lease and cancellation signal.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Heartbeat'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /worker/jobs/{job_id}/attempts/{generation}/logs:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - {$ref: '#/components/parameters/Generation'}
+    post:
+      operationId: appendBuildLogs
+      security:
+        - WorkerBearer: []
+      description: |
+        Append only for the active attempt owned by this authenticated worker.
+        A byte-identical replay of a fully accepted chunk is acknowledged
+        without appending it again. Gaps, partial overlaps and conflicting
+        bytes are conflicts. Acknowledge only after persisting the bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LogAppend'}
+      responses:
+        '200':
+          description: The next durable byte cursor for this attempt.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogAck'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /worker/jobs/{job_id}/attempts/{generation}/artifacts/{name}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - {$ref: '#/components/parameters/Generation'}
+      - {$ref: '#/components/parameters/ArtifactName'}
+    put:
+      operationId: stageBuildArtifact
+      security:
+        - WorkerBearer: []
+      description: |
+        Stream into an attempt-private temporary object, computing byte length
+        and SHA-256 as data arrives. Reply with a receipt only after durable
+        staging and after rechecking the active lease and cancellation state.
+        A byte-identical retry returns the same receipt. A different object at
+        the same name conflicts. Reclaim partial objects on failure or attempt
+        loss. Staged artifacts are never visible through the download API.
+      parameters:
+        - name: Content-Length
+          in: header
+          required: true
+          schema: {$ref: '#/components/schemas/PositiveU64'}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Staging receipt.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Artifact'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413':
+          description: Configured artifact or storage limit exceeded (PAYLOAD_TOO_LARGE).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BuildError'}
+  /worker/jobs/{job_id}/attempts/{generation}/complete:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - {$ref: '#/components/parameters/Generation'}
+    post:
+      operationId: completeBuild
+      security:
+        - WorkerBearer: []
+      description: |
+        The controller atomically checks worker ownership, active attempt, lease,
+        state and cancellation before making any change. At expiry and after
+        reassignment a stale generation cannot renew, log, stage or complete.
+        Success verifies the manifest's admitted inputs and every artifact's
+        name, byte length and SHA-256 against the attempt's durable receipts.
+        Only this transaction makes the manifest downloadable. A retry of the
+        same committed completion by its owner returns the existing result with
+        no mutation if the attempt has never been reassigned. Conflicting
+        completions fail and cannot replace a published manifest.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Completion'}
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /jobs/{job_id}/artifacts/{name}:
+    parameters:
+      - {$ref: '#/components/parameters/JobId'}
+      - {$ref: '#/components/parameters/ArtifactName'}
+    get:
+      operationId: downloadBuildArtifact
+      description: |
+        Authenticate and authorize before exposing artifact metadata or bytes.
+        Only files in a successful job's immutable manifest are downloadable.
+        Serve exact bytes without content coding. With one satisfiable byte
+        range and no If-Range or a matching strong ETag, return 206. If If-Range
+        is present and does not strongly match the current ETag, ignore Range
+        and return the complete representation with 200. Without Range ignore
+        If-Range. The client verifies total bytes and SHA-256 against the
+        manifest before publishing its local download.
+        A resuming client uses the stored ETag with If-Range. Append to its
+        staging file only for a 206 with the expected offset and total size.
+        After verifying a complete file, atomically move it into place.
+      parameters:
+        - name: Range
+          in: header
+          schema: {type: string}
+          description: A single RFC 9110 byte range. Multipart ranges are outside Phase 1a.
+        - name: If-Range
+          in: header
+          schema: {type: string}
+          description: Strong ETag from this artifact. Weak tags and dates do not match this API's validator.
+      responses:
+        '200':
+          description: Full artifact, including on a nonmatching If-Range. A partial local file must be replaced.
+          headers:
+            Content-Length: {$ref: '#/components/headers/ContentLength'}
+            ETag: {$ref: '#/components/headers/ArtifactETag'}
+            Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '206':
+          description: Requested range of the immutable artifact.
+          headers:
+            Content-Length: {$ref: '#/components/headers/ContentLength'}
+            Content-Range: {$ref: '#/components/headers/ContentRange'}
+            ETag: {$ref: '#/components/headers/ArtifactETag'}
+            Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '416':
+          description: Unsatisfiable byte range (RANGE_NOT_SATISFIABLE).
+          headers:
+            Content-Range: {$ref: '#/components/headers/ContentRange'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BuildError'}
+components:
+  securitySchemes:
+    ClientBearer:
+      type: http
+      scheme: bearer
+      description: Client role credential over TLS.
+    WorkerBearer:
+      type: http
+      scheme: bearer
+      description: Worker identity credential over TLS. Bound to authorized worker and job attempt by the service. The generation is a fencing counter, not a credential.
+  parameters:
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/PositiveU64'}
+    Generation:
+      name: generation
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/PositiveU32'}
+    ArtifactName:
+      name: name
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/ArtifactName'}
+  headers:
+    ContentLength:
+      required: true
+      schema: {$ref: '#/components/schemas/PositiveU64'}
+    ContentRange:
+      required: true
+      schema: {type: string}
+    ArtifactETag:
+      required: true
+      description: Strong ETag consisting of the quoted lowercase SHA-256 of the full artifact.
+      schema: {type: string, pattern: '^"[a-f0-9]{64}"(?![\s\S])'}
+    AcceptRanges:
+      required: true
+      schema: {type: string, const: bytes}
+  responses:
+    Job:
+      description: Job state.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    InvalidRequest:
+      description: Invalid request (INVALID_REQUEST).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/BuildError'}
+    Unauthenticated:
+      description: Missing or invalid Bearer credential (UNAUTHENTICATED).
+      headers:
+        WWW-Authenticate:
+          required: true
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/BuildError'}
+    Forbidden:
+      description: Valid credential lacks access (FORBIDDEN).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/BuildError'}
+    NotFound:
+      description: Resource is absent or has no published representation (NOT_FOUND).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/BuildError'}
+    Conflict:
+      description: Conflict with current state (CONFLICT) or expired/superseded generation (LEASE_LOST).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/BuildError'}
+  schemas:
+    PositiveU32: {type: integer, minimum: 1, maximum: 4294967295}
+    PositiveU64: {type: integer, minimum: 1, maximum: 18446744073709551615}
+    LogCursor: {type: integer, minimum: 0, maximum: 18446744073709551615}
+    Name: {type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*(?![\s\S])'}
+    PackageName: {type: string, maxLength: 128, pattern: '^[a-z0-9][a-z0-9@._+-]*(?![\s\S])'}
+    ArtifactName: {type: string, maxLength: 255, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*(?![\s\S])'}
+    Sha256: {type: string, minLength: 64, maxLength: 64, pattern: '^[a-f0-9]{64}(?![\s\S])'}
+    Architecture: {type: string, enum: [x86_64, aarch64]}
+    PackageFormat: {type: string, enum: [pkg_tar_zst, pkg_tar_xz]}
+    ErrorCode:
+      type: string
+      enum:
+        - INVALID_REQUEST
+        - UNSUPPORTED_VERSION
+        - UNSUPPORTED_TARGET
+        - UNKNOWN_RECIPE
+        - UNKNOWN_PACKAGE
+        - PACKAGE_GROUP
+        - LEASE_LOST
+        - CONFLICT
+        - UNAUTHENTICATED
+        - FORBIDDEN
+        - NOT_FOUND
+        - PAYLOAD_TOO_LARGE
+        - RANGE_NOT_SATISFIABLE
+    BuildError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {$ref: '#/components/schemas/ErrorCode'}
+        message: {type: string}
+        field: {type: [string, 'null'], description: JSON Pointer to the affected field when available.}
+    BuildFailure:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {type: string, enum: [BACKEND_FAILED, TRANSPORT_FAILED, LEASE_LOST]}
+        message: {type: string}
+    RecipeRef:
+      type: object
+      additionalProperties: false
+      required: [id, revision, schema, sha256]
+      properties:
+        id: {$ref: '#/components/schemas/Name'}
+        revision: {$ref: '#/components/schemas/Name'}
+        schema: {$ref: '#/components/schemas/PositiveU32'}
+        sha256: {$ref: '#/components/schemas/Sha256'}
+    BuildRequest:
+      type: object
+      additionalProperties: false
+      required: [version, recipe, target]
+      properties:
+        version: {type: integer, const: 1}
+        recipe: {$ref: '#/components/schemas/RecipeRef'}
+        target:
+          oneOf:
+            - $ref: '#/components/schemas/ArchImage'
+            - $ref: '#/components/schemas/ArchPackage'
+    ArchImage:
+      type: object
+      additionalProperties: false
+      required: [backend, arch, target_format, packages]
+      properties:
+        backend: {type: string, const: arch_image}
+        arch: {$ref: '#/components/schemas/Architecture'}
+        target_format: {type: string, const: iso}
+        packages:
+          type: array
+          uniqueItems: true
+          maxItems: 64
+          items: {$ref: '#/components/schemas/PackageName'}
+    ArchPackage:
+      description: Shared protocol fixture and Phase 2 adapter shape. It is not accepted by the Phase 1a image service.
+      type: object
+      additionalProperties: false
+      required: [backend, arch, target_format, profile, namcap]
+      properties:
+        backend: {type: string, const: arch_package}
+        arch: {$ref: '#/components/schemas/Architecture'}
+        target_format: {$ref: '#/components/schemas/PackageFormat'}
+        profile: {$ref: '#/components/schemas/Name'}
+        namcap: {type: string, enum: ['off', warn, strict]}
+    Capability:
+      description: A single supported backend, architecture, target format and recipe schema tuple.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [backend, arch, target_format, recipe_schema]
+          properties:
+            backend: {type: string, const: arch_image}
+            arch: {$ref: '#/components/schemas/Architecture'}
+            target_format: {type: string, const: iso}
+            recipe_schema: {$ref: '#/components/schemas/PositiveU32'}
+        - type: object
+          additionalProperties: false
+          required: [backend, arch, target_format, recipe_schema]
+          properties:
+            backend: {type: string, const: arch_package}
+            arch: {$ref: '#/components/schemas/Architecture'}
+            target_format: {$ref: '#/components/schemas/PackageFormat'}
+            recipe_schema: {$ref: '#/components/schemas/PositiveU32'}
+    WorkerCapabilities:
+      type: object
+      additionalProperties: false
+      required: [capabilities]
+      properties:
+        capabilities: {type: array, items: {$ref: '#/components/schemas/Capability'}}
+    AttemptRef:
+      type: object
+      additionalProperties: false
+      required: [job_id, generation]
+      properties:
+        job_id: {$ref: '#/components/schemas/PositiveU64'}
+        generation: {$ref: '#/components/schemas/PositiveU32'}
+    AttemptLease:
+      type: object
+      additionalProperties: false
+      required: [attempt, expires_at]
+      properties:
+        attempt: {$ref: '#/components/schemas/AttemptRef'}
+        expires_at:
+          $ref: '#/components/schemas/PositiveU64'
+          description: Unix seconds. An attempt is expired when server time is greater than or equal to this value.
+    Claim:
+      type: object
+      additionalProperties: false
+      required: [request, lease]
+      properties:
+        request: {$ref: '#/components/schemas/BuildRequest'}
+        lease: {$ref: '#/components/schemas/AttemptLease'}
+    Heartbeat:
+      type: object
+      additionalProperties: false
+      required: [lease, cancellation_requested]
+      properties:
+        lease: {$ref: '#/components/schemas/AttemptLease'}
+        cancellation_requested: {type: boolean}
+    LogAppend:
+      type: object
+      additionalProperties: false
+      required: [cursor, text]
+      properties:
+        cursor: {$ref: '#/components/schemas/LogCursor'}
+        text:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: Nonempty UTF-8 text, at most 65536 bytes after decoding JSON. The controller enforces the byte limit and offsets.
+    LogAck:
+      type: object
+      additionalProperties: false
+      required: [next_cursor]
+      properties:
+        next_cursor: {$ref: '#/components/schemas/LogCursor'}
+    LogPage:
+      type: object
+      additionalProperties: false
+      required: [next_cursor, text, sealed]
+      properties:
+        next_cursor: {$ref: '#/components/schemas/LogCursor'}
+        text: {type: string, maxLength: 65536}
+        sealed: {type: boolean, description: No more writes to this attempt log. The current page may still contain unread text.}
+    Artifact:
+      type: object
+      additionalProperties: false
+      required: [name, bytes, sha256]
+      properties:
+        name: {$ref: '#/components/schemas/ArtifactName'}
+        bytes: {$ref: '#/components/schemas/PositiveU64'}
+        sha256: {$ref: '#/components/schemas/Sha256'}
+    ArtifactManifest:
+      description: >
+        Immutable after publication. Contains unique names and at least one
+        output matching the admitted target format. ISO has exactly one output.
+        The controller verifies name and format rules and the actual bytes
+        against durable attempt-scoped receipts before publication.
+      type: object
+      additionalProperties: false
+      required: [attempt, recipe, capability, artifacts]
+      properties:
+        attempt: {$ref: '#/components/schemas/AttemptRef'}
+        recipe: {$ref: '#/components/schemas/RecipeRef'}
+        capability: {$ref: '#/components/schemas/Capability'}
+        artifacts: {type: array, minItems: 1, items: {$ref: '#/components/schemas/Artifact'}}
+    Completion:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [outcome, manifest]
+          properties:
+            outcome: {type: string, const: succeeded}
+            manifest: {$ref: '#/components/schemas/ArtifactManifest'}
+        - type: object
+          additionalProperties: false
+          required: [outcome, error]
+          properties:
+            outcome: {type: string, const: failed}
+            error: {$ref: '#/components/schemas/BuildFailure'}
+        - type: object
+          additionalProperties: false
+          required: [outcome]
+          properties:
+            outcome: {type: string, const: cancelled}
+    Job:
+      type: object
+      additionalProperties: false
+      required: [id, state]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveU64'}
+        state:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: {type: string, const: queued}
+            - type: object
+              additionalProperties: false
+              required: [status, generation]
+              properties:
+                status: {type: string, enum: [running, cancelling]}
+                generation: {$ref: '#/components/schemas/PositiveU32'}
+            - type: object
+              additionalProperties: false
+              required: [status, manifest]
+              properties:
+                status: {type: string, const: succeeded}
+                manifest: {$ref: '#/components/schemas/ArtifactManifest'}
+            - type: object
+              additionalProperties: false
+              required: [status, generation, error]
+              properties:
+                status: {type: string, const: failed}
+                generation: {$ref: '#/components/schemas/PositiveU32'}
+                error: {$ref: '#/components/schemas/BuildFailure'}
+            - type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: {type: string, const: cancelled}
+                generation:
+                  oneOf:
+                    - {$ref: '#/components/schemas/PositiveU32'}
+                    - {type: 'null'}

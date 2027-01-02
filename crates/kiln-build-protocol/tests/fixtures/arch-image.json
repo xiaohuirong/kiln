@@ -1,0 +1,153 @@
+{
+  "request": {
+    "version": 1,
+    "recipe": {
+      "id": "arch-minimal",
+      "revision": "1",
+      "schema": 1,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "target": {
+      "backend": "arch_image",
+      "arch": "x86_64",
+      "target_format": "iso",
+      "packages": [
+        "tree"
+      ]
+    }
+  },
+  "worker": {
+    "capabilities": [
+      {
+        "backend": "arch_image",
+        "arch": "x86_64",
+        "target_format": "iso",
+        "recipe_schema": 1
+      }
+    ]
+  },
+  "claim": {
+    "request": {
+      "version": 1,
+      "recipe": {
+        "id": "arch-minimal",
+        "revision": "1",
+        "schema": 1,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "target": {
+        "backend": "arch_image",
+        "arch": "x86_64",
+        "target_format": "iso",
+        "packages": [
+          "tree"
+        ]
+      }
+    },
+    "lease": {
+      "attempt": {
+        "job_id": 41,
+        "generation": 1
+      },
+      "expires_at": 1798970400
+    }
+  },
+  "heartbeat": {
+    "lease": {
+      "attempt": {
+        "job_id": 41,
+        "generation": 1
+      },
+      "expires_at": 1798970400
+    },
+    "cancellation_requested": false
+  },
+  "append": {
+    "cursor": 0,
+    "text": "构建 ISO\n"
+  },
+  "ack": {
+    "next_cursor": 11
+  },
+  "page": {
+    "next_cursor": 11,
+    "text": "构建 ISO\n",
+    "sealed": true
+  },
+  "artifact": {
+    "name": "arch-minimal-x86_64.iso",
+    "bytes": 3221225472,
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "completion": {
+    "outcome": "succeeded",
+    "manifest": {
+      "attempt": {
+        "job_id": 41,
+        "generation": 1
+      },
+      "recipe": {
+        "id": "arch-minimal",
+        "revision": "1",
+        "schema": 1,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "capability": {
+        "backend": "arch_image",
+        "arch": "x86_64",
+        "target_format": "iso",
+        "recipe_schema": 1
+      },
+      "artifacts": [
+        {
+          "name": "arch-minimal-x86_64.iso",
+          "bytes": 3221225472,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ]
+    }
+  },
+  "job": {
+    "id": 41,
+    "state": {
+      "status": "succeeded",
+      "manifest": {
+        "attempt": {
+          "job_id": 41,
+          "generation": 1
+        },
+        "recipe": {
+          "id": "arch-minimal",
+          "revision": "1",
+          "schema": 1,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "capability": {
+          "backend": "arch_image",
+          "arch": "x86_64",
+          "target_format": "iso",
+          "recipe_schema": 1
+        },
+        "artifacts": [
+          {
+            "name": "arch-minimal-x86_64.iso",
+            "bytes": 3221225472,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      }
+    }
+  },
+  "error": {
+    "code": "PACKAGE_GROUP",
+    "message": "package groups are not allowed",
+    "field": "/target/packages/0"
+  },
+  "failure": {
+    "outcome": "failed",
+    "error": {
+      "code": "BACKEND_FAILED",
+      "message": "package transaction failed"
+    }
+  }
+}

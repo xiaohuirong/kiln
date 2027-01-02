@@ -22,11 +22,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install PyYAML
+      - name: Install OpenAPI validation dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
+          sudo apt-get install -y --no-install-recommends python3-yaml python3-jsonschema
 
       - name: Validate OpenAPI YAML files
         run: |
@@ -100,6 +100,9 @@ jobs:
               print(f"OK: {path} (openapi={doc['openapi']}, paths={len(doc['paths'])})")
           PY
 
+      - name: Validate build protocol wire fixtures against OpenAPI
+        run: /usr/bin/python3 tests/build_protocol_openapi.py
+
   rust:
     name: Rust & Integration Checks
     runs-on: ubuntu-latest
@@ -115,7 +118,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libarchive-tools python-is-python3
+          sudo apt-get install -y --no-install-recommends libarchive-tools python-is-python3 \
+            pacman-package-manager makepkg fakeroot zstd nvchecker
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -129,10 +133,13 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy check
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets --locked
 
       - name: Unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build binaries for integration tests
         run: cargo build --locked --bins
@@ -149,7 +156,9 @@ jobs:
             tests/repositories.py \
             tests/targets.py \
             tests/builder_wait_deadline.py \
-            tests/platform_upgrades.py; do
+            tests/platform_upgrades.py \
+            tests/smoke.py \
+            tests/builder_pkginfo.py; do
             echo "=== Running ${test_script} ==="
             python3 "${test_script}"
           done
