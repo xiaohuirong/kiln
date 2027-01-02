@@ -323,8 +323,9 @@ class MockImageServer:
                     srv.download_requests.append(
                         {"job_id": jid, "name": name, "range": rng, "if_range": if_range}
                     )
-                    if rng and spec.get("force_416_once"):
-                        spec["force_416_once"] = False
+                    if spec.get("force_416_always") or (rng and spec.get("force_416_once")):
+                        if spec.get("force_416_once"):
+                            spec["force_416_once"] = False
                         self.send_json(
                             416,
                             {
@@ -765,6 +766,35 @@ def test_mock_suite():
             assert dl_416.returncode == 0, dl_416.stderr
             assert json.loads(dl_416.stdout)["restarted"] is True
             assert r416_dest.read_bytes() == iso_bytes
+
+            # 7b) Persistent unrecoverable 416 (both Range and full retry return 416) -> exit 6 (table & --json).
+            with server.lock:
+                server.artifacts[(job_id, "arch-minimal-x86_64.iso")]["force_416_always"] = True
+            try:
+                for as_json in (False, True):
+                    p416_dest = tmp / (f"p416-{'json' if as_json else 'table'}.iso")
+                    (tmp / (p416_dest.name + ".part")).write_bytes(iso_bytes[:512])
+                    server.download_requests.clear()
+                    flags = ["--json"] if as_json else []
+                    dl_p416 = run_kilnc(
+                        ["image", *base_args, "download", str(job_id), "-o", str(p416_dest), *flags]
+                    )
+                    assert dl_p416.returncode == 6, (as_json, dl_p416.returncode, dl_p416.stderr)
+                    assert dl_p416.stdout == "", dl_p416.stdout
+                    assert not p416_dest.exists()
+                    assert len(server.download_requests) == 2, server.download_requests
+                    assert server.download_requests[0]["range"] == "bytes=512-"
+                    assert server.download_requests[1]["range"] is None
+                    if as_json:
+                        err = json.loads(dl_p416.stderr)["error"]
+                        assert err["code"] == "RANGE_NOT_SATISFIABLE", err
+                        assert err["http_status"] == 416, err
+                        assert err["exit_code"] == 6, err
+                    else:
+                        assert "RANGE_NOT_SATISFIABLE" in dl_p416.stderr, dl_p416.stderr
+            finally:
+                with server.lock:
+                    server.artifacts[(job_id, "arch-minimal-x86_64.iso")]["force_416_always"] = False
 
             # 8) SHA-256 mismatch -> exit 6, never publishes, never corrupts existing dest even with --force!
             with server.lock:

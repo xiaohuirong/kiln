@@ -380,6 +380,7 @@ fn exit_code_for_http(status: u16, code: Option<ErrorCode>) -> u8 {
         | (_, Some(ErrorCode::NotFound | ErrorCode::Conflict | ErrorCode::LeaseLost)) => {
             EXIT_CONFLICT
         }
+        (416, _) | (_, Some(ErrorCode::RangeNotSatisfiable)) => EXIT_INTEGRITY,
         (400..=499, _) => EXIT_REQUEST,
         _ => EXIT_NETWORK,
     }
@@ -2038,7 +2039,6 @@ enum TransferOutcome {
     RetryFreshAfter416,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_artifact_attempt(
     client: &ImageClient,
     job_id: u64,
@@ -2047,7 +2047,6 @@ fn stream_artifact_attempt(
     part_path: &Path,
     meta_path: &Path,
     resume_spec: Option<(u64, String)>,
-    allow_416_retry: bool,
 ) -> std::result::Result<TransferOutcome, CliError> {
     let expected_bytes = artifact.bytes.get();
     let route = format!("jobs/{job_id}/artifacts/{}", artifact.name);
@@ -2090,7 +2089,7 @@ fn stream_artifact_attempt(
             .read_to_end(&mut err_body);
         drop(reader);
         let _ = child.wait();
-        if resume_spec.is_some() && allow_416_retry {
+        if resume_spec.is_some() {
             unlink_if_exists(part_path);
             unlink_if_exists(meta_path);
             return Ok(TransferOutcome::RetryFreshAfter416);
@@ -2481,48 +2480,36 @@ fn cmd_download(
     let (resumed, restarted, resume_offset) = if already_complete {
         (true, false, expected_bytes)
     } else {
-        let outcome = match stream_artifact_attempt(
-            client,
-            job_id,
-            artifact,
-            &expected_etag,
-            &part_path,
-            &meta_path,
-            resume_spec,
-            true,
-        )? {
-            TransferOutcome::Complete {
-                resumed,
-                restarted,
-                resume_offset,
-                computed_sha256,
-            } => (resumed, restarted, resume_offset, computed_sha256),
-            TransferOutcome::RetryFreshAfter416 => {
-                match stream_artifact_attempt(
-                    client,
-                    job_id,
-                    artifact,
-                    &expected_etag,
-                    &part_path,
-                    &meta_path,
-                    None,
-                    false,
-                )? {
-                    TransferOutcome::Complete {
-                        computed_sha256, ..
-                    } => (false, true, 0, computed_sha256),
-                    TransferOutcome::RetryFreshAfter416 => {
-                        return Err(CliError::local(
-                            EXIT_INTEGRITY,
-                            "RANGE_NOT_SATISFIABLE",
-                            "artifact download returned HTTP 416 on a full request",
-                        ));
-                    }
+        let mut pending_resume = resume_spec;
+        let mut retried_after_416 = false;
+        let (resumed, restarted, resume_offset, streamed_sha) = loop {
+            match stream_artifact_attempt(
+                client,
+                job_id,
+                artifact,
+                &expected_etag,
+                &part_path,
+                &meta_path,
+                pending_resume.take(),
+            )? {
+                TransferOutcome::Complete {
+                    resumed,
+                    restarted,
+                    resume_offset,
+                    computed_sha256,
+                } => {
+                    break (
+                        resumed,
+                        restarted || retried_after_416,
+                        resume_offset,
+                        computed_sha256,
+                    );
+                }
+                TransferOutcome::RetryFreshAfter416 => {
+                    retried_after_416 = true;
                 }
             }
         };
-
-        let (resumed, restarted, resume_offset, streamed_sha) = outcome;
         let actual_len = part_path
             .symlink_metadata()
             .map_err(|err| {
@@ -2806,6 +2793,11 @@ mod tests {
             exit_code_for_http(409, Some(ErrorCode::Conflict)),
             EXIT_CONFLICT
         );
+        assert_eq!(
+            exit_code_for_http(416, Some(ErrorCode::RangeNotSatisfiable)),
+            EXIT_INTEGRITY
+        );
+        assert_eq!(exit_code_for_http(416, None), EXIT_INTEGRITY);
         assert_eq!(exit_code_for_http(502, None), EXIT_NETWORK);
     }
 }
