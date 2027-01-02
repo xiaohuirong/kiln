@@ -71,6 +71,11 @@ paths:
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413':
+          description: Dedicated image storage is below the configured free space threshold. No job created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BuildError'}
   /jobs/{job_id}:
     parameters:
       - {$ref: '#/components/parameters/JobId'}

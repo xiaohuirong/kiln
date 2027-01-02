@@ -363,3 +363,6 @@ impl App {
 }
 pub use builder::{client_main as builder_client_main, main as builder_main};
 pub use controller::startup::main as manager_main;
+
+mod image;
+pub use image::{controller_main as image_controller_main, worker_main as image_worker_main};
