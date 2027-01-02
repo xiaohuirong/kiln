@@ -1,0 +1,15 @@
+# Dedicated configuration template for `kiln-image-controller`.
+# Place at /etc/kiln-image/controller.toml (0640 root:kiln-image-controller).
+# Token files must be 0600 owned by kiln-image-controller, 32-256 ASCII token chars.
+
+listen = "127.0.0.1:7196"
+storage = "/mnt/Storage/kiln-image/controller"
+client_token_file = "/etc/kiln-image/client.token"
+
+lease_seconds = 60
+min_free_bytes = 10737418240     # 10 GiB
+max_artifact_bytes = 8589934592  # 8 GiB
+
+[[workers]]
+id = "kvm-worker-1"
+token_file = "/etc/kiln-image/worker-kvm-1.token"

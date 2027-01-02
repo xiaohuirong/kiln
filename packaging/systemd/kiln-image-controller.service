@@ -1,0 +1,50 @@
+[Unit]
+Description=Kiln Image Build Controller (/api/build/v1)
+Documentation=file:///usr/share/doc/kiln/image-build.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/Storage
+
+[Service]
+Type=simple
+User=kiln-image-controller
+Group=kiln-image-controller
+# Dedicated unprivileged service account with zero supplementary groups.
+ExecStart=/usr/bin/kiln-image-controller --config /etc/kiln-image/controller.toml
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Zero Linux capabilities and strict privilege drop.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+
+# Filesystem & device confinement: only dedicated /mnt/Storage controller root is writable.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/mnt/Storage/kiln-image/controller
+ReadOnlyPaths=/etc/kiln-image
+
+# Kernel and syscall hardening.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LimitCORE=0
+TasksMax=256
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

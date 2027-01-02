@@ -212,7 +212,8 @@ const WORKER_NAMCAP_KEYS: &[&str] = &[
 const BUILDER_WORKER_ENTRY_KEYS: &[&str] =
     &["arch", "socket", "profiles", "kinds", "labels", "weight"];
 
-const CLIENT_KEYS: &[&str] = &["url", "key", "key_file"];
+const CLIENT_KEYS: &[&str] = &["url", "key", "key_file", "image"];
+const CLIENT_IMAGE_KEYS: &[&str] = &["url", "token", "token_file"];
 
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
@@ -449,7 +450,11 @@ pub fn validate_builder_server_config(config: &V) -> Result<()> {
 }
 
 pub fn validate_client_config(config: &V) -> Result<()> {
-    check_keys("kilnc client config", config, CLIENT_KEYS)
+    check_keys("kilnc client config", config, CLIENT_KEYS)?;
+    if let Some(sub) = config.get("image") {
+        check_keys("kilnc client config.image", sub, CLIENT_IMAGE_KEYS)?;
+    }
+    Ok(())
 }
 
 fn check_binary(name: &str) -> bool {
