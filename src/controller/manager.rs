@@ -102,7 +102,7 @@ pub(crate) fn parse_cron(expr: &str) -> Result<CronSpec> {
     let (dom, dom_any) = parse_cron_field(fields[2], 1, 31, false)?;
     let (month, _) = parse_cron_field(fields[3], 1, 12, false)?;
     let (dow, dow_any) = parse_cron_field(fields[4], 0, 7, true)?;
-    Ok(CronSpec {
+    let spec = CronSpec {
         minute,
         hour: hour as u32,
         dom: dom as u32,
@@ -110,7 +110,12 @@ pub(crate) fn parse_cron(expr: &str) -> Result<CronSpec> {
         month: month as u16,
         dow: dow as u8,
         dow_any,
-    })
+    };
+    ensure!(
+        spec.has_reachable_day(),
+        "cron schedule never matches any calendar date: {expr}"
+    );
+    Ok(spec)
 }
 
 // Howard Hinnant's civil_from_days: converts days since 1970-01-01 to (year, month 1..=12, day 1..=31).
@@ -128,6 +133,19 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 impl CronSpec {
+    fn has_reachable_day(&self) -> bool {
+        if !self.dom_any && !self.dow_any {
+            // When both dom and dow are restricted, cron matches on either,
+            // and every month contains all seven weekdays.
+            return true;
+        }
+        const MAX_DAYS: [u32; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        (1..=12).any(|month| {
+            (self.month & (1u16 << month)) != 0
+                && (1..=MAX_DAYS[month as usize]).any(|day| (self.dom & (1u32 << day)) != 0)
+        })
+    }
+
     fn matches_day(&self, days: i64) -> bool {
         let (_, month, day) = civil_from_days(days);
         if (self.month & (1u16 << month)) == 0 {
@@ -206,6 +224,23 @@ pub(crate) fn configured_schedule(config: &V) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn next_schedule_delay(app: &App, spec: &CronSpec, expr: &str, now: i64, tz: i64) -> Option<u64> {
+    if let Some(wait) = spec.next_delay_secs(now, tz) {
+        return Some(wait);
+    }
+    let error = format!("cron schedule '{expr}' has no upcoming run time; stopping scheduler");
+    let _ = app.service_event(
+        logs::Component::Manager,
+        json!({
+            "event": "scheduled_stopped",
+            "schedule": expr,
+            "error": error,
+        }),
+    );
+    eprintln!("kiln manager ({}): {error}", app.name);
+    None
+}
+
 pub fn start(apps: &[Arc<App>]) -> Result<()> {
     let primary = &apps[0];
     initialize_updates(primary)?;
@@ -216,7 +251,7 @@ pub fn start(apps: &[Arc<App>]) -> Result<()> {
         thread::spawn(move || {
             loop {
                 let (now, tz) = schedule_clock();
-                let Some(wait) = spec.next_delay_secs(now, tz) else {
+                let Some(wait) = next_schedule_delay(&apps[0], &spec, &expr, now, tz) else {
                     break;
                 };
                 let _ = apps[0].service_event(
@@ -675,7 +710,6 @@ mod tests {
     #[test]
     fn cron_impossible_day_can_still_match_a_restricted_weekday() -> Result<()> {
         let feb_6 = 1_801_872_000; // Saturday, 2027-02-06 00:00 UTC
-        assert_eq!(parse_cron("0 0 31 2 *")?.next_delay_secs(feb_6, 0), None);
         assert_eq!(
             parse_cron("0 0 31 2 7")?.next_delay_secs(feb_6, 0),
             Some(86_400)
@@ -683,6 +717,81 @@ mod tests {
         assert_eq!(
             parse_cron("1/4294967295 0 * * *")?.next_delay_secs(feb_6, 0),
             Some(60)
+        );
+        assert!(
+            parse_cron("0 0 31 1,2 *")?
+                .next_delay_secs(feb_6, 0)
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cron_rejects_unreachable_calendar_dates() {
+        for expr in [
+            "0 0 31 2 *",
+            "0 0 30 2 *",
+            "0 0 31 4 *",
+            "0 0 31 4,6,9,11 *",
+            "0 0 30-31 2 *",
+        ] {
+            let err =
+                parse_cron(expr).expect_err(&format!("expected unreachable cron '{expr}' to fail"));
+            assert!(
+                err.to_string().contains("never matches"),
+                "expected clear reachability error for '{expr}', got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_logs_error_instead_of_silently_stopping_when_no_next_run() -> Result<()> {
+        let state = std::env::temp_dir().join(format!(
+            "kiln-cron-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::create_dir_all(&state)?;
+        let _cleanup = Cleanup(state.clone());
+        let app = App {
+            root: state.clone(),
+            source_state: state.clone(),
+            state: state.clone(),
+            config_path: PathBuf::new(),
+            config: json!({}),
+            token: String::new(),
+            agent: String::new(),
+            reader: String::new(),
+            arch: "x86_64".into(),
+            name: "cron-test".into(),
+            publish_lock: Default::default(),
+            source_locks: Default::default(),
+        };
+        let unreachable = CronSpec {
+            minute: 1,
+            hour: 1,
+            dom: 1u32 << 31,
+            dom_any: false,
+            month: 1u16 << 2,
+            dow: 0x7f,
+            dow_any: true,
+        };
+        assert_eq!(
+            next_schedule_delay(&app, &unreachable, "0 0 31 2 *", 1_801_872_000, 0),
+            None
+        );
+        let log_text = fs::read_to_string(app.service_log_path(logs::Component::Manager))?;
+        assert!(
+            log_text.contains("scheduled_stopped") && log_text.contains("no upcoming run time"),
+            "expected explicit error log entry, got: {log_text}"
         );
         Ok(())
     }

@@ -376,8 +376,8 @@ publish = "manual"
         local_run = datetime.fromtimestamp(schedule["next_run"], timezone(offset))
         assert (local_run.month, local_run.day, local_run.hour, local_run.minute) == (2, 29, 7, 0), schedule
 
-        no_run = http_req(validate, admin_tok, body={"patch": {"schedule": "0 0 31 2 *"}}, expected=200)
-        assert no_run["schedule_preview"] == {"next_run": None, "tz_offset_seconds": 20700}, no_run
+        unreachable = http_req(validate, admin_tok, body={"patch": {"schedule": "0 0 31 2 *"}}, expected=400)
+        assert "never matches" in unreachable["error"] and "schedule_preview" not in unreachable, unreachable
         no_cron = http_req(validate, admin_tok, body={"patch": {"schedule": None, "interval": 60}}, expected=200)
         assert no_cron["schedule_preview"] is None, no_cron
         invalid = http_req(validate, admin_tok, body={"patch": {"schedule": "0 25 * * *"}}, expected=400)
