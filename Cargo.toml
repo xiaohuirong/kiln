@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2024"
 default-run = "kiln"
 
+[workspace]
+members = ["crates/kiln-build-protocol"]
+resolver = "3"
+
 [dependencies]
 tiny_http = "0.12"
 rusqlite = {version="0.32", features=["bundled"]}
