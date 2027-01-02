@@ -87,11 +87,13 @@ package() {
     subprocess.run(
         [makepkg, "-f", "--nodeps", "--noconfirm", "--nosign"],
         cwd=workdir,
+        # Ubuntu defaults to .pkg.tar.gz, which Builder does not accept.
+        env={**os.environ, "PKGEXT": ".pkg.tar.zst", "PKGDEST": str(workdir)},
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    return next(workdir.glob("real-demo-*.pkg.tar.*"))
+    return next(workdir.glob("real-demo-*.pkg.tar.zst"))
 
 
 with tempfile.TemporaryDirectory() as directory:

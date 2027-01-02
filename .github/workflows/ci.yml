@@ -119,7 +119,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libarchive-tools python-is-python3 \
-            pacman-package-manager makepkg fakeroot zstd
+            pacman-package-manager makepkg fakeroot zstd nvchecker
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

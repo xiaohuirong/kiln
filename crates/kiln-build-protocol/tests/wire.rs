@@ -286,16 +286,43 @@ fn validation_and_capability_match_are_exact() {
         request.validate().unwrap_err().code,
         ErrorCode::UnsupportedVersion
     );
-    request.version = PROTOCOL_VERSION;
-    for packages in [
-        vec!["bad name".into()],
-        vec!["../foo".into()],
-        vec!["--noconfirm".into()],
-        vec!["https://example.invalid/foo".into()],
-        vec!["tree=2".into()],
-        vec!["tree".into(), "tree".into()],
-        vec!["a".repeat(129)],
-        (0..=MAX_EXTRA_PACKAGES).map(|i| format!("p{i}")).collect(),
+}
+
+#[test]
+fn request_validation_rejects_invalid_package_names_and_identifiers() {
+    let image: Value = serde_json::from_str(IMAGE).unwrap();
+    let package: Value = serde_json::from_str(PACKAGE).unwrap();
+    for (fixture, field, invalid) in [
+        (&image, "/target/packages/0", ""),
+        (&image, "/target/packages/0", "tree\n"),
+        (&image, "/target/packages/0", "bad name"),
+        (&image, "/target/packages/0", "../foo"),
+        (&image, "/target/packages/0", "--noconfirm"),
+        (&image, "/target/packages/0", "https://example.invalid/foo"),
+        (&image, "/target/packages/0", "tree=2"),
+        (&image, "/target/packages/0", "Tree"),
+        (&image, "/recipe/id", ""),
+        (&image, "/recipe/id", "../arch-minimal"),
+        (&image, "/recipe/revision", "v1\r"),
+        (&package, "/target/profile", "-extra"),
+        (&package, "/target/profile", "arch/extra"),
+    ] {
+        let mut request = fixture["request"].clone();
+        *request.pointer_mut(field).unwrap() = json!(invalid);
+        let request: BuildRequest = serde_json::from_value(request).unwrap();
+        let error = request.validate().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{invalid:?}");
+        assert_eq!(error.field.as_deref(), Some(field), "{invalid:?}");
+    }
+
+    let mut request: BuildRequest = wire(&image, "request");
+    for (packages, field) in [
+        (vec!["tree".into(), "tree".into()], "/target/packages/1"),
+        (vec!["a".repeat(129)], "/target/packages/0"),
+        (
+            (0..=MAX_EXTRA_PACKAGES).map(|i| format!("p{i}")).collect(),
+            "/target/packages",
+        ),
     ] {
         request.target = BuildTarget::ArchImage {
             arch: Architecture::X86_64,
@@ -304,8 +331,147 @@ fn validation_and_capability_match_are_exact() {
         };
         let error = request.validate().unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert!(error.field.unwrap().starts_with("/target/packages"));
+        assert_eq!(error.field.as_deref(), Some(field));
     }
+
+    let BuildTarget::ArchImage { packages, .. } = &mut request.target else {
+        panic!("expected an image target")
+    };
+    *packages = (0..MAX_EXTRA_PACKAGES).map(|i| format!("p{i}")).collect();
+    packages[0] = "a".repeat(128);
+    request.validate().unwrap();
+}
+
+#[test]
+fn manifest_validation_rejects_invalid_artifact_names_counts_and_provenance() {
+    let image: Value = serde_json::from_str(IMAGE).unwrap();
+    let request: BuildRequest = wire(&image, "request");
+    let Completion::Succeeded { manifest } = wire(&image, "completion") else {
+        panic!("expected a successful image completion")
+    };
+    let attempt = manifest.attempt;
+    manifest.validate_for(&request, attempt).unwrap();
+    for (names, field) in [
+        (vec!["../live.iso"], "/artifacts/0/name"),
+        (vec!["boot/live.iso"], "/artifacts/0/name"),
+        (vec!["arch live.iso"], "/artifacts/0/name"),
+        (vec!["live.iso\n"], "/artifacts/0/name"),
+        (vec!["live.img"], "/artifacts/0/name"),
+        (vec![], "/artifacts"),
+        (vec!["live.iso", "other.iso"], "/artifacts"),
+    ] {
+        let mut invalid = manifest.clone();
+        invalid.artifacts = names
+            .iter()
+            .map(|name| Artifact {
+                name: (*name).into(),
+                ..manifest.artifacts[0].clone()
+            })
+            .collect();
+        let error = invalid.validate_for(&request, attempt).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{names:?}");
+        assert_eq!(error.field.as_deref(), Some(field), "{names:?}");
+    }
+
+    let package: Value = serde_json::from_str(PACKAGE).unwrap();
+    let package_request: BuildRequest = wire(&package, "request");
+    for (kind, recipe, capability) in [
+        (
+            "recipe",
+            package_request.recipe.clone(),
+            manifest.capability,
+        ),
+        (
+            "capability",
+            manifest.recipe.clone(),
+            package_request.capability(),
+        ),
+    ] {
+        let invalid = ArtifactManifest {
+            recipe,
+            capability,
+            ..manifest.clone()
+        };
+        let error = invalid.validate_for(&request, attempt).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{kind}");
+    }
+
+    let Completion::Succeeded { mut manifest } = wire(&package, "completion") else {
+        panic!("expected a successful package completion")
+    };
+    manifest.artifacts.push(manifest.artifacts[0].clone());
+    let error = manifest
+        .validate_for(&package_request, manifest.attempt)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.field.as_deref(), Some("/artifacts/1/name"));
+    manifest.artifacts[1].name = "kiln-hello-docs-1-1-any.pkg.tar.zst".into();
+    manifest
+        .validate_for(&package_request, manifest.attempt)
+        .unwrap();
+}
+
+#[test]
+fn log_chunks_enforce_the_inclusive_byte_limit() {
+    let limit = "é".repeat(32 * 1024);
+    for text in [String::new(), format!("{limit}x")] {
+        let error = LogAppend { cursor: 7, text }.end_cursor().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.field.as_deref(), Some("/text"));
+    }
+    assert_eq!(
+        LogAppend {
+            cursor: 7,
+            text: limit
+        }
+        .end_cursor()
+        .unwrap(),
+        7 + 64 * 1024
+    );
+}
+
+#[test]
+fn log_replay_rejects_gaps_partial_overlaps_and_non_utf8_boundaries() {
+    let golden: Value = serde_json::from_str(IMAGE).unwrap();
+    let claim: Claim = wire(&golden, "claim");
+    let attempt = claim.lease.attempt;
+    let now = claim.lease.expires_at.get() - 1;
+    let mut executor = FakeExecutor::new(claim);
+    let first = LogAppend {
+        cursor: 0,
+        text: "éabc".into(),
+    };
+    assert_eq!(
+        executor.append(attempt, now, &first).unwrap().next_cursor,
+        5
+    );
+    for (case, cursor, text) in [
+        ("gap", 6, "d"),
+        ("partial overlap", 4, "cd"),
+        ("inside é", 1, "x"),
+    ] {
+        let chunk = LogAppend {
+            cursor,
+            text: text.into(),
+        };
+        assert_eq!(
+            executor.append(attempt, now, &chunk).unwrap_err().code,
+            ErrorCode::Conflict,
+            "{case}"
+        );
+        assert_eq!(executor.log, first.text, "{case}");
+    }
+    for (cursor, text, next_cursor) in [(2, "ab", 5), (5, "d", 6)] {
+        let chunk = LogAppend {
+            cursor,
+            text: text.into(),
+        };
+        assert_eq!(
+            executor.append(attempt, now, &chunk).unwrap().next_cursor,
+            next_cursor
+        );
+    }
+    assert_eq!(executor.log, "éabcd");
 }
 
 #[test]
