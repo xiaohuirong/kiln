@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  openapi:
+    name: OpenAPI YAML Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install PyYAML
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
+      - name: Validate OpenAPI YAML files
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              pass
+
+          def construct_mapping(loader, node, deep=False):
+              mapping = {}
+              for key_node, value_node in node.value:
+                  key = loader.construct_object(key_node, deep=deep)
+                  if key in mapping:
+                      raise ValueError(
+                          f"duplicate YAML key {key!r} at line {key_node.start_mark.line + 1}"
+                      )
+                  mapping[key] = loader.construct_object(value_node, deep=deep)
+              return mapping
+
+          UniqueKeyLoader.add_constructor(
+              yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+              construct_mapping,
+          )
+
+          files = sorted(
+              p
+              for p in pathlib.Path(".").rglob("*")
+              if p.is_file()
+              and ".git" not in p.parts
+              and "target" not in p.parts
+              and p.suffix in (".yaml", ".yml")
+              and "openapi" in p.name.lower()
+          )
+          assert files, "No OpenAPI YAML files found in repository"
+
+          for path in files:
+              doc = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+              assert isinstance(doc, dict), f"{path}: root must be a YAML mapping"
+              for key in ("openapi", "info", "paths"):
+                  assert key in doc, f"{path}: missing required OpenAPI key {key!r}"
+              assert (
+                  isinstance(doc["info"], dict)
+                  and doc["info"].get("title")
+                  and doc["info"].get("version")
+              ), f"{path}: info.title and info.version are required"
+              assert isinstance(doc["paths"], dict) and doc["paths"], (
+                  f"{path}: paths must be a non-empty mapping"
+              )
+
+              def check_refs(obj):
+                  if isinstance(obj, dict):
+                      ref = obj.get("$ref")
+                      if isinstance(ref, str) and ref.startswith("#/"):
+                          cur = doc
+                          for part in ref[2:].split("/"):
+                              part = part.replace("~1", "/").replace("~0", "~")
+                              assert isinstance(cur, dict) and part in cur, (
+                                  f"{path}: broken internal $ref {ref!r}"
+                              )
+                              cur = cur[part]
+                      for value in obj.values():
+                          check_refs(value)
+                  elif isinstance(obj, list):
+                      for value in obj:
+                          check_refs(value)
+
+              check_refs(doc)
+              print(f"OK: {path} (openapi={doc['openapi']}, paths={len(doc['paths'])})")
+          PY
+
+  rust:
+    name: Rust & Integration Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install lightweight test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools python-is-python3
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy check
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Build binaries for integration tests
+        run: cargo build --locked --bins
+
+      - name: Unprivileged Python integration tests
+        run: |
+          set -euo pipefail
+          for test_script in \
+            tests/ui.py \
+            tests/daemon.py \
+            tests/git.py \
+            tests/lilac.py \
+            tests/manager.py \
+            tests/recipes.py \
+            tests/repositories.py \
+            tests/targets.py \
+            tests/builder_multi_arch.py \
+            tests/builder_wait_deadline.py \
+            tests/platform_upgrades.py; do
+            echo "=== Running ${test_script} ==="
+            python3 "${test_script}"
+          done
