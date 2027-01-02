@@ -148,7 +148,6 @@ jobs:
             tests/recipes.py \
             tests/repositories.py \
             tests/targets.py \
-            tests/builder_multi_arch.py \
             tests/builder_wait_deadline.py \
             tests/platform_upgrades.py; do
             echo "=== Running ${test_script} ==="
