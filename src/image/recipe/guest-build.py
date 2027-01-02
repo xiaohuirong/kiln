@@ -142,7 +142,7 @@ def verification_pause(process, phase, control):
             continue
         os.killpg(process.pid, signal.SIGSTOP)
         print(f"KILN_VERIFY_PAUSED phase={phase} pid={entry.name} bytes={output}", flush=True)
-        until = time.monotonic() + 25
+        until = time.monotonic() + 45
         while time.monotonic() < until:
             control.check()
             time.sleep(0.05)

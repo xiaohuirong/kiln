@@ -344,17 +344,17 @@ struct Logs {
 }
 
 impl Logs {
-    fn flush(&mut self, client: &Client, attempt: AttemptRef, dir: &Path) -> Result<()> {
+    fn flush(&mut self, client: &Client, attempt: AttemptRef, dir: &Path) -> Result<bool> {
         if self.pending.is_none() {
             let Ok(mut file) = File::open(dir.join("guest.log")) else {
-                return Ok(());
+                return Ok(false);
             };
             file.seek(SeekFrom::Start(self.file_offset))?;
             let mut data = Vec::new();
             file.take((MAX_LOG_CHUNK_BYTES / 4) as u64)
                 .read_to_end(&mut data)?;
             if data.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             // A serial read may end inside a UTF-8 character. Preserve that tail
             // for the next read and replace only invalid byte sequences.
@@ -384,7 +384,7 @@ impl Logs {
         self.cursor = ack.next_cursor;
         self.file_offset += *count as u64;
         self.pending = None;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -413,8 +413,19 @@ fn execute(client: &Client, vm: &Vm, claim: Claim, shutdown: Arc<AtomicBool>) ->
     let outcome = thread::scope(|scope| {
         scope.spawn(|| heartbeat(client, attempt, &control));
         let mut result = match vm.build(dir, packages, &control, || {
-            if let Err(error) = logs.flush(client, attempt, dir) {
-                eprintln!("image log delivery: {error}");
+            let until = Instant::now() + Duration::from_millis(400);
+            for _ in 0..32 {
+                if control.reason() != 0 || Instant::now() >= until {
+                    break;
+                }
+                match logs.flush(client, attempt, dir) {
+                    Ok(true) => (),
+                    Ok(false) => break,
+                    Err(error) => {
+                        eprintln!("image log delivery: {error}");
+                        break;
+                    }
+                }
             }
         }) {
             Ok(artifact) => match client.upload(attempt, dir, &artifact, &control) {
@@ -440,8 +451,7 @@ fn execute(client: &Client, vm: &Vm, claim: Claim, shutdown: Arc<AtomicBool>) ->
         // for a cancellation selected during the upload to win on the server.
         let deadline = Instant::now() + Duration::from_secs(10);
         while deadline > Instant::now() && !matches!(control.reason(), LEASE_LOST | SHUTDOWN) {
-            let previous = logs.cursor;
-            if logs.flush(client, attempt, dir).is_err() || logs.cursor == previous {
+            if !matches!(logs.flush(client, attempt, dir), Ok(true)) {
                 break;
             }
         }

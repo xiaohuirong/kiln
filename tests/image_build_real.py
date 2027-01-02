@@ -95,10 +95,13 @@ def wait_job(harness, job, worker, log, phase=None, complete_size=0):
             if state.get("generation") and state["generation"] != generation:
                 generation, cursor = state["generation"], 0
             if generation:
-                text, cursor = read_log(harness, job, generation, cursor)
-                evidence.write(text)
+                for _ in range(64):
+                    text, cursor = read_log(harness, job, generation, cursor)
+                    if not text:
+                        break
+                    evidence.write(text)
+                    tail = (tail + text)[-2048:]
                 evidence.flush()
-                tail = (tail + text)[-2048:]
             if phase and not cancelled:
                 marked = re.search(rf"KILN_VERIFY_PAUSED phase={phase} pid=(\d+) bytes=(\d+)", tail)
                 if marked:
