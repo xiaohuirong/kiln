@@ -24,6 +24,17 @@ use std::{
 };
 
 const CLOUD_SHA256: &str = "0862202617c569ddc585f8fb3376d99ff779ba95f5237b1eda6f23d9f8e0d8a5";
+// Extracted from the checked cloud image above, without mounting it on the host.
+const KERNEL_SHA256: &str = "9a11541559fae300004c654b53be8e4ce95555870b36f5068267eb94cad45d19";
+const INITRD_SHA256: &str = "56df8080e9b4288ba063fbc5694fff8e5e6336b6f8927a1ce0b9f8459cff15bf";
+const GUEST_CMDLINE: &str = concat!(
+    "root=UUID=e9251a6a-6872-4d67-b9db-eb3762e7a290 rw rootflags=compress=zstd:1 console=ttyS0,115200n8 ",
+    "systemd.mask=systemd-networkd-wait-online.service ",
+    "systemd.mask=systemd-time-wait-sync.service systemd.mask=systemd-timesyncd.service ",
+    "systemd.mask=pacman-init.service systemd.mask=archlinux-keyring-wkd-sync.timer ",
+    "systemd.mask=archlinux-keyring-wkd-sync.service systemd.mask=sshd.service ",
+    "systemd.mask=serial-getty@ttyS0.service"
+);
 const VM_DISK: u64 = 24 * GIB;
 const OVMF_CODE: &str = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
 const OVMF_VARS: &str = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
@@ -183,6 +194,8 @@ impl Vm {
         for input in [
             inputs.join("cloud.qcow2"),
             inputs.join("snapshot.iso"),
+            inputs.join("vmlinuz-linux"),
+            inputs.join("initramfs-linux.img"),
             OVMF_CODE.into(),
             OVMF_VARS.into(),
         ] {
@@ -270,6 +283,16 @@ impl Vm {
                 self.inputs.join("snapshot.iso"),
                 "snapshot.iso",
                 Some(self.snapshot.as_str()),
+            ),
+            (
+                self.inputs.join("vmlinuz-linux"),
+                "vmlinuz-linux",
+                Some(KERNEL_SHA256),
+            ),
+            (
+                self.inputs.join("initramfs-linux.img"),
+                "initramfs-linux.img",
+                Some(INITRD_SHA256),
             ),
             (PathBuf::from(OVMF_CODE), "code.fd", None),
             (PathBuf::from(OVMF_VARS), "vars.fd", None),
@@ -394,6 +417,9 @@ impl Vm {
         audit_descriptors(child.0.id(), dir)?;
         drop(child);
         log();
+        if matches!(result, Guest::Cancelled {}) {
+            eprintln!("KILN_GUEST_CLEANUP status=cancelled");
+        }
         check()?;
         let Guest::Succeeded { bytes, sha256 } = result else {
             bail!("guest did not complete the image build");
@@ -430,6 +456,8 @@ fn audit_descriptors(pid: u32, dir: &Path) -> Result<()> {
         "export.raw",
         "guest.log",
         "qemu.log",
+        "vmlinuz-linux",
+        "initramfs-linux.img",
     ];
     for entry in fs::read_dir(format!("/proc/{pid}/fd"))? {
         let entry = entry?;
@@ -623,6 +651,12 @@ fn launch(dir: &Path) -> Result<Running> {
         "none",
         "-serial",
         "file:guest.log",
+        "-kernel",
+        "vmlinuz-linux",
+        "-initrd",
+        "initramfs-linux.img",
+        "-append",
+        GUEST_CMDLINE,
         "-drive",
         "if=pflash,format=raw,readonly=on,file=code.fd",
         "-drive",

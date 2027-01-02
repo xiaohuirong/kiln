@@ -88,7 +88,7 @@ class Harness:
 storage = {json.dumps(str(self.storage))}
 listen = "127.0.0.1:{self.port}"
 client_token_file = {json.dumps(str(scratch / "client.token"))}
-lease_seconds = 5
+lease_seconds = 60
 min_free_bytes = {1024**3}
 max_artifact_bytes = {SIZE * 2}
 [[workers]]

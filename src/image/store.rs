@@ -95,6 +95,13 @@ pub(super) struct Store {
     _lock: fs::File,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Unlock explicitly even if a concurrent fork briefly inherited this descriptor.
+        let _ = self._lock.unlock();
+    }
+}
+
 pub(super) struct UploadSlot<'a>(&'a AtomicBool);
 impl Drop for UploadSlot<'_> {
     fn drop(&mut self) {

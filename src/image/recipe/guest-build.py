@@ -105,6 +105,7 @@ def cleanup(temporary, before_loops):
     )
     if JOB.exists() or set(Path("/tmp").glob(TMP_PATTERN)) != temporary:
         raise RuntimeError("job workspace or pacstrap temporary file survived cleanup")
+    print("KILN_GUEST_CLEANUP work=0 temp=0 mount_delta=0 loop_delta=0", flush=True)
 
 
 def export_iso(image, control, limit):
@@ -177,7 +178,7 @@ def build(config, control):
                 control.check()
                 if phase := config.get("verification_pause"):
                     verification_pause(process, phase, control)
-                time.sleep(0.02 if phase else 0.1)
+                time.sleep(0.01 if phase else 0.1)
             if process.returncode:
                 raise RuntimeError(f"mkarchiso exited {process.returncode}")
         finally:

@@ -191,7 +191,7 @@ def verify_qemu(iso, verification, serial_log):
                     elif re.search(rb"Password:\s*$", latest) and b"password" not in sent:
                         sent.add(b"password")
                         stream.sendall(b"\r")
-                    elif re.search(rb"(?:#|\])\s*$", latest) and b"command" not in sent and b"root" in sent:
+                    elif re.search(rb"#\s*$", latest) and b"command" not in sent and b"root" in sent:
                         sent.add(b"command")
                         stream.sendall(
                             b"test -d /sys/firmware/efi && pacman -Q tree && echo KILN_VERIFY_PASS\r"
@@ -259,6 +259,10 @@ def main():
                 wait_job(harness, job, worker, logs / f"{phase}-serial.log", phase, artifact["bytes"])
             finally:
                 stop(worker)
+            assert "KILN_GUEST_CLEANUP status=cancelled" in (logs / f"{phase}-worker.log").read_text()
+            assert "KILN_GUEST_CLEANUP work=0 temp=0 mount_delta=0 loop_delta=0" in (
+                logs / f"{phase}-serial.log"
+            ).read_text()
             assert not list(work.glob(".image-attempt-*"))
             assert not list(harness.storage.glob(f"attempt-{job}-*"))
         sandbox()

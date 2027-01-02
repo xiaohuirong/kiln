@@ -439,7 +439,7 @@ fn execute(client: &Client, vm: &Vm, claim: Claim, shutdown: Arc<AtomicBool>) ->
         // Drain the bounded remainder after QEMU is reaped. Leave enough time
         // for a cancellation selected during the upload to win on the server.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while deadline > Instant::now() && control.reason() == 0 {
+        while deadline > Instant::now() && !matches!(control.reason(), LEASE_LOST | SHUTDOWN) {
             let previous = logs.cursor;
             if logs.flush(client, attempt, dir).is_err() || logs.cursor == previous {
                 break;
