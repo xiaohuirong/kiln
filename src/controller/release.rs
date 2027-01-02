@@ -1,5 +1,44 @@
 use crate::*;
 
+#[cfg(test)]
+struct TestToolEnv {
+    gnupghome: Option<PathBuf>,
+    repo_add_path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TOOL_ENV: std::cell::RefCell<TestToolEnv> = const {
+        std::cell::RefCell::new(TestToolEnv {
+            gnupghome: None,
+            repo_add_path: None,
+        })
+    };
+}
+
+#[cfg(test)]
+fn tool_command(program: &str) -> Command {
+    TEST_TOOL_ENV.with(|env| {
+        let env = env.borrow();
+        let mut cmd = if program == "repo-add"
+            && let Some(path) = env.repo_add_path.as_ref()
+        {
+            Command::new(path)
+        } else {
+            Command::new(program)
+        };
+        if let Some(dir) = env.gnupghome.as_ref() {
+            cmd.env("GNUPGHOME", dir);
+        }
+        cmd
+    })
+}
+
+#[cfg(not(test))]
+fn tool_command(program: &str) -> Command {
+    Command::new(program)
+}
+
 fn run(cmd: &mut Command, log: &fs::File) -> Result<()> {
     writeln!(&*log, "$ {cmd:?}")?;
     let s = cmd
@@ -97,7 +136,7 @@ impl App {
         let db = dir.join(format!("{}.db", self.name));
         let key = self.config["signing_key"].as_str().context("missing key")?;
         let verify = |p: &Path| -> Result<()> {
-            let output = Command::new("gpg")
+            let output = tool_command("gpg")
                 .args(["--batch", "--status-fd", "1", "--verify"])
                 .arg(format!("{}.sig", p.display()))
                 .arg(p)
@@ -426,13 +465,6 @@ impl App {
             .remove(pkgbase)
             .with_context(|| format!("package {pkgbase} is not published"))?;
         let removed_job = removed_entry["job"].as_i64();
-        let mut skip_files = std::collections::BTreeSet::<String>::new();
-        for f in removed_entry["files"].as_array().into_iter().flatten() {
-            if let Some(name) = f["file"].as_str() {
-                skip_files.insert(name.to_owned());
-                skip_files.insert(format!("{name}.sig"));
-            }
-        }
         let base = self.state.join("mirror");
         let cur_dir = base.join("current");
         ensure!(cur_dir.is_dir(), "no active release");
@@ -443,23 +475,12 @@ impl App {
         let _cleanup = Staging(stage.clone());
         fs::create_dir(&stage)?;
         let log = self.service_log(logs::Component::Publisher)?;
-        let mut remaining_pkgs = Vec::new();
-        for p in entries(&cur_dir)? {
-            let n = filename(&p)?;
-            if p.is_symlink() || !p.is_file() || n.starts_with('.') || skip_files.contains(n) {
-                continue;
-            }
-            if self.arch_build()
-                && (n.starts_with(&format!("{}.db", self.name))
-                    || n.starts_with(&format!("{}.files", self.name)))
-            {
-                continue;
-            }
-            fs::copy(&p, stage.join(n))?;
-            if self.arch_build() && build::package(n) {
-                remaining_pkgs.push(n.to_owned());
-            }
-        }
+        let remaining_pkgs = self.copy_active_files(
+            &cur_dir,
+            &stage,
+            &current,
+            &std::collections::BTreeSet::new(),
+        )?;
         if self.arch_build() && !remaining_pkgs.is_empty() {
             let key = self.config["signing_key"]
                 .as_str()
@@ -467,7 +488,7 @@ impl App {
                 .context("signing_key required")?;
             let db_file = format!("{}.db.tar.gz", self.name);
             run(
-                Command::new("repo-add")
+                tool_command("repo-add")
                     .current_dir(&stage)
                     .args(["-s", "-k", key, &db_file])
                     .args(&remaining_pkgs),
@@ -520,14 +541,61 @@ impl App {
         match fs::read(&path) {
             Ok(bytes) => {
                 let parsed: V = serde_json::from_slice(&bytes)?;
-                if parsed.as_object().is_some_and(|m| !m.is_empty()) {
-                    return Ok(parsed);
-                }
+                ensure!(parsed.is_object(), "invalid release metadata");
+                return Ok(parsed);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         self.legacy_db_packages(&current)
+    }
+
+    fn copy_active_files(
+        &self,
+        cur_dir: &Path,
+        stage: &Path,
+        manifest: &V,
+        exclude_bases: &std::collections::BTreeSet<&str>,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut pkgs = std::collections::BTreeSet::new();
+        let mut copied = std::collections::BTreeSet::new();
+        if !cur_dir.is_dir() {
+            return Ok(pkgs);
+        }
+        let map = manifest.as_object().context("invalid release metadata")?;
+        for (pkgbase, entry) in map {
+            if exclude_bases.contains(pkgbase.as_str()) {
+                continue;
+            }
+            for item in entry["files"].as_array().into_iter().flatten() {
+                let Some(name) = item["file"].as_str() else {
+                    continue;
+                };
+                ensure!(valid(name), "unsafe filename in release metadata: {name}");
+                if !copied.insert(name.to_owned()) {
+                    continue;
+                }
+                let src = cur_dir.join(name);
+                ensure!(
+                    src.symlink_metadata().is_ok_and(|m| m.is_file()),
+                    "missing active package file {name}"
+                );
+                fs::copy(&src, stage.join(name))?;
+                if self.arch_build() {
+                    let sig_name = format!("{name}.sig");
+                    let sig_src = cur_dir.join(&sig_name);
+                    ensure!(
+                        sig_src.symlink_metadata().is_ok_and(|m| m.is_file()),
+                        "missing active package signature {sig_name}"
+                    );
+                    fs::copy(&sig_src, stage.join(&sig_name))?;
+                    if build::package(name) {
+                        pkgs.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(pkgs)
     }
 
     fn legacy_db_packages(&self, dir: &Path) -> Result<V> {
@@ -606,6 +674,7 @@ impl App {
             .as_nanos();
         let mut current = self.active_packages()?;
         let artifacts = job["artifacts"].as_array().context("missing artifacts")?;
+        let mut replacing = std::collections::BTreeSet::new();
         for a in artifacts {
             let pkg = a["source"].as_str().context("missing package base")?;
             ensure!(
@@ -614,6 +683,7 @@ impl App {
                     .is_none_or(|previous| previous <= id),
                 "package {pkg} already has a newer published build"
             );
+            replacing.insert(pkg);
         }
         let stage = base.join(format!("{id}-{stamp}.tmp"));
         let _cleanup = Staging(stage.clone());
@@ -621,23 +691,21 @@ impl App {
         let log = fs::OpenOptions::new()
             .append(true)
             .open(self.job(id).join("log"))?;
-        if base.join("current").exists() {
-            for p in entries(&base.join("current"))? {
-                let n = filename(&p)?;
-                if !p.is_symlink() && p.is_file() {
-                    fs::copy(&p, stage.join(n))?;
-                }
-            }
-        }
-        let mut packages = vec![];
+        let cur_dir = base.join("current");
+        let mut packages = self.copy_active_files(&cur_dir, &stage, &current, &replacing)?;
         for a in artifacts {
             let n = a["file"].as_str().context("invalid file")?;
+            ensure!(valid(n), "invalid file");
             let p = stage.join(n);
-            if self.arch_build() && p.exists() {
-                ensure!(
-                    a["sha256"] == build::checksum(&p)?,
-                    "same package filename with different content"
-                );
+            if self.arch_build() {
+                for existing in [&p, &cur_dir.join(n)] {
+                    if existing.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        ensure!(
+                            a["sha256"] == build::checksum(existing)?,
+                            "same package filename with different content"
+                        );
+                    }
+                }
             }
             fs::copy(self.artifact_file(id, a)?, &p)?;
             ensure!(
@@ -649,35 +717,38 @@ impl App {
                     .as_str()
                     .context("signing_key required")?;
                 run(
-                    Command::new("gpg")
+                    tool_command("gpg")
                         .args(["--batch", "--yes", "--detach-sign", "-u", key])
                         .arg(&p),
                     &log,
                 )?;
                 run(
-                    Command::new("gpg")
+                    tool_command("gpg")
                         .args(["--batch", "--verify"])
                         .arg(stage.join(format!("{n}.sig")))
                         .arg(&p),
                     &log,
                 )?;
-                packages.push(n);
+                if build::package(n) {
+                    packages.insert(n.to_owned());
+                }
             }
         }
         if self.arch_build() {
+            ensure!(!packages.is_empty(), "no packages to publish");
             let db = format!("{}.db.tar.gz", self.name);
-            let mut cmd = Command::new("repo-add");
-            cmd.current_dir(&stage).args([
-                "-s",
-                "-k",
-                self.config["signing_key"].as_str().unwrap(),
-            ]);
-            if stage.join(&db).exists() {
-                cmd.arg("-v");
-            }
-            run(cmd.arg(&db).args(packages), &log)?;
+            let key = self.config["signing_key"]
+                .as_str()
+                .context("signing_key required")?;
             run(
-                Command::new("gpg").current_dir(&stage).args([
+                tool_command("repo-add")
+                    .current_dir(&stage)
+                    .args(["-s", "-k", key, &db])
+                    .args(&packages),
+                &log,
+            )?;
+            run(
+                tool_command("gpg").current_dir(&stage).args([
                     "--batch",
                     "--verify",
                     &format!("{db}.sig"),
@@ -705,5 +776,479 @@ struct Staging(PathBuf);
 impl Drop for Staging {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ToolEnvGuard;
+    impl Drop for ToolEnvGuard {
+        fn drop(&mut self) {
+            let _ = tool_command("gpgconf")
+                .args(["--kill", "gpg-agent"])
+                .output();
+            TEST_TOOL_ENV.with(|env| {
+                let mut env = env.borrow_mut();
+                env.gnupghome = None;
+                env.repo_add_path = None;
+            });
+        }
+    }
+
+    const REPO_ADD_STUB: &str = r#"#!/usr/bin/env python3
+import hashlib
+import io
+import os
+import subprocess
+import sys
+import tarfile
+
+args = sys.argv[1:]
+sign = False
+key = None
+positional = []
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg in ("-s", "--sign"):
+        sign = True
+    elif arg in ("-k", "--key"):
+        i += 1
+        key = args[i]
+    elif arg in ("-v", "--verify", "-q", "--quiet", "-R", "--remove", "-n", "--new", "-p", "--prevent-downgrade"):
+        pass
+    elif arg.startswith("-"):
+        sys.exit(f"unsupported option: {arg}")
+    else:
+        positional.append(arg)
+    i += 1
+
+if len(positional) < 2:
+    sys.exit("usage: repo-add [options] <db> <pkg>...")
+
+db_path = positional[0]
+pkg_paths = positional[1:]
+
+entries = {}
+for pkg_path in pkg_paths:
+    proc = subprocess.run(
+        ["bsdtar", "-xOf", pkg_path, ".PKGINFO"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    meta = {}
+    for line in proc.stdout.splitlines():
+        if " = " in line:
+            k, v = line.split(" = ", 1)
+            meta.setdefault(k.strip(), v.strip())
+    pkgname = meta["pkgname"]
+    pkgbase = meta.get("pkgbase", pkgname)
+    pkgver = meta["pkgver"]
+    filename = os.path.basename(pkg_path)
+    with open(pkg_path, "rb") as f:
+        data = f.read()
+    sha256 = hashlib.sha256(data).hexdigest()
+    csize = len(data)
+    desc = (
+        f"%FILENAME%\n{filename}\n\n"
+        f"%NAME%\n{pkgname}\n\n"
+        f"%BASE%\n{pkgbase}\n\n"
+        f"%VERSION%\n{pkgver}\n\n"
+        f"%CSIZE%\n{csize}\n\n"
+        f"%SHA256SUM%\n{sha256}\n\n"
+    ).encode("utf-8")
+    entries[pkgname] = (f"{pkgname}-{pkgver}/desc", desc)
+
+def write_archive(path, items):
+    with tarfile.open(path, "w:gz") as tf:
+        for member_name, content in items:
+            info = tarfile.TarInfo(name=member_name)
+            info.size = len(content)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(content))
+
+def symlink_force(target, link_path):
+    if os.path.lexists(link_path):
+        os.unlink(link_path)
+    os.symlink(target, link_path)
+
+write_archive(db_path, sorted(entries.values()))
+if db_path.endswith(".db.tar.gz"):
+    stem = db_path[: -len(".db.tar.gz")]
+    db_link = f"{stem}.db"
+    files_path = f"{stem}.files.tar.gz"
+    files_link = f"{stem}.files"
+else:
+    db_link = None
+    files_path = None
+    files_link = None
+
+if db_link:
+    symlink_force(os.path.basename(db_path), db_link)
+if files_path:
+    write_archive(files_path, sorted(entries.values()))
+    symlink_force(os.path.basename(files_path), files_link)
+
+if sign:
+    def gpg_sign(target_file):
+        cmd = ["gpg", "--batch", "--yes", "--detach-sign"]
+        if key:
+            cmd.extend(["-u", key])
+        cmd.append(target_file)
+        subprocess.run(cmd, check=True)
+
+    gpg_sign(db_path)
+    if db_link:
+        symlink_force(os.path.basename(f"{db_path}.sig"), f"{db_link}.sig")
+    if files_path:
+        gpg_sign(files_path)
+        symlink_force(os.path.basename(f"{files_path}.sig"), f"{files_link}.sig")
+"#;
+
+    fn temp_dir(prefix: &str) -> Result<TestDir> {
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(TestDir(dir))
+    }
+
+    fn install_repo_add_stub(root: &Path) -> Result<PathBuf> {
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        let stub = bin_dir.join("repo-add");
+        fs::write(&stub, REPO_ADD_STUB)?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+        Ok(stub)
+    }
+
+    fn system_repo_add_available() -> bool {
+        Command::new("repo-add")
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    fn setup_test_tools(root: &Path, force_stub: bool) -> Result<(ToolEnvGuard, String)> {
+        let gnupg = root.join("gnupg");
+        fs::create_dir_all(&gnupg)?;
+        fs::set_permissions(&gnupg, fs::Permissions::from_mode(0o700))?;
+        let repo_add_path = if force_stub || !system_repo_add_available() {
+            Some(install_repo_add_stub(root)?)
+        } else {
+            None
+        };
+        TEST_TOOL_ENV.with(|env| {
+            let mut env = env.borrow_mut();
+            env.gnupghome = Some(gnupg.clone());
+            env.repo_add_path = repo_add_path;
+        });
+        let guard = ToolEnvGuard;
+        let keygen = tool_command("gpg")
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                "Kiln Release Test <kiln@example.invalid>",
+                "default",
+                "default",
+                "never",
+            ])
+            .output()?;
+        ensure!(
+            keygen.status.success(),
+            "gpg keygen failed: {}",
+            String::from_utf8_lossy(&keygen.stderr)
+        );
+        let list = tool_command("gpg")
+            .args(["--batch", "--with-colons", "--list-secret-keys"])
+            .output()?;
+        ensure!(list.status.success(), "gpg list-secret-keys failed");
+        let fpr = String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                if fields.next() == Some("fpr") {
+                    fields.nth(8).filter(|s| !s.is_empty()).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .context("missing generated gpg fingerprint")?;
+        Ok((guard, fpr))
+    }
+
+    fn init_test_app(root: &Path, signing_key: &str) -> Result<App> {
+        let sources = root.join("sources");
+        let state = root.join("state");
+        fs::create_dir_all(&sources)?;
+        fs::create_dir_all(&state)?;
+        let app = App {
+            root: sources,
+            source_state: state.clone(),
+            state,
+            config_path: PathBuf::new(),
+            config: json!({
+                "builder": "arch",
+                "signing_key": signing_key,
+            }),
+            token: String::new(),
+            agent: String::new(),
+            reader: String::new(),
+            arch: "x86_64".into(),
+            name: "testrepo".into(),
+            publish_lock: Default::default(),
+            source_locks: Default::default(),
+        };
+        app.db()?.execute_batch(
+            "create table if not exists revisions(job integer primary key,rev text);
+             create table if not exists checks(job integer primary key,versions text);
+             create table if not exists trials(job integer primary key);
+             create table if not exists external_builds(job integer not null,package text not null,external integer not null,primary key(job,package));
+             create table if not exists jobs(id integer primary key autoincrement,name text,status text,created integer default(unixepoch()),finished integer,digest text,plan text,error text default '',artifacts text default '[]',published integer default 0);",
+        )?;
+        build_manager::initialize(&app)?;
+        Ok(app)
+    }
+
+    fn create_arch_pkg(
+        out_dir: &Path,
+        pkgbase: &str,
+        pkgname: &str,
+        pkgver: &str,
+        payload: &str,
+    ) -> Result<(String, String, u64)> {
+        let stage = out_dir.join(format!(".pkgstage-{pkgname}-{pkgver}"));
+        fs::create_dir_all(&stage)?;
+        let filename = format!("{pkgname}-{pkgver}-x86_64.pkg.tar.zst");
+        let pkginfo = format!(
+            "pkgname = {pkgname}\n\
+             pkgbase = {pkgbase}\n\
+             pkgver = {pkgver}\n\
+             pkgdesc = test package {pkgname}\n\
+             builddate = 1700000000\n\
+             packager = Kiln Test <kiln@example.invalid>\n\
+             size = {}\n\
+             arch = x86_64\n",
+            payload.len()
+        );
+        fs::write(stage.join(".PKGINFO"), pkginfo)?;
+        fs::write(stage.join("payload.txt"), payload)?;
+        let pkg_path = out_dir.join(&filename);
+        let status = Command::new("bsdtar")
+            .args(["--zstd", "-cf"])
+            .arg(&pkg_path)
+            .arg("-C")
+            .arg(&stage)
+            .args([".PKGINFO", "payload.txt"])
+            .status()?;
+        let _ = fs::remove_dir_all(&stage);
+        ensure!(status.success(), "bsdtar failed creating {filename}");
+        let sha = build::checksum(&pkg_path)?;
+        let size = pkg_path.metadata()?.len();
+        Ok((filename, sha, size))
+    }
+
+    fn insert_success_job(
+        app: &App,
+        pkgbase: &str,
+        pkgname: &str,
+        pkgver: &str,
+        payload: &str,
+    ) -> Result<(i64, String)> {
+        let db = app.db()?;
+        db.execute(
+            "insert into jobs(name,status,digest,plan,artifacts,published) values(?,'success','d','[]','[]',0)",
+            [pkgbase],
+        )?;
+        let id = db.last_insert_rowid();
+        let job_dir = app.job(id);
+        let out_dir = job_dir.join("out");
+        fs::create_dir_all(&out_dir)?;
+        fs::write(job_dir.join("log"), "")?;
+        let (file, sha, size) = create_arch_pkg(&out_dir, pkgbase, pkgname, pkgver, payload)?;
+        let artifacts = json!([{
+            "file": file,
+            "pkgname": pkgname,
+            "pkgver": pkgver,
+            "size": size,
+            "sha256": sha,
+            "source": pkgbase,
+        }]);
+        db.execute(
+            "update jobs set artifacts=? where id=?",
+            params![artifacts.to_string(), id],
+        )?;
+        Ok((id, file))
+    }
+
+    fn db_filenames(dir: &Path, repo_name: &str) -> Result<BTreeSet<String>> {
+        let db_path = dir.join(format!("{repo_name}.db.tar.gz"));
+        let out = Command::new("bsdtar")
+            .arg("-xOf")
+            .arg(&db_path)
+            .arg("*/desc")
+            .output()?;
+        ensure!(out.status.success(), "bsdtar failed reading repo db");
+        let text = String::from_utf8(out.stdout)?;
+        Ok(text
+            .split("%FILENAME%\n")
+            .skip(1)
+            .filter_map(|part| part.lines().next().map(str::to_owned))
+            .collect())
+    }
+
+    fn run_publish_unpublish_reflow_scenario(prefix: &str, force_stub: bool) -> Result<()> {
+        let root = temp_dir(prefix)?;
+        let (_tools, key) = setup_test_tools(&root.0, force_stub)?;
+        let app = init_test_app(&root.0, &key)?;
+
+        // Publish pkg-a v1, then pkg-a v2, then pkg-b v1.
+        let (job_a1, file_a1) = insert_success_job(&app, "pkg-a", "pkg-a", "1.0-1", "a-v1")?;
+        app.publish(job_a1)?;
+
+        let (job_a2, file_a2) = insert_success_job(&app, "pkg-a", "pkg-a", "2.0-1", "a-v2")?;
+        app.publish(job_a2)?;
+
+        // v2 generation must NOT retain pkg-a v1 package or signature.
+        let cur = app.state.join("mirror/current");
+        assert!(cur.join(&file_a2).is_file());
+        assert!(cur.join(format!("{file_a2}.sig")).is_file());
+        assert!(!cur.join(&file_a1).exists());
+        assert!(!cur.join(format!("{file_a1}.sig")).exists());
+        assert_eq!(
+            db_filenames(&cur, &app.name)?,
+            BTreeSet::from([file_a2.clone()])
+        );
+
+        let (job_b1, file_b1) = insert_success_job(&app, "pkg-b", "pkg-b", "1.0-1", "b-v1")?;
+        app.publish(job_b1)?;
+        assert_eq!(
+            db_filenames(&cur, &app.name)?,
+            BTreeSet::from([file_a2.clone(), file_b1.clone()])
+        );
+
+        // Even if a stale old package file lingered in current from a legacy release,
+        // unpublishing pkg-a must copy strictly from the remaining active manifest.
+        let stale_dir = fs::read_link(&cur)?;
+        let (stale_file, _, _) = create_arch_pkg(&stale_dir, "pkg-a", "pkg-a", "0.9-1", "a-v0.9")?;
+        assert!(cur.join(&stale_file).is_file());
+
+        // Unpublish pkg-a: only pkg-b remains in directory, repo db, and active manifest.
+        app.unpublish_package("pkg-a")?;
+        assert!(cur.join(&file_b1).is_file());
+        assert!(cur.join(format!("{file_b1}.sig")).is_file());
+        assert!(!cur.join(&file_a1).exists());
+        assert!(!cur.join(format!("{file_a1}.sig")).exists());
+        assert!(!cur.join(&file_a2).exists());
+        assert!(!cur.join(format!("{file_a2}.sig")).exists());
+        assert!(!cur.join(&stale_file).exists());
+        assert_eq!(
+            db_filenames(&cur, &app.name)?,
+            BTreeSet::from([file_b1.clone()])
+        );
+        let active_after_a = app.active_packages()?;
+        let active_keys: BTreeSet<_> = active_after_a
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(active_keys, BTreeSet::from(["pkg-b".to_string()]));
+
+        // Unpublish pkg-b: repo becomes empty, .kiln-release is {}, and re-querying does not resurrect.
+        app.unpublish_package("pkg-b")?;
+        assert!(!cur.join(&file_b1).exists());
+        assert!(!cur.join(format!("{file_b1}.sig")).exists());
+        assert!(!cur.join(format!("{}.db.tar.gz", app.name)).exists());
+        let manifest_text = fs::read_to_string(cur.join(".kiln-release"))?;
+        assert_eq!(serde_json::from_str::<V>(&manifest_text)?, json!({}));
+        assert_eq!(app.active_packages()?, json!({}));
+
+        // Even if a legacy .db somehow coexisted with an explicit empty .kiln-release ({}),
+        // active_packages() must trust .kiln-release and NOT resurrect packages from .db.
+        let empty_gen = fs::read_link(&cur)?;
+        let (ghost_file, _, _) = create_arch_pkg(&empty_gen, "ghost", "ghost", "1.0-1", "ghost")?;
+        let out = tool_command("repo-add")
+            .current_dir(&empty_gen)
+            .args([format!("{}.db.tar.gz", app.name), ghost_file])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "repo-add failed creating ghost db: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(app.active_packages()?, json!({}));
+
+        Ok(())
+    }
+
+    #[test]
+    fn publish_and_unpublish_avoid_old_version_reflow_and_empty_manifest_resurrection() -> Result<()>
+    {
+        run_publish_unpublish_reflow_scenario("release-reflow", false)
+    }
+
+    #[test]
+    fn publish_and_unpublish_works_with_repo_add_stub() -> Result<()> {
+        run_publish_unpublish_reflow_scenario("release-reflow-stub", true)
+    }
+
+    #[test]
+    fn active_packages_falls_back_to_legacy_db_when_manifest_missing() -> Result<()> {
+        let root = temp_dir("release-legacy")?;
+        let (_tools, key) = setup_test_tools(&root.0, false)?;
+        let app = init_test_app(&root.0, &key)?;
+
+        let legacy_gen = app.state.join("mirror/1-1000");
+        fs::create_dir_all(&legacy_gen)?;
+        let (pkg_file, sha, _) =
+            create_arch_pkg(&legacy_gen, "legacy-pkg", "legacy-pkg", "1.2-1", "legacy")?;
+        let out = tool_command("repo-add")
+            .current_dir(&legacy_gen)
+            .args([format!("{}.db.tar.gz", app.name), pkg_file.clone()])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "repo-add failed for legacy repo: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!legacy_gen.join(".kiln-release").exists());
+        app.switch(&legacy_gen)?;
+
+        let active = app.active_packages()?;
+        let entry = &active["legacy-pkg"];
+        assert!(entry.is_object(), "expected legacy-pkg entry in {active}");
+        assert!(entry["job"].is_null());
+        let files = entry["files"].as_array().context("missing files array")?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["file"], pkg_file);
+        assert_eq!(files[0]["pkgname"], "legacy-pkg");
+        assert_eq!(files[0]["pkgver"], "1.2-1");
+        assert_eq!(files[0]["sha256"], sha);
+        assert_eq!(files[0]["source"], "legacy-pkg");
+
+        Ok(())
     }
 }
